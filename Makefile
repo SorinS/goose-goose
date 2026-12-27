@@ -3,9 +3,12 @@
 # output, checks that they emit identical C, and has stage 2 check its own
 # sources. The generated compilers need a 64 MiB stack, as goose's own test
 # runner gives them: a link flag on macOS, a raised soft limit elsewhere.
+# `make difftest` runs tests/b1 through the host goose, stage 1's C, and
+# stage 1's C with its assembly (tests/difftest.go, with Go).
 
 GOOSE ?= goose
 CC    ?= cc
+GO    ?= go
 COPT  ?= -O2
 BUILD := build
 MAIN  := src/main.goose
@@ -21,7 +24,7 @@ LDLIBS        := -lm
 RUN           := ulimit -S -s 65536 2>/dev/null;
 endif
 
-.PHONY: all stage1 bootstrap clean
+.PHONY: all stage1 bootstrap difftest clean
 
 all: stage1
 
@@ -43,6 +46,9 @@ $(BUILD)/stage3.c: $(BUILD)/stage2 $(SRCS)
 bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 	@cmp -s $(BUILD)/stage2.c $(BUILD)/stage3.c && echo "stage 2 and stage 3 emit the same C ($$(wc -c < $(BUILD)/stage3.c | tr -d ' ') bytes)" || { echo "stage 2 and stage 3 C differ"; exit 1; }
 	@out=$$($(RUN) $(BUILD)/stage2 --check $(MAIN)); echo "self-check: $$out"; echo "$$out" | grep -Eq '^checked [0-9]+ specializations, [0-9]+ types$$'
+
+difftest: $(BUILD)/stage1
+	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" tests/b1/*.goose
 
 clean:
 	rm -rf $(BUILD)
