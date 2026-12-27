@@ -31,6 +31,9 @@
 // Usage, from the repository's root (`make difftest`):
 //
 //	go run tests/difftest.go [-goose goose] [-gg build/stage1] [-cc cc] [-asm auto|elf|macho|none] [-forms] [-keep] tests/b1/*.goose
+//
+// Each program's files are in a temporary work directory, which is removed
+// when all pass and kept, and named, when one fails or with -keep.
 package main
 
 import (
@@ -609,9 +612,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "difftest:", err)
 		os.Exit(2)
 	}
-	if !*keep {
-		defer os.RemoveAll(work)
-	}
 	failed := 0
 	allForms := map[string]int{}
 	for _, program := range programs {
@@ -642,8 +642,11 @@ func main() {
 			fmt.Printf("  %-22s %d\n", f, allForms[f])
 		}
 	}
-	if *keep {
+	// The work directory stays where a program failed, or with -keep.
+	if *keep || failed > 0 {
 		fmt.Println("work directory:", work)
+	} else {
+		os.RemoveAll(work)
 	}
 	if failed > 0 {
 		fmt.Printf("difftest: %d of %d programs failed\n", failed, len(programs))
