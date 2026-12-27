@@ -7,6 +7,8 @@ It began as goose's own bootstrap fixture, `test/goose_in_goose` (see
 NOTICE): a compiler for a subset of the language that parses, type-checks,
 specializes generics and emits C for enough of Goose to compile itself. That
 C backend stays as the reference the assembly backend is tested against.
+Its original README, kept as docs/goose_in_goose.md, runs it through goose.git's
+test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 
 ## Building and testing
 
