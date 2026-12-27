@@ -13,15 +13,26 @@ C backend stays as the reference the assembly backend is tested against.
 ```bash
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
+make difftest           # tests/b1 through goose run, goose-goose's C, and its C with assembly
 make clean
 ```
 
-The host compiler is `GOOSE` (default `goose` on the PATH) and the C compiler
-`CC` (default `cc`). The compiler itself:
+The host compiler is `GOOSE` (default `goose` on the PATH), the C compiler
+`CC` (default `cc`), and `GO` runs tests/difftest.go. The compiler itself:
 
 ```bash
-build/stage1 [--tokens | --parse | --check | -o output.c] input.goose
+build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir]] input.goose
 ```
+
+With `-s asmdir` (a directory that exists), each function the x86-64
+backend takes (src/lower.goose, src/x86.goose) is written as
+`asmdir/gg_function_<id>.s`, in the form Doppio's AsmRead reads, and the C
+declares it `extern` instead of defining it. So far that is a function of
+up to five integer parameters that returns an integer, and whose body is
+`let` and `var` bindings and a return, of `+ - * & | ^ << >>`, unary `-`
+and `~`, and casts; it must also fit in the registers the caller saves.
+difftest links those files as ELF on Linux x86-64 and as Mach-O, run under
+Rosetta, on macOS.
 
 ## Plan
 
