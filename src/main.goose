@@ -12,8 +12,9 @@ import .runtime;
 import .emitter;
 import .render;
 import .lower;
+import .x86;
 
-fn compile_command(mode: i64, path: const u8[:], output: const u8[:]) {
+fn compile_command(mode: i64, path: const u8[:], output: const u8[:], assembly: const u8[:]) {
     if mode == COMMAND_TOKENS {
         load_file(path);
         for t in ctx.tokens { print(t.line, ":", t.column, " ", t.kind, " ", t.text); }
@@ -22,8 +23,10 @@ fn compile_command(mode: i64, path: const u8[:], output: const u8[:]) {
     load_program(path, "stdlib");
     register_declarations();
 
-    if mode == COMMAND_EMIT {
-        check_program(); generate_c();
+    if mode == COMMAND_EMIT || mode == COMMAND_ASSEMBLE {
+        check_program();
+        if mode == COMMAND_ASSEMBLE { assemble_program(assembly); }
+        generate_c();
         if !write_file(output, ctx.c_final) { write_stderr("cannot write C output\n"); exit(1); }
         return;
     }

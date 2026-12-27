@@ -533,7 +533,7 @@ recursive fn returned_local(part: MaybeNode, spec: SpecId) -> Returned {
 }
 fn c_signature(id: SpecId) {
     let spec = ctx.specializations[id]; let result = the_type(spec.result);
-    emit(str("static ", if ctx.types[result].size_class > 0 { "void" } else { c_type(result) }, " gg_function_", id, "("));
+    emit(str(if spec.assembly { "extern " } else { "static " }, if ctx.types[result].size_class > 0 { "void" } else { c_type(result) }, " gg_function_", id, "("));
     var e = ctx.nodes[spec.parameters].first.past; var comma = false;
     while e > 0 {
         let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol);
@@ -599,7 +599,7 @@ fn c_result() -> CValue {
 fn emit_function(id: SpecId) {
     let spec = ctx.specializations[id]; let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
     let result = the_type(spec.result);
-    if decl.flags & 2 != 0 { return; }
+    if decl.flags & 2 != 0 || spec.assembly { return; }
     now.c_function = some_spec(id); now.c_slots = spec.c_slots;
     let declaration_start = ctx.c_declarations.len;
     let signature_start = ctx.c_output.len;

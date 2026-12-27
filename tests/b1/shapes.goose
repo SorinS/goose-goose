@@ -4,7 +4,7 @@
 // var bindings, grouping, an operand used twice, many values live at once,
 // and both instances of a generic function. Left in C: everything else.
 // asm: zero seven big_const neg_const imm_const u32_const ident second
-// asm: none_used five tail vars parens twice sum_sq live8 gadd
+// asm: none_used five tail vars parens twice sum_sq live8 gadd dead
 // Not in asm: too_many_live calls divides chooses compares reads_global
 // Not in asm: assigns nested six_params takes_bool from_slot
 
@@ -33,6 +33,8 @@ fn live8(a: u64, b: u64) -> u64 {
     return (a ^ b ^ c ^ d) + (e ^ f ^ g ^ h);
 }
 fn gadd<T>(a: T, b: T) -> T { return a + b; }
+// Bindings nothing reads.
+fn dead(a: u32, b: u32) -> u32 { let unused = a * b; let k = b << a; return a + 1; }
 
 // Twelve values live at once: more than the registers hold.
 fn too_many_live(a: u64, b: u64) -> u64 {
@@ -70,7 +72,7 @@ fn main() {
     for a in e {
         for b in e {
             print("pair ", a, " ", b, ": ", ident(a as! i16), " ", second(a as! u64, b as! u64), " ", none_used(a as! u32, b as! u32), " ", tail(a as! u32, b as! u32), " ", vars(a as! i32), " ", parens(a as! u8, b as! u8), " ", twice(a), " ", sum_sq(a, b), " ", live8(a as! u64, b as! u64), " ", too_many_live(a as! u64, b as! u64), " ", gadd(a as! u8, b as! u8), " ", gadd(a, b));
-            print("five ", five(a as! i8, b as! u16, a as! i32, b as! u64, a), " ", five(b as! i8, a as! u16, b as! i32, a as! u64, b));
+            print("five ", five(a as! i8, b as! u16, a as! i32, b as! u64, a), " ", five(b as! i8, a as! u16, b as! i32, a as! u64, b), " ", dead(a as! u32, b as! u32));
         }
     }
     for i in 0..300 {
