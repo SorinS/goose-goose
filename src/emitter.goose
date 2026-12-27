@@ -213,6 +213,8 @@ recursive fn c_expression(n: NodeId) -> CValue {
         if op == "(" { return a; }
         let v = snapshot(c_decay(a));
         if op == "-" && ctx.types[v.ty].kind == T_INTEGER { return CValue { code: save_text(str("((", c_type(ty), ")((uint64_t)0 - (uint64_t)(", v.code, ")))")), ty: ty }; }
+        // C computes ~ of an 8- or 16-bit value in int: back to its type.
+        if op == "~" { return CValue { code: save_text(str("((", c_type(ty), ")(~(", v.code, ")))")), ty: ty }; }
         return CValue { code: save_text(str("(", op, "(", v.code, "))")), ty: ty };
     }
     if tag == N_BINARY {
