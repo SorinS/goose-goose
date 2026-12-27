@@ -1,0 +1,32 @@
+# goose-goose's bootstrap on Linux x86-64 and macOS arm64, with goose's
+# v2026.6 release (checked against its SHA256SUMS) as the host compiler.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  bootstrap:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goose: goose-v2026.6-linux-x64
+          - os: macos-latest
+            goose: goose-v2026.6-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install goose v2026.6
+        run: |
+          base=https://github.com/aardappel/goose/releases/download/v2026.6
+          curl -fsSLO "$base/${{ matrix.goose }}.tar.gz"
+          curl -fsSLO "$base/SHA256SUMS"
+          grep " ${{ matrix.goose }}.tar.gz$" SHA256SUMS | shasum -a 256 -c -
+          tar -xzf "${{ matrix.goose }}.tar.gz"
+          echo "$PWD/${{ matrix.goose }}" >> "$GITHUB_PATH"
+      - run: goose --version
+      - run: make
+      - run: make bootstrap
