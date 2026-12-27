@@ -11,6 +11,7 @@ import .checker;
 import .runtime;
 import .emitter;
 import .render;
+import .lower;
 
 fn compile_command(mode: i64, path: const u8[:], output: const u8[:]) {
     if mode == COMMAND_TOKENS {

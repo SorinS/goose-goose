@@ -1,0 +1,211 @@
+// The assembly backend's IR: straight-line three-address code on virtual
+// registers. Each value is one instruction's result and has a type, a width
+// in bits and a signedness; an operation's operands have its type, and a
+// conversion is explicit. Lowering takes only what it can mirror exactly: a
+// function of integers whose body is bindings and a return, with each cast
+// where c_expression and c_into put theirs. Anything else stays in C.
+const IR_PARAM = 1;
+const IR_CONST = 2;
+const IR_ADD = 3;
+const IR_SUB = 4;
+const IR_MUL = 5;
+const IR_AND = 6;
+const IR_OR = 7;
+const IR_XOR = 8;
+const IR_SHL = 9;
+const IR_SHR = 10;
+const IR_NEG = 11;
+const IR_NOT = 12;
+const IR_CONVERT = 13;
+const IR_RETURN = 14;
+
+// `index` is a parameter's position and `constant` a constant's value, both
+// sign- or zero-extended from the width as the value's register holds it. A
+// shift's count, b, is of any integer type and is taken modulo the width;
+// >> is arithmetic for a signed value. A conversion wraps a to its type.
+// The rest is the backend's: the value whose register holds this one,
+// whether the result reads it, the last instruction that reads that
+// register, and the register.
+struct IrValue {
+    op: i64,
+    bits: i64,
+    signed: bool,
+    a: MaybeValue = MaybeValue {},
+    b: MaybeValue = MaybeValue {},
+    constant: u64 = 0,
+    index: i64 = 0,
+    same: MaybeValue = MaybeValue {},
+    read: bool = false,
+    last_use: i64 = -1,
+    home: i64 = -1,
+}
+// A parameter's or local's value in the function being lowered.
+struct IrName { symbol: SymbolId, value: ValueId }
+
+// The width in bits of a plain integer type of 1, 2, 4 or 8 bytes, and 0
+// for any other type, an index or bound type among them.
+fn ir_bits(ty: TypeId) -> i64 {
+    let t = ctx.types[ty];
+    if t.kind != T_INTEGER || t.owner.past > 0 || t.flags & (INT_INDEX | INT_BOUND) != 0 { return 0; }
+    if t.bytes == 1 || t.bytes == 2 || t.bytes == 4 || t.bytes == 8 { return t.bytes * 8; }
+    return 0;
+}
+fn ir_signed(ty: TypeId) -> bool { return ctx.types[ty].flags & INT_UNSIGNED == 0; }
+// A value of `bits` bits as a 64-bit register holds it: its low bits, sign-
+// or zero-extended. C's conversion to the type does the same.
+fn wrapped(value: u64, bits: i64, signed: bool) -> u64 {
+    if bits >= 64 { return value; }
+    let mask = ((1 as u64) << bits) - 1;
+    let low = value & mask;
+    if signed && (low >> (bits - 1)) & 1 != 0 { return low | ~mask; }
+    return low;
+}
+fn ir_value(v: IrValue) -> ValueId {
+    ctx.ir_values.push(v);
+    return (ctx.ir_values.len - 1) as ValueId;
+}
+fn ir_operation(op: i64, ty: TypeId, a: ValueId, b: MaybeValue) -> ValueId {
+    return ir_value(IrValue { op: op, bits: ir_bits(ty), signed: ir_signed(ty), a: some_value(a), b: b });
+}
+// A value converted to another type, as a C cast converts it: the value
+// itself where the types are the same, and a constant folded at once.
+fn ir_convert(v: ValueId, ty: TypeId) -> ValueId {
+    let bits = ir_bits(ty); let signed = ir_signed(ty);
+    let x = ctx.ir_values[v];
+    if x.bits == bits && x.signed == signed { return v; }
+    if x.op == IR_CONST { return ir_value(IrValue { op: IR_CONST, bits: bits, signed: signed, constant: wrapped(x.constant, bits, signed) }); }
+    return ir_value(IrValue { op: IR_CONVERT, bits: bits, signed: signed, a: some_value(v) });
+}
+fn bound_value(symbol: SymbolId) -> MaybeValue {
+    for name in ctx.ir_names[now.lower_names..] { if name.symbol == symbol { return some_value(name.value); } }
+    return MaybeValue {};
+}
+
+// What c_expression computes for a node, in the node's own type: none where
+// it is not an integer expression the backend takes.
+recursive fn lower_expression(n: NodeId) -> MaybeValue {
+    let x = ctx.nodes[n];
+    if x.ty.past == 0 || ir_bits(the_type(x.ty)) == 0 { return MaybeValue {}; }
+    let ty = the_type(x.ty);
+    if x.tag == N_INT { return some_value(ir_value(IrValue { op: IR_CONST, bits: ir_bits(ty), signed: ir_signed(ty), constant: wrapped(x.bits, ir_bits(ty), ir_signed(ty)) })); }
+    // Only the function's own parameters and locals: a global is memory.
+    if x.tag == N_NAME {
+        if x.symbol.past == 0 || symbol_type(the_symbol(x.symbol)) != ty { return MaybeValue {}; }
+        return bound_value(the_symbol(x.symbol));
+    }
+    if x.tag == N_UNARY && x.a.past > 0 {
+        let op = ctx.tokens[x.token].text;
+        let inner = the_node(x.a);
+        // A grouping is its operand, as c_expression returns it.
+        if op == "(" {
+            if ctx.nodes[inner].ty != x.ty { return MaybeValue {}; }
+            return lower_expression(inner);
+        }
+        if op != "-" && op != "~" { return MaybeValue {}; }
+        let a = lower_expression(inner);
+        if a.past == 0 { return MaybeValue {}; }
+        return some_value(ir_operation(if op == "-" { IR_NEG } else { IR_NOT }, ty, ir_convert(the_value(a), ty), MaybeValue {}));
+    }
+    if x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 {
+        let op = ctx.tokens[x.token].text;
+        var kind = 0;
+        if op == "+" { kind = IR_ADD; }
+        if op == "-" { kind = IR_SUB; }
+        if op == "*" { kind = IR_MUL; }
+        if op == "&" { kind = IR_AND; }
+        if op == "|" { kind = IR_OR; }
+        if op == "^" { kind = IR_XOR; }
+        if op == "<<" { kind = IR_SHL; }
+        if op == ">>" { kind = IR_SHR; }
+        if kind == 0 { return MaybeValue {}; }
+        // Each operand in the type it is computed in (operand_type), which
+        // for all but a shift's count is the operation's.
+        let a = lower_operand(the_node(x.a)); let b = lower_operand(the_node(x.b));
+        if a.past == 0 || b.past == 0 { return MaybeValue {}; }
+        let left = ctx.ir_values[the_value(a)]; let right = ctx.ir_values[the_value(b)];
+        if left.bits != ir_bits(ty) || left.signed != ir_signed(ty) { return MaybeValue {}; }
+        if kind != IR_SHL && kind != IR_SHR && (right.bits != left.bits || right.signed != left.signed) { return MaybeValue {}; }
+        return some_value(ir_operation(kind, ty, the_value(a), b));
+    }
+    if x.tag == N_CAST && x.a.past > 0 && !is_index(ty) {
+        let a = lower_expression(the_node(x.a));
+        if a.past == 0 { return MaybeValue {}; }
+        return some_value(ir_convert(the_value(a), ty));
+    }
+    return MaybeValue {};
+}
+recursive fn lower_operand(n: NodeId) -> MaybeValue {
+    let v = lower_expression(n);
+    let ty = operand_type(n);
+    if v.past == 0 || ir_bits(ty) == 0 { return MaybeValue {}; }
+    return some_value(ir_convert(the_value(v), ty));
+}
+// `let` or `var` with one name and an initializer, which c_into converts to
+// the local's type.
+fn lower_binding(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if (x.flags != 0 && x.flags != 1) || child_count(n) != 1 || x.b.past == 0 || child_count(the_node(x.b)) != 1 { return false; }
+    let symbol = ctx.nodes[the_node(first_child(n))].symbol;
+    if symbol.past == 0 || ir_bits(symbol_type(the_symbol(symbol))) == 0 { return false; }
+    let v = lower_expression(the_node(first_child(the_node(x.b))));
+    if v.past == 0 { return false; }
+    ctx.ir_names.push(IrName { symbol: the_symbol(symbol), value: ir_convert(the_value(v), symbol_type(the_symbol(symbol))) });
+    return true;
+}
+// A function's IR, ending in its IR_RETURN: none where it has a parameter,
+// a result, a statement or an expression the backend does not take, or
+// anything that could need memory. Parameters come first, in order.
+fn lower_function(id: SpecId) -> MaybeValue {
+    let spec = ctx.specializations[id];
+    let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
+    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.result.past == 0 || spec.body.past == 0 { return MaybeValue {}; }
+    let result = the_type(spec.result);
+    if ir_bits(result) == 0 || ctx.types[result].size_class != 0 { return MaybeValue {}; }
+    // Every name the body declares is an integer local: no temporaries, no
+    // nested functions, nothing variable in size.
+    for s in ctx.symbols {
+        if s.scope == 0 || ctx.scopes[s.scope].function != some_spec(id) { continue; }
+        if s.kind != 2 || s.ty.past == 0 || ir_bits(the_type(s.ty)) == 0 { return MaybeValue {}; }
+    }
+    now.lower_names = ctx.ir_names.len;
+    // The sixth argument register holds `base`, which nothing here reads.
+    var index = 0;
+    var e = ctx.nodes[spec.parameters].first.past;
+    while e > 0 {
+        let symbol = ctx.nodes[ctx.edges[e - 1].value].symbol;
+        if symbol.past == 0 || index >= 5 { return MaybeValue {}; }
+        let ty = symbol_type(the_symbol(symbol));
+        if ir_bits(ty) == 0 { return MaybeValue {}; }
+        ctx.ir_names.push(IrName { symbol: the_symbol(symbol), value: ir_value(IrValue { op: IR_PARAM, bits: ir_bits(ty), signed: ir_signed(ty), index: index }) });
+        index++; e = ctx.edges[e - 1].next.past;
+    }
+    let body = ctx.nodes[the_node(spec.body)];
+    if body.tag != N_BLOCK { return MaybeValue {}; }
+    var returned = MaybeValue {};
+    e = body.first.past;
+    while e > 0 {
+        let statement = ctx.edges[e - 1].value; let next = ctx.edges[e - 1].next.past;
+        let x = ctx.nodes[statement];
+        if x.tag == N_BIND {
+            if !lower_binding(statement) { return MaybeValue {}; }
+        } else if x.tag == N_EXPR_STMT && next == 0 && body.a.past == 0 && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_RETURN {
+            // `return v;`, last: c_statement converts v to the result type.
+            let r = the_node(x.a);
+            if ctx.nodes[r].a.past > 0 || child_count(r) != 1 { return MaybeValue {}; }
+            let v = lower_expression(the_node(first_child(r)));
+            if v.past == 0 { return MaybeValue {}; }
+            returned = some_value(ir_convert(the_value(v), result));
+        } else { return MaybeValue {}; }
+        e = next;
+    }
+    // A body's last value instead of a return, which c_into converts too.
+    // `{ return v }` is not one: its C assigns the result again after it.
+    if body.a.past > 0 {
+        if ctx.nodes[the_node(body.a)].tag == N_RETURN { return MaybeValue {}; }
+        let v = lower_expression(the_node(body.a));
+        if v.past == 0 { return MaybeValue {}; }
+        returned = some_value(ir_convert(the_value(v), result));
+    }
+    if returned.past == 0 { return MaybeValue {}; }
+    return some_value(ir_operation(IR_RETURN, result, the_value(returned), MaybeValue {}));
+}

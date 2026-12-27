@@ -24,6 +24,8 @@ root struct Compiler {
     c_final: u8[>..] = [],
     c_controls: Control[>..<] = [],
     c_arguments: (const u8[:])[>..<] = [],
+    ir_values: IrValue[>..] = [],
+    ir_names: IrName[>..] = [],
 }
 var ctx = Compiler {};
 
@@ -36,6 +38,7 @@ type FieldId = u32 in ctx.fielddefs;
 type ScopeId = u32 in ctx.scopes;
 type SymbolId = u32 in ctx.symbols;
 type SpecId = u32 in ctx.specializations;
+type ValueId = u32 in ctx.ir_values;
 
 // An id that may be absent. No value of an index type can say so, as each
 // is an element's, and an element cannot hold an id of its own table before
@@ -54,6 +57,7 @@ type ScopeEnd = u32 upto ctx.scopes;
 type SymbolEnd = u32 upto ctx.symbols;
 type SpecEnd = u32 upto ctx.specializations;
 type ShrinkEnd = u32 upto ctx.shrinks;
+type ValueEnd = u32 upto ctx.ir_values;
 struct MaybeToken { past: TokenEnd = 0 as TokenEnd }
 struct MaybeNode { past: NodeEnd = 0 as NodeEnd }
 struct MaybeEdge { past: EdgeEnd = 0 as EdgeEnd }
@@ -64,6 +68,7 @@ struct MaybeScope { past: ScopeEnd = 0 as ScopeEnd }
 struct MaybeSymbol { past: SymbolEnd = 0 as SymbolEnd }
 struct MaybeSpec { past: SpecEnd = 0 as SpecEnd }
 struct MaybeShrink { past: ShrinkEnd = 0 as ShrinkEnd }
+struct MaybeValue { past: ValueEnd = 0 as ValueEnd }
 
 fn some_token(id: TokenId) -> MaybeToken { return MaybeToken { (id + 1) as TokenEnd }; }
 fn some_node(id: NodeId) -> MaybeNode { return MaybeNode { (id + 1) as NodeEnd }; }
@@ -71,6 +76,7 @@ fn some_type(id: TypeId) -> MaybeType { return MaybeType { (id + 1) as TypeEnd }
 fn some_scope(id: ScopeId) -> MaybeScope { return MaybeScope { (id + 1) as ScopeEnd }; }
 fn some_symbol(id: SymbolId) -> MaybeSymbol { return MaybeSymbol { (id + 1) as SymbolEnd }; }
 fn some_spec(id: SpecId) -> MaybeSpec { return MaybeSpec { (id + 1) as SpecEnd }; }
+fn some_value(id: ValueId) -> MaybeValue { return MaybeValue { (id + 1) as ValueEnd }; }
 
 // The id that is known to be there, for the kind of node or the pass it is
 // read in. These are checked: none is 0, and 0 - 1 is no index.
@@ -82,6 +88,7 @@ fn the_field(m: MaybeField) -> FieldId { return (m.past - 1) as FieldId; }
 fn the_scope(m: MaybeScope) -> ScopeId { return (m.past - 1) as ScopeId; }
 fn the_symbol(m: MaybeSymbol) -> SymbolId { return (m.past - 1) as SymbolId; }
 fn the_spec(m: MaybeSpec) -> SpecId { return (m.past - 1) as SpecId; }
+fn the_value(m: MaybeValue) -> ValueId { return (m.past - 1) as ValueId; }
 
 struct CValue {
     code: const u8[:],
@@ -110,5 +117,6 @@ struct Progress {
     c_slots: i64 = 0,
     c_global_slots: i64 = 0,
     c_label: i64 = 0,
+    lower_names: i64 = 0,
 }
 var now = Progress {};
