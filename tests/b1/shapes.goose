@@ -52,7 +52,7 @@ fn assigns(a: u32) -> u32 { var x = a; x += 1; return x; }
 fn nested(a: u32) -> u32 { fn inner(b: u32) -> u32 { return b + 1; } return inner(a) + 1; }
 fn six_params(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u32 { return a + b + c + d + e + f; }
 fn takes_bool(a: bool, b: u32) -> u32 { return b; }
-var table: u32[8] = [1, 2, 3, 4, 5, 6, 7, 8];
+var table: u32[>..] = [1, 2, 3, 4, 5, 6, 7, 8];
 type Slot = u32 in table;
 fn from_slot(s: Slot) -> u32 { return s + 1; }
 
