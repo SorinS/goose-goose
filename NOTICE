@@ -1,0 +1,7 @@
+goose-goose
+Copyright 2026 SorinS
+
+goose-goose began as test/goose_in_goose of the Goose compiler
+(https://github.com/aardappel/goose), at commit 091a3446 (2026-12-25),
+licensed under the Apache License, Version 2.0. Its original README is
+docs/goose_in_goose.md.
