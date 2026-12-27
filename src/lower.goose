@@ -19,10 +19,10 @@ const IR_NOT = 12;
 const IR_CONVERT = 13;
 const IR_RETURN = 14;
 
-// `index` is a parameter's position and `constant` a constant's value, both
-// sign- or zero-extended from the width as the value's register holds it. A
-// shift's count, b, is of any integer type and is taken modulo the width;
-// >> is arithmetic for a signed value. A conversion wraps a to its type.
+// `index` is a parameter's position, and `constant` a constant's value as
+// its register holds it, sign- or zero-extended from the width. A shift's
+// count, b, is of any integer type and is taken modulo the width; >> is
+// arithmetic for a signed value. A conversion wraps a to its type.
 // The rest is the backend's: the value whose register holds this one,
 // whether the result reads it, the last instruction that reads that
 // register, and the register.
