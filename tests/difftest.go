@@ -8,7 +8,18 @@
 //	    backend takes and writes each as dir/gg_function_<id>.asm, NASM
 //	    text, assembled by the assembler (-as, nasm by default) and linked.
 //
-// All three must match exactly. Before (c) is linked, every .asm file is
+// All three must match exactly. Then
+//
+//	(d) each function in assembly is called from C, as an extern function
+//	    of 64-bit arguments and result, with random arguments whose bits
+//	    above their type are random too, as SysV allows, against its C
+//	    version from (b) called as declared. The full rax must be what the
+//	    backend's model says: a 32-bit result zero-extended (the proofs'
+//	    contract), an 8- or 16-bit one extended as its type is, and a 64-bit
+//	    one whole. (c) cannot see this, since C callers pass 32-bit arguments
+//	    already extended and read only eax.
+//
+// Before (c) is linked, every .asm file is
 // checked against the form Graken's asm_text_nasm reads (goose-graken's
 // Graken/Nasm/AsmText.lean, which follows Doppio's AsmRead): `section
 // .text`, `global gg_function_<id>`, the label, instructions and `ret`; only
@@ -40,7 +51,7 @@
 //
 // Usage, from the repository's root (`make difftest`):
 //
-//	go run tests/difftest.go [-goose goose] [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-asm auto|elf|macho|none] [-forms] [-keep] tests/b1/*.goose
+//	go run tests/difftest.go [-goose goose] [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-asm auto|elf|macho|none] [-calls 20000] [-forms] [-keep] tests/b1/*.goose
 //
 // Each program's files are in a temporary work directory, which is removed
 // when all pass and kept, and named, when one fails or with -keep.
@@ -73,6 +84,7 @@ var (
 	allowed   = flag.String("allowed", "tests/doppio/allowed-instructions.tsv", "Doppio's allowed-instruction list")
 	showForms = flag.Bool("forms", false, "list the instruction forms the .asm files use")
 	keep      = flag.Bool("keep", false, "keep the work directory")
+	calls     = flag.Int("calls", 20000, "the random calls (d) makes of each function")
 	timeout   = flag.Duration("timeout", 2*time.Minute, "the limit for each command")
 )
 
@@ -555,6 +567,152 @@ type report struct {
 	forms     []string
 }
 
+// ---- (d): each function against its C version ----------------------------
+
+// A function the backend took, as h.c declares it extern: its C result and
+// parameter types, the last of which is the stack base nothing reads.
+type signature struct {
+	id     string
+	result string
+	params []string
+}
+
+var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
+
+// The functions h.c declares extern.
+func externs(hFile string) ([]signature, error) {
+	data, err := os.ReadFile(hFile)
+	if err != nil {
+		return nil, err
+	}
+	var out []signature
+	for _, m := range externPattern.FindAllStringSubmatch(string(data), -1) {
+		sig := signature{id: m[2], result: m[1]}
+		for _, p := range strings.Split(m[3], ", ") {
+			words := strings.Fields(p)
+			sig.params = append(sig.params, strings.Join(words[:len(words)-1], " "))
+		}
+		out = append(out, sig)
+	}
+	return out, nil
+}
+
+// goose-goose's C for a program with its functions in sigs renamed with a
+// prefix, defined outside the file and never inlined, and main renamed, so
+// that it links beside another main and the assembly functions.
+func renamedC(cFile, prefix string, sigs []signature) (string, error) {
+	data, err := os.ReadFile(cFile)
+	if err != nil {
+		return "", err
+	}
+	text := string(data)
+	for _, sig := range sigs {
+		name := regexp.MustCompile(`\bgg_function_` + sig.id + `\b`)
+		text = name.ReplaceAllString(text, prefix+"gg_function_"+sig.id)
+		decl := regexp.MustCompile(`(?m)^static ([a-z0-9_]+ ` + prefix + `gg_function_` + sig.id + `\()`)
+		text = decl.ReplaceAllString(text, "__attribute__((noinline)) $1")
+	}
+	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + text, nil
+}
+
+// The C expression of a function's result as the full rax the backend's
+// model gives it, from its C version's value v.
+func modelResult(result, v string) string {
+	switch result {
+	case "int8_t", "int16_t", "int64_t":
+		return "(uint64_t)(int64_t)" + v
+	case "int32_t":
+		return "(uint64_t)(uint32_t)" + v
+	}
+	return "(uint64_t)" + v
+}
+
+// The C program of (d).
+func abiProgram(sigs []signature) string {
+	var b strings.Builder
+	b.WriteString(`#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+static uint64_t state = 0x9E3779B97F4A7C15u;
+static uint64_t next(void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; }
+/* An argument: random, or one whose low 8, 16, 32 or 64 bits are at an edge of a range and whose other bits are random. */
+static const uint64_t edges[] = {0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff, 0x7fffffffffffffffu, 0x8000000000000000u, 0xffffffffffffffffu};
+static uint64_t pick(void) {
+	uint64_t r = next();
+	if (r & 1) return next();
+	int w = 8 << ((r >> 1) & 3);
+	uint64_t mask = w == 64 ? ~(uint64_t)0 : (((uint64_t)1 << w) - 1);
+	return (next() & ~mask) | (edges[(r >> 3) % (sizeof edges / sizeof edges[0])] & mask);
+}
+`)
+	for _, sig := range sigs {
+		n := len(sig.params) - 1
+		wide := make([]string, n+1)
+		for k := range wide {
+			wide[k] = "uint64_t"
+		}
+		fmt.Fprintf(&b, "extern uint64_t gg_function_%s(%s);\n", sig.id, strings.Join(wide, ", "))
+		fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, sig.id, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "static int check_%s(long calls) {\n\tint bad = 0;\n\tfor (long k = 0; k < calls; k++) {\n", sig.id)
+		var args, typed, format, show []string
+		for k := 0; k < n; k++ {
+			fmt.Fprintf(&b, "\t\tuint64_t a%d = pick();\n", k)
+			args = append(args, fmt.Sprintf("a%d", k))
+			typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
+			format = append(format, "%#llx")
+			show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
+		}
+		args = append(args, "next()")
+		typed = append(typed, "0")
+		fmt.Fprintf(&b, "\t\tuint64_t got = gg_function_%s(%s);\n", sig.id, strings.Join(args, ", "))
+		fmt.Fprintf(&b, "\t\tuint64_t want = %s;\n", modelResult(sig.result, fmt.Sprintf("c_gg_function_%s(%s)", sig.id, strings.Join(typed, ", "))))
+		fmt.Fprintf(&b, "\t\tif (got != want && bad++ < 3) printf(\"gg_function_%s(%s) gives rax %%#llx, its C %%#llx\\n\"%s, (unsigned long long)got, (unsigned long long)want);\n",
+			sig.id, strings.Join(format, ", "), strings.Join(show, ""))
+		b.WriteString("\t}\n\treturn bad;\n}\n")
+	}
+	b.WriteString("int main(int argc, char **argv) {\n\tlong calls = argc > 1 ? atol(argv[1]) : 1000;\n\tint bad = 0;\n")
+	for _, sig := range sigs {
+		fmt.Fprintf(&b, "\tbad += check_%s(calls) != 0;\n", sig.id)
+	}
+	fmt.Fprintf(&b, "\tprintf(\"%%d of %d functions differ\\n\", bad);\n\treturn bad != 0;\n}\n", len(sigs))
+	return b.String()
+}
+
+// (d) for a program whose C is cFile and whose assembly objects h.c
+// declares.
+func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
+	sigs, err := externs(hFile)
+	if err != nil {
+		return err
+	}
+	if len(sigs) != len(objects) {
+		return fmt.Errorf("h.c declares %d functions extern, and there are %d objects", len(sigs), len(objects))
+	}
+	renamed, err := renamedC(cFile, "c_", sigs)
+	if err != nil {
+		return err
+	}
+	cFuncs, abiFile, abiExe := filepath.Join(dir, "cfuncs.c"), filepath.Join(dir, "abi.c"), filepath.Join(dir, "abi")
+	if err := os.WriteFile(cFuncs, []byte(renamed), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(abiFile, []byte(abiProgram(sigs)), 0o644); err != nil {
+		return err
+	}
+	link := append([]string{"-O2", "-w", "-o", abiExe, abiFile, cFuncs}, objects...)
+	if err := build(*cc, append(linkFlags(mode, link), libraries()...)...); err != nil {
+		return err
+	}
+	r, err := run("", abiExe, strconv.Itoa(*calls))
+	if err != nil {
+		return err
+	}
+	if r.code != 0 {
+		return fmt.Errorf("(d) functions in assembly differ from their C on random arguments:\n%s", tail(r.stdout, 20))
+	}
+	return nil
+}
+
 func testProgram(program, work, mode string, allowedForms map[string]bool) (report, error) {
 	var rep report
 	name := strings.TrimSuffix(filepath.Base(program), ".goose")
@@ -653,6 +811,10 @@ func testProgram(program, work, mode string, allowedForms map[string]bool) (repo
 	if hybrid.code != host.code || !bytes.Equal(hybrid.stdout, host.stdout) {
 		return rep, fmt.Errorf("goose-goose's C and assembly (exit %d) differ from goose run (exit %d): %s", hybrid.code, host.code, firstDifference(host.stdout, hybrid.stdout))
 	}
+	// (d) Each function against its C.
+	if err := abiCheck(dir, cFile, hFile, objects, mode); err != nil {
+		return rep, err
+	}
 	return rep, nil
 }
 
@@ -716,7 +878,7 @@ func main() {
 		if mode == "none" {
 			fmt.Printf("ok   %s: %d lines; goose run = goose-goose's C\n", name, rep.lines)
 		} else {
-			fmt.Printf("ok   %s: %d lines, %d functions in assembly (%s); goose run = goose-goose's C = C and assembly\n", name, rep.lines, rep.functions, mode)
+			fmt.Printf("ok   %s: %d lines, %d functions in assembly (%s); goose run = goose-goose's C = C and assembly; each = its C on %d random calls\n", name, rep.lines, rep.functions, mode, *calls)
 		}
 	}
 	if *showForms && len(allForms) > 0 {
