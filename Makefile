@@ -4,12 +4,15 @@
 # sources. The generated compilers need a 64 MiB stack, as goose's own test
 # runner gives them: a link flag on macOS, a raised soft limit elsewhere.
 # `make difftest` runs tests/b1 through the host goose, stage 1's C, and
-# stage 1's C with its assembly (tests/difftest.go, with Go).
+# stage 1's C with its assembly (tests/difftest.go, with Go). `make
+# goosetests` runs goose's own test suite (GOOSE_TESTS, goose.git's test/)
+# through stage 1 against tests/goosetests.baseline (tests/goosetests.go).
 
 GOOSE ?= goose
 CC    ?= cc
 GO    ?= go
 COPT  ?= -O2
+GOOSE_TESTS ?= ../goose.git/test
 BUILD := build
 MAIN  := src/main.goose
 SRCS  := $(wildcard src/*.goose)
@@ -24,7 +27,7 @@ LDLIBS        := -lm
 RUN           := ulimit -S -s 65536 2>/dev/null;
 endif
 
-.PHONY: all stage1 bootstrap difftest clean
+.PHONY: all stage1 bootstrap difftest goosetests clean
 
 all: stage1
 
@@ -49,6 +52,9 @@ bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 
 difftest: $(BUILD)/stage1
 	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" tests/b1/*.goose
+
+goosetests: $(BUILD)/stage1
+	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)"
 
 clean:
 	rm -rf $(BUILD)
