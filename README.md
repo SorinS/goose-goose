@@ -15,14 +15,17 @@ test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 ```bash
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
-make difftest           # tests/b1 through goose run, goose-goose's C, and its C with assembly
+make difftest           # tests/b1 and tests/bench through goose run, goose-goose's C, and its C with assembly
 make goosetests         # goose's own test suite through stage 1, against tests/goosetests.baseline
+make bench              # each function in assembly timed against its C version: the speed gate
 make clean
 ```
 
 The host compiler is `GOOSE` (default `goose` on the PATH), the C compiler
-`CC` (default `cc`), and `GO` runs tests/difftest.go and tests/goosetests.go.
-The compiler itself:
+`CC` (default `cc`), and `GO` runs the tools in tests/. The assembler is
+`ASM`: `nasm` (the default; `NASM` names its binary) or `goose-asm`
+(`GOOSE_ASM` names its binary), with `-f elf64` on Linux and `-f macho64
+--gprefix _` on macOS (`ASM_FLAGS`). The compiler itself:
 
 ```bash
 build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir]] input.goose
@@ -30,13 +33,76 @@ build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir]] input.goos
 
 With `-s asmdir` (a directory that exists), each function the x86-64
 backend takes (src/lower.goose, src/x86.goose) is written as
-`asmdir/gg_function_<id>.s`, in the form Doppio's AsmRead reads, and the C
-declares it `extern` instead of defining it. So far that is a function of
-up to five integer parameters that returns an integer, and whose body is
-`let` and `var` bindings and a return, of `+ - * & | ^ << >>`, unary `-`
-and `~`, and casts; it must also fit in the registers the caller saves.
-difftest links those files as ELF on Linux x86-64 and as Mach-O, run under
-Rosetta, on macOS.
+`asmdir/gg_function_<id>.asm`, NASM text in the form Graken's
+`asm_text_nasm` reads (`section .text`, `global`, the label, the
+instructions and `ret`), and the C declares it `extern` instead of defining
+it. So far that is a function of up to five integer parameters that returns
+an integer, and whose body is `let` and `var` bindings and a return, of
+`+ - * & | ^ << >>`, unary `-` and `~`, and casts; it must also fit in the
+registers the caller saves. Every instruction is of a form Doppio's
+allowed-instruction list marks `allowed`, and none is spelled the way nasm
+assembles as another instruction (`imul r, imm`, `mov r64, n` for
+n < 2^32, `movsxd rax, eax`), so that the bytes are the program the text
+says. A 32-bit value's upper half is left undefined, as SysV leaves an
+argument's, until something needs it: a conversion to 64 bits, or the
+result, which leaves rax zero-extended.
+
+difftest assembles those files with `ASM` and links them, as ELF on Linux
+x86-64 and as Mach-O, run under Rosetta, on macOS. It checks each file's
+form, then (d) calls each function from C with random arguments whose bits
+above their type are random too, against its C version: C callers pass
+32-bit arguments already extended and read only eax, so the program runs
+alone would not see a missing extension.
+
+## Speed: make bench
+
+"We can't be slower than the C version": a function may move from the C
+file to assembly only if it is at least as fast as its C version. `make
+bench` (tests/bench.go) times each function the backend takes in tests/b1
+and tests/bench against its C version: goose-goose's C for it, renamed,
+never inlined and in a file of its own, built by the same compiler with the
+same flags. A loop calls each through a function pointer over random
+arguments, as independent calls and as a chain through the result, and a
+function's time is the median of 7 runs. Every function sits at a 64-byte
+boundary and every loop at a 32-byte one, since a call takes about five
+cycles and placement alone moved the same code by one. A second copy of the
+C, timed the same way, measures the noise. The gate fails if a function's
+assembly is slower than its C by more than 5% after a recheck. bench also
+times each program built from its C alone and with the assembly; that is
+reported, not gated. On Linux, `BENCH_FLAGS=-cpu N` pins the timed runs to
+a CPU, and `-report-only` reports without failing (CI does that, since a
+shared runner cannot hold a five-cycle call still enough to gate on).
+
+On 2026-12-28, on an i7-8700 with the runs pinned to one CPU and nasm
+2.14.02:
+
+| | clang 17.0.6 -O2 | GCC 14.1 -O2 |
+|---|---|---|
+| functions within 5% of their C | 191 of 257 | 200 of 257 |
+| slower by more than 5% | 66 | 57 |
+| faster by more than 5% | 0 | 0 |
+| noise, C against C: 95% within, all within | 2.6%, 4.3% | 2.5%, 5.8% |
+
+The gate fails with both compilers. The slower functions are 34 on 8- and
+16-bit values, which the backend extends on entry and after each
+operation; the ChaCha steps and other rotates, which it writes as shl, shr
+and or where clang writes rol; and chains of constant shifts and
+multiplies that the C compiler folds. In instructions, the assembly is
+longer than clang's C in 203 functions and as long in 54 (1,501 against
+930 in all); calls hide most of that.
+
+Whole programs, the median wall time of 7 runs each:
+
+| program | in assembly | clang: C | C and assembly | GCC: C | C and assembly |
+|---|---|---|---|---|---|
+| chacha20 | 5 functions | 19.3 ms | 142.0 ms (7.3x) | 22.3 ms | 163.4 ms (7.3x) |
+| fnv | 2 | 61.3 ms | 132.7 ms (2.2x) | 61.8 ms | 124.9 ms (2.0x) |
+| mix | 3 | 60.9 ms | 82.3 ms (1.35x) | 60.4 ms | 78.2 ms (1.29x) |
+
+The C compiler inlines these leaves into the loops that call them, and the
+assembly is a call each time: ChaCha20's block makes eight calls a quarter
+round. The tests/b1 programs run in 1 to 4 ms, mostly printing, and their
+differences are noise.
 
 ## goose's test suite
 
@@ -44,7 +110,7 @@ Rosetta, on macOS.
 `GOOSE_TESTS`, default `../goose.git/test`) through stage 1. Each program
 goose-goose accepts is built through its C and run, and its output and exit
 status are compared with goose's in `test/expected`; where the backend takes
-some of its functions, it is built again with their `.s` files and compared
+some of its functions, it is built again with their `.asm` files and compared
 the same way. Each of goose's rejection tests (`errors/`, `errors_tc/`) must
 fail `--check`. tests/goosetests.go prints the outcomes by folder and why
 programs are rejected, writes build/goosetests/results.tsv, and fails if
@@ -60,10 +126,10 @@ library (222), references (83) and variable-size arrays (77).
 
 1. Straight-line integer functions (`sum_sq`, ChaCha20's quarter round and
    block) through a new backend: a small IR, instruction selection for
-   x86-64 SysV and AArch64, stack-slot registers, `.S` output assembled and
-   linked by the system tools. Differential tests against the C backend, and
-   the output proved over Kraken in Lean against hiss's translation of the
-   source.
+   x86-64 SysV and AArch64, stack-slot registers, NASM output assembled by
+   nasm or goose-asm and linked by the system tools. Differential tests
+   against the C backend, and the output proved over Kraken in Lean against
+   hiss's translation of the source.
 2. Control flow, calls, the full ABI, slices and structs.
 3. goose-goose compiles its own tests, then itself, through the assembly
    backend.
