@@ -1,9 +1,10 @@
 # goose-goose's bootstrap on Linux x86-64 and macOS arm64, with goose's
 # v2026.6 release (checked against its SHA256SUMS) as the host compiler, and
-# on Linux the differential test of the assembly backend, whose .s files run
-# there natively. goosetests runs goose's own test suite through stage 1, at
-# the goose commit tests/goosetests.baseline was made against; on macOS its
-# assembly path runs only where Rosetta does, which it finds out itself.
+# on Linux the differential test of the assembly backend, whose NASM files
+# nasm assembles and run there natively. goosetests runs goose's own test
+# suite through stage 1, at the goose commit tests/goosetests.baseline was
+# made against; on macOS its assembly path runs only where Rosetta does,
+# which it finds out itself.
 name: ci
 
 on:
@@ -39,6 +40,9 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Install nasm
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nasm && nasm -v
       - run: make difftest
         if: runner.os == 'Linux'
 
@@ -73,4 +77,8 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Install nasm
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y nasm; else brew install nasm; fi
+          nasm -v
       - run: make goosetests GOOSE_TESTS=goose/test
