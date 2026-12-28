@@ -19,7 +19,7 @@ fn run_commands() {
     if arguments.len == 4 && arguments[1] == "-o" {
         compile_command(COMMAND_EMIT, arguments[3], arguments[2], ""); return;
     }
-    // The C, and each function the assembly backend takes as a `.s` file in
+    // The C, and each function the assembly backend takes as a NASM file in
     // an existing directory, the C declaring it extern.
     if arguments.len == 6 && arguments[1] == "-o" && arguments[3] == "-s" {
         compile_command(COMMAND_ASSEMBLE, arguments[5], arguments[2], arguments[4]); return;

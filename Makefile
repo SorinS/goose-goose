@@ -7,12 +7,20 @@
 # stage 1's C with its assembly (tests/difftest.go, with Go). `make
 # goosetests` runs goose's own test suite (GOOSE_TESTS, goose.git's test/)
 # through stage 1 against tests/goosetests.baseline (tests/goosetests.go).
+#
+# The backend writes NASM text, which ASM assembles: nasm (NASM, the
+# default) or goose-asm (GOOSE_ASM, its binary), as ELF on Linux and as
+# Mach-O on macOS, where the C links it for x86-64 to run under Rosetta and
+# global symbols take a leading underscore. ASM_FLAGS overrides the format.
 
 GOOSE ?= goose
 CC    ?= cc
 GO    ?= go
 COPT  ?= -O2
 GOOSE_TESTS ?= ../goose.git/test
+ASM   ?= nasm
+NASM  ?= nasm
+GOOSE_ASM ?= goose-asm
 BUILD := build
 MAIN  := src/main.goose
 SRCS  := $(wildcard src/*.goose)
@@ -26,6 +34,20 @@ STACK_LDFLAGS :=
 LDLIBS        := -lm
 RUN           := ulimit -S -s 65536 2>/dev/null;
 endif
+
+ifeq ($(ASM),nasm)
+ASSEMBLER := $(NASM)
+else ifeq ($(ASM),goose-asm)
+ASSEMBLER := $(GOOSE_ASM)
+else
+$(error ASM=$(ASM): use nasm or goose-asm)
+endif
+ifeq ($(shell uname -s),Darwin)
+ASM_FLAGS ?= -f macho64 --gprefix _
+else
+ASM_FLAGS ?= -f elf64
+endif
+ASM_ARGS := -as "$(ASSEMBLER)" -asflags "$(ASM_FLAGS)"
 
 .PHONY: all stage1 bootstrap difftest goosetests clean
 
@@ -51,10 +73,10 @@ bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 	@out=$$($(RUN) $(BUILD)/stage2 --check $(MAIN)); echo "self-check: $$out"; echo "$$out" | grep -Eq '^checked [0-9]+ specializations, [0-9]+ types$$'
 
 difftest: $(BUILD)/stage1
-	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" tests/b1/*.goose
+	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) tests/b1/*.goose
 
 goosetests: $(BUILD)/stage1
-	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)"
+	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS)
 
 clean:
 	rm -rf $(BUILD)

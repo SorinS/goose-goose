@@ -32,7 +32,7 @@ struct Specialization {
     visit: i64 = 0,
     c_slots: i64 = 0,
     returned: MaybeSymbol = MaybeSymbol {},
-    // In a `.s` file of its own (x86.goose), and only declared in the C.
+    // In a NASM file of its own (x86.goose), and only declared in the C.
     assembly: bool = false,
 }
 struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId }

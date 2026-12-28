@@ -40,13 +40,14 @@
 //     `stderr-differs`, which still counts as matching, since goose-goose's
 //     runtime words its errors its own way.
 //   - with -asm, built again the way tests/difftest.go builds its (c):
-//     `stage1 -o h.c -s dir`, linked with the dir/*.s files (ELF on Linux
-//     x86-64; on macOS rewritten for Mach-O and built for x86-64, run under
-//     Rosetta), run, and judged the same way. Where no function comes out
-//     as assembly, h.c is p.c and nothing more runs. Where the C path
-//     matches and this one does not, that is a backend bug, `asm-differs`,
-//     and fails the run whatever the baseline says. The form of the .s files
-//     is difftest's to check, against Doppio's allowed list.
+//     `stage1 -o h.c -s dir`, the dir/*.asm files assembled by the
+//     assembler (-as, nasm by default; ELF on Linux x86-64, Mach-O on macOS,
+//     built for x86-64 and run under Rosetta) and linked, run, and judged
+//     the same way. Where no function comes out as assembly, h.c is p.c and
+//     nothing more runs. Where the C path matches and this one does not,
+//     that is a backend bug, `asm-differs`, and fails the run whatever the
+//     baseline says. The form of the .asm files is difftest's to check,
+//     against Doppio's allowed list.
 //
 // Each *.goose file directly in errors/, errors_tc/ and errors_tc/recovery/
 // (whose other subfolders hold imported modules) must be rejected by
@@ -66,7 +67,7 @@
 //
 // Usage, from the repository's root (`make goosetests`):
 //
-//	go run tests/goosetests.go [-tests ../goose.git/test] [-gg build/stage1] [-cc cc] [-j N] [-timeout 30s] [-asm auto|elf|macho|none] [-baseline tests/goosetests.baseline] [-update] [-work build/goosetests] [-keep] [-v]
+//	go run tests/goosetests.go [-tests ../goose.git/test] [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-j N] [-timeout 30s] [-asm auto|elf|macho|none] [-baseline tests/goosetests.baseline] [-update] [-work build/goosetests] [-keep] [-v]
 //
 // The work directory gets results.tsv, a line per program: its outcome and
 // why, the assembly path's outcome (`none` where no function is in
@@ -100,6 +101,8 @@ var (
 	jobs         = flag.Int("j", runtime.NumCPU(), "how many programs run at once")
 	timeout      = flag.Duration("timeout", 30*time.Second, "the limit for each command")
 	asmMode      = flag.String("asm", "auto", "the assembly path: elf, macho, none, or auto for this machine's")
+	assembler    = flag.String("as", "nasm", "the assembler for the .asm files (nasm, or goose-asm's binary)")
+	asFlags      = flag.String("asflags", "", "the assembler's format flags (default: -f elf64, or -f macho64 --gprefix _ for -asm macho)")
 	baselineFlag = flag.String("baseline", "tests/goosetests.baseline", "the baseline")
 	update       = flag.Bool("update", false, "rewrite the baseline from this run")
 	workFlag     = flag.String("work", "build/goosetests", "the work directory, for results.tsv and the files of programs that differ")
@@ -558,7 +561,7 @@ func assemblyPath(it *item, s *setup, dir string, e expectation, cRun result) {
 		fail("stage1 -o -s: " + why)
 		return
 	}
-	files, err := filepath.Glob(filepath.Join(sDir, "*.s"))
+	files, err := filepath.Glob(filepath.Join(sDir, "*.asm"))
 	if err != nil {
 		it.err = err
 		return
@@ -574,28 +577,22 @@ func assemblyPath(it *item, s *setup, dir string, e expectation, cRun result) {
 		}
 	}
 	link := []string{"-O2", "-w", "-o", hExe, hFile}
-	if s.mode == "macho" {
-		mDir := filepath.Join(dir, "macho")
-		if err := os.MkdirAll(mDir, 0o755); err != nil {
+	for _, f := range files {
+		o := strings.TrimSuffix(f, ".asm") + ".o"
+		args := append(append([]string{}, assemblerFlags(s.mode)...), "-o", o, f)
+		if r, err = run(dir, *assembler, args...); err != nil {
 			it.err = err
 			return
 		}
-		for _, f := range files {
-			data, err := os.ReadFile(f)
-			if err != nil {
-				it.err = err
-				return
-			}
-			m := filepath.Join(mDir, filepath.Base(f))
-			if err := os.WriteFile(m, machO(data), 0o644); err != nil {
-				it.err = err
-				return
-			}
-			link = append(link, m)
+		if r.timedOut || r.code != 0 {
+			fail("the assembler: " + ccError(r))
+			return
 		}
+		link = append(link, o)
+	}
+	if s.mode == "macho" {
 		link = append([]string{"-arch", "x86_64"}, link...)
 	} else {
-		link = append(link, files...)
 		link = append(link, "-Wl,-z,noexecstack")
 	}
 	if r, err = run(dir, *cc, append(link, libraries()...)...); err != nil {
@@ -624,31 +621,25 @@ func assemblyPath(it *item, s *setup, dir string, e expectation, cRun result) {
 	}
 }
 
-// The file for Mach-O, as tests/difftest.go writes it: the symbol with a
-// leading underscore, without the ELF-only `.type` and `.size`, and without
-// comments, some of which the Darwin assembler would read as directives.
-func machO(data []byte) []byte {
-	var out bytes.Buffer
-	for _, line := range strings.SplitAfter(string(data), "\n") {
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case trimmed == "" || strings.HasPrefix(trimmed, "#"):
-		case strings.HasPrefix(trimmed, ".type") || strings.HasPrefix(trimmed, ".size"):
-		case strings.HasPrefix(trimmed, ".globl"):
-			out.WriteString("\t.globl\t_" + strings.TrimSpace(strings.TrimPrefix(trimmed, ".globl")) + "\n")
-		case strings.HasSuffix(trimmed, ":"):
-			out.WriteString("_" + trimmed + "\n")
-		default:
-			out.WriteString(line)
-		}
+// The assembler's format flags for an assembly path, as tests/difftest.go
+// gives them: ELF, or Mach-O with the leading underscore of C's symbols.
+func assemblerFlags(mode string) []string {
+	if *asFlags != "" {
+		return strings.Fields(*asFlags)
 	}
-	return out.Bytes()
+	if mode == "macho" {
+		return []string{"-f", "macho64", "--gprefix", "_"}
+	}
+	return []string{"-f", "elf64"}
 }
 
 // The assembly path this machine runs, or "none" and why not.
 func assemblyMode(mode, work string) (string, string) {
 	if mode != "auto" {
 		return mode, ""
+	}
+	if _, err := exec.LookPath(*assembler); err != nil {
+		return "none", fmt.Sprintf("no assembler %s here", *assembler)
 	}
 	switch {
 	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":

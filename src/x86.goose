@@ -1,12 +1,17 @@
-// x86-64 System V code for lowered functions, written as `.s` text in the
-// form Doppio's AsmRead reads: AT&T syntax with explicit suffixes, only
-// forms its allowed-instruction list marks `allowed`, no directive but the
-// symbol's, no stack frame and no memory. Arguments arrive in rdi, rsi, rdx,
-// rcx and r8, the result leaves in rax, and only the registers the caller
-// saves hold values. A value is sign- or zero-extended to 64 bits as its
-// type is signed or not; a 32-bit operation zeroes the upper half, and an 8-
-// or 16-bit one is done in 32 bits, so a result that can leave that form is
-// extended again. A function that needs more registers stays in C.
+// x86-64 System V code for lowered functions, written as NASM text in the
+// form Graken's asm_text_nasm reads: `section .text`, `global`, the label,
+// the instructions and `ret`, destination first, only forms Doppio's
+// allowed-instruction list marks `allowed`, no stack frame and no memory.
+// Nothing is spelled the way nasm (and goose-asm) would assemble as another
+// instruction than the text says: `imul` with an immediate takes three
+// operands, `mov r64, n` is only written for an n that 32 bits cannot hold
+// zero-extended, and `movsxd rax, eax`, which nasm writes as cdqe, is not
+// written at all. Arguments arrive in rdi, rsi, rdx, rcx and r8, the result
+// leaves in rax, and only the registers the caller saves hold values. A
+// value is sign- or zero-extended to 64 bits as its type is signed or not;
+// a 32-bit operation zeroes the upper half, and an 8- or 16-bit one is done
+// in 32 bits, so a result that can leave that form is extended again. A
+// function that needs more registers stays in C.
 const RAX = 0;
 const RCX = 1;
 const RDX = 2;
@@ -18,14 +23,14 @@ const R10 = 10;
 const R11 = 11;
 
 fn x86_register(r: i64, bits: i64) -> const u8[:] {
-    if r >= 8 { return save_text(str("%r", r, if bits == 32 { "d" } else if bits == 16 { "w" } else if bits == 8 { "b" } else { "" })); }
+    if r >= 8 { return save_text(str("r", r, if bits == 32 { "d" } else if bits == 16 { "w" } else if bits == 8 { "b" } else { "" })); }
     let names = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
     let word = names[r];
-    if bits == 64 { return save_text(str("%r", word)); }
-    if bits == 32 { return save_text(str("%e", word)); }
-    if bits == 16 { return save_text(str("%", word)); }
-    if r < 4 { return save_text(str("%", word[..1], "l")); }
-    return save_text(str("%", word, "l"));
+    if bits == 64 { return save_text(str("r", word)); }
+    if bits == 32 { return save_text(str("e", word)); }
+    if bits == 16 { return save_text(str(word)); }
+    if r < 4 { return save_text(str(word[..1], "l")); }
+    return save_text(str(word, "l"));
 }
 fn argument_register(index: i64) -> i64 {
     if index == 0 { return RDI; }
@@ -38,7 +43,6 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
 }
-fn x86_suffix(width: i64) -> const u8[:] { return if width == 64 { "q" } else { "l" }; }
 fn type_name(bits: i64, signed: bool) -> const u8[:] { return save_text(str(if signed { "i" } else { "u" }, bits)); }
 
 // The value whose register holds v: v, or for a conversion that leaves the
@@ -65,7 +69,7 @@ fn register_free(r: i64, i: i64) -> bool {
     return true;
 }
 // A free register at instruction i: rax first, rcx only where no shift
-// needs %cl. None fails the function, which then stays in C.
+// needs cl. None fails the function, which then stays in C.
 fn free_register(i: i64) -> i64 {
     for r in [RAX, RDX, RSI, RDI, R8, R9, R10, R11, RCX] {
         if r == RCX && now.asm_cl { continue; }
@@ -74,12 +78,14 @@ fn free_register(i: i64) -> i64 {
     now.asm_failed = true;
     return RAX;
 }
-// Loads a constant with the shortest form that holds it.
+// Loads a constant with the shortest form that holds it: a 32-bit
+// destination for one of 32 bits, which zeroes the upper half (nasm writes
+// `mov r64, n` for such an n as that), and otherwise `mov r64, n`, which
+// nasm writes with a sign-extended 32-bit field where n fits one and with
+// the 64-bit field (movabsq) where it does not.
 fn load_constant(value: u64, r: i64) {
-    let signed = value as! i64;
-    if value <= 4294967295 { x86("movl", str("$", value, ", ", x86_register(r, 32))); }
-    else if signed >= -2147483648 && signed < 0 { x86("movq", str("$", signed, ", ", x86_register(r, 64))); }
-    else { x86("movabsq", str("$", signed, ", ", x86_register(r, 64))); }
+    if value <= 4294967295 { x86("mov", str(x86_register(r, 32), ", ", value)); }
+    else { x86("mov", str(x86_register(r, 64), ", ", value as! i64)); }
 }
 // The register an operand is in at instruction i: its holder's, or for a
 // constant one it is loaded into for i alone.
@@ -103,16 +109,24 @@ fn dies(v: ValueId, i: i64) -> bool {
 fn in_place(a: ValueId, ra: i64, i: i64) -> i64 {
     if dies(a, i) { return ra; }
     let d = free_register(i);
-    x86("movq", str(x86_register(ra, 64), ", ", x86_register(d, 64)));
+    x86("mov", str(x86_register(d, 64), ", ", x86_register(ra, 64)));
     return d;
 }
-// Register d gets the low `bits` of register s, extended as the type is.
-fn extend(s: i64, d: i64, bits: i64, signed: bool) {
+// The low `bits` of register s, extended as the type is, into register d at
+// instruction i, or into another free register where d and s are both rax
+// and the extension is movsxd's (cdqe to nasm). Returns the register.
+fn extend(i: i64, s: i64, d: i64, bits: i64, signed: bool) -> i64 {
     let from = x86_register(s, bits);
-    if bits == 64 { if s != d { x86("movq", str(from, ", ", x86_register(d, 64))); } return; }
-    if bits == 32 { x86(if signed { "movslq" } else { "movl" }, str(from, ", ", x86_register(d, if signed { 64 } else { 32 }))); return; }
-    if bits == 16 { x86(if signed { "movswq" } else { "movzwl" }, str(from, ", ", x86_register(d, if signed { 64 } else { 32 }))); return; }
-    x86(if signed { "movsbq" } else { "movzbl" }, str(from, ", ", x86_register(d, if signed { 64 } else { 32 })));
+    if bits == 64 { if s != d { x86("mov", str(x86_register(d, 64), ", ", from)); } return d; }
+    if bits == 32 && signed {
+        var e = d;
+        if s == RAX && d == RAX { now.asm_scratch |= 1 << RAX; e = free_register(i); }
+        x86("movsxd", str(x86_register(e, 64), ", ", from));
+        return e;
+    }
+    if bits == 32 { x86("mov", str(x86_register(d, 32), ", ", from)); return d; }
+    x86(if signed { "movsx" } else { "movzx" }, str(x86_register(d, if signed { 64 } else { 32 }), ", ", from));
+    return d;
 }
 // The immediate a 32- or 64-bit operation takes for a constant of its type,
 // as AsmRead checks it: a 32-bit one any constant of 32 bits or fewer, a
@@ -122,8 +136,8 @@ fn immediate_fits(value: u64, width: i64) -> bool {
     return width == 32 || (signed >= -2147483648 && signed <= 2147483647);
 }
 fn immediate(x: IrValue, width: i64) -> const u8[:] {
-    if width == 64 || x.signed { return save_text(str("$", x.constant as! i64)); }
-    return save_text(str("$", x.constant));
+    if width == 64 || x.signed { return save_text(str(x.constant as! i64)); }
+    return save_text(str(x.constant));
 }
 
 // The width an operation is done in, and whether its result needs extending
@@ -150,38 +164,40 @@ fn x86_mnemonic(op: i64) -> const u8[:] {
 // The result of instruction i is in register d.
 fn define(i: i64, d: i64) {
     let x = ctx.ir_values[i];
-    if rewidens(x) { extend(d, d, x.bits, x.signed); }
-    ctx.ir_values[i].home = d;
+    var r = d;
+    if rewidens(x) { r = extend(i, d, d, x.bits, x.signed); }
+    ctx.ir_values[i].home = r;
 }
 
-// + - * & | ^: `op b, d` with d a's register or a copy of a, b an
-// immediate where it fits. d never takes b's register while b is read.
+// + - * & | ^: `op d, b` with d a's register or a copy of a, b an
+// immediate where it fits. d never takes b's register while b is read. A
+// product by an immediate is `imul d, a, n`: nasm writes `imul d, n` as that.
 fn select_binary(i: i64) {
     let x = ctx.ir_values[i];
     var a = the_value(x.a); var b = the_value(x.b);
     let commutes = x.op != IR_SUB;
     if commutes && ctx.ir_values[a].op == IR_CONST && ctx.ir_values[b].op != IR_CONST { let t = a; a = b; b = t; }
     let width = x86_width(x);
-    let mnemonic = save_text(str(x86_mnemonic(x.op), x86_suffix(width)));
+    let mnemonic = x86_mnemonic(x.op);
     let right = ctx.ir_values[b];
     if right.op == IR_CONST && immediate_fits(right.constant, width) {
         let ra = operand_register(a, i);
         if x.op == IR_MUL {
             let d = if dies(a, i) { ra } else { free_register(i) };
-            x86(mnemonic, str(immediate(right, width), ", ", x86_register(ra, width), ", ", x86_register(d, width)));
+            x86(mnemonic, str(x86_register(d, width), ", ", x86_register(ra, width), ", ", immediate(right, width)));
             define(i, d); return;
         }
         let d = in_place(a, ra, i);
-        x86(mnemonic, str(immediate(right, width), ", ", x86_register(d, width)));
+        x86(mnemonic, str(x86_register(d, width), ", ", immediate(right, width)));
         define(i, d); return;
     }
     let ra = operand_register(a, i); let rb = operand_register(b, i);
     if !dies(a, i) && commutes && dies(b, i) {
-        x86(mnemonic, str(x86_register(ra, width), ", ", x86_register(rb, width)));
+        x86(mnemonic, str(x86_register(rb, width), ", ", x86_register(ra, width)));
         define(i, rb); return;
     }
     let d = in_place(a, ra, i);
-    x86(mnemonic, str(x86_register(rb, width), ", ", x86_register(d, width)));
+    x86(mnemonic, str(x86_register(d, width), ", ", x86_register(rb, width)));
     define(i, d);
 }
 // - and ~ in place. ~ of an unsigned 8- or 16-bit value flips its bits
@@ -191,13 +207,13 @@ fn select_unary(i: i64) {
     let a = the_value(x.a);
     let d = in_place(a, operand_register(a, i), i);
     let width = x86_width(x);
-    if x.op == IR_NEG { x86(str("neg", x86_suffix(width)), x86_register(d, width)); }
-    else if x.bits < 32 && !x.signed { x86("xorl", str("$", ((1 as u64) << x.bits) - 1, ", ", x86_register(d, 32))); }
-    else { x86(str("not", x86_suffix(width)), x86_register(d, width)); }
+    if x.op == IR_NEG { x86("neg", x86_register(d, width)); }
+    else if x.bits < 32 && !x.signed { x86("xor", str(x86_register(d, 32), ", ", ((1 as u64) << x.bits) - 1)); }
+    else { x86("not", x86_register(d, width)); }
     define(i, d);
 }
 // << and >>, the count taken modulo the width. A constant count is masked
-// here. Any other goes to %cl, which x86 masks to 5 bits for 8-, 16- and
+// here. Any other goes to cl, which x86 masks to 5 bits for 8-, 16- and
 // 32-bit shifts and to 6 for 64-bit ones, so an 8- or 16-bit count is
 // masked first. A signed >> by a count below the width is done in 64 bits
 // on the extended value, where it keeps the extension.
@@ -210,18 +226,19 @@ fn select_shift(i: i64) {
     if count.op == IR_CONST {
         if x.op == IR_SHR && x.signed { width = 64; }
         let d = in_place(a, operand_register(a, i), i);
-        x86(save_text(str(name, x86_suffix(width))), str("$", count.constant & ((x.bits - 1) as u64), ", ", x86_register(d, width)));
+        x86(name, str(x86_register(d, width), ", ", count.constant & ((x.bits - 1) as u64)));
         define(i, d); return;
     }
-    x86("movl", str(x86_register(operand_register(b, i), 32), ", %ecx"));
+    x86("mov", str("ecx, ", x86_register(operand_register(b, i), 32)));
     if x.bits < 32 {
-        x86("andl", str("$", x.bits - 1, ", %ecx"));
+        x86("and", str("ecx, ", x.bits - 1));
         if x.op == IR_SHR && x.signed { width = 64; }
     }
     let d = in_place(a, operand_register(a, i), i);
-    x86(save_text(str(name, x86_suffix(width))), str("%cl, ", x86_register(d, width)));
-    if x.op == IR_SHR && x.signed && width == 32 { extend(d, d, 32, true); }
-    define(i, d);
+    x86(name, str(x86_register(d, width), ", cl"));
+    var r = d;
+    if x.op == IR_SHR && x.signed && width == 32 { r = extend(i, d, d, 32, true); }
+    define(i, r);
 }
 // A conversion that changes the register: the low bits extended, into a's
 // register or a free one.
@@ -230,8 +247,7 @@ fn select_convert(i: i64) {
     let a = the_value(x.a);
     let ra = operand_register(a, i);
     let d = if dies(a, i) { ra } else { free_register(i) };
-    extend(ra, d, x.bits, x.signed);
-    ctx.ir_values[i].home = d;
+    ctx.ir_values[i].home = extend(i, ra, d, x.bits, x.signed);
 }
 
 // Appends the code of a lowered function, values first..last, to asm_text:
@@ -240,7 +256,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_failed = false; now.asm_cl = false;
     // Which register holds each value. Then, back from the return, which
     // values are read, the last instruction that reads each register, and
-    // whether a shift needs %cl.
+    // whether a shift needs cl.
     var i = first;
     var parameters = 0;
     while i <= last {
@@ -268,16 +284,16 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     let spec = ctx.specializations[id];
     let name = save_text(str("gg_function_", id));
     let token = ctx.tokens[ctx.symbols[spec.symbol].token];
-    format(ctx.asm_text, "\t.text\n# goose-goose: ", token.text, "(");
+    format(ctx.asm_text, "; goose-goose: ", token.text, "(");
     for p in parameters {
         let x = ctx.ir_values[first + p];
         if p > 0 { format(ctx.asm_text, ", "); }
         format(ctx.asm_text, type_name(x.bits, x.signed));
     }
     format(ctx.asm_text, ") -> ", type_name(ctx.ir_values[last].bits, ctx.ir_values[last].signed), ", line ", token.line, ", specialization ", id, "\n");
-    format(ctx.asm_text, "\t.globl\t", name, "\n\t.type\t", name, ", @function\n", name, ":\n");
+    format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
     // Each argument used is extended as its type is, where it arrives; one
-    // in rcx moves where a shift needs %cl.
+    // in rcx moves where a shift needs cl.
     i = first;
     while i < first + parameters {
         if ctx.ir_values[i].last_use >= 0 { ctx.ir_values[i].home = argument_register(ctx.ir_values[i].index); }
@@ -289,9 +305,8 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         if x.last_use >= 0 {
             if x.home == RCX && now.asm_cl {
                 let d = free_register(first + parameters);
-                extend(RCX, d, x.bits, x.signed);
-                ctx.ir_values[i].home = d;
-            } else if x.bits < 64 { extend(x.home, x.home, x.bits, x.signed); }
+                ctx.ir_values[i].home = extend(first + parameters, RCX, d, x.bits, x.signed);
+            } else if x.bits < 64 { extend(first + parameters, x.home, x.home, x.bits, x.signed); }
         }
         i++;
     }
@@ -310,13 +325,12 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     now.asm_scratch = 0;
     let result = the_value(ctx.ir_values[last].a);
     if ctx.ir_values[result].op == IR_CONST { load_constant(ctx.ir_values[result].constant, RAX); }
-    else if ctx.ir_values[holder(result)].home != RAX { x86("movq", str(x86_register(ctx.ir_values[holder(result)].home, 64), ", %rax")); }
-    x86("retq", "");
-    format(ctx.asm_text, "\t.size\t", name, ", .-", name, "\n");
+    else if ctx.ir_values[holder(result)].home != RAX { x86("mov", str("rax, ", x86_register(ctx.ir_values[holder(result)].home, 64))); }
+    x86("ret", "");
     return !now.asm_failed;
 }
 // Lowers and assembles each function the backend takes, into one file
-// gg_function_<id>.s each in the directory, and marks it to be declared
+// gg_function_<id>.asm each in the directory, and marks it to be declared
 // extern in the C, without a body.
 fn assemble_program(directory: const u8[:]) {
     let separator = if directory.len > 0 && directory[directory.len - 1] == '/' { "" } else { "/" };
@@ -327,7 +341,7 @@ fn assemble_program(directory: const u8[:]) {
         if returned.past == 0 { continue; }
         let start = ctx.asm_text.len;
         if !assemble_function(id, first, the_value(returned)) { continue; }
-        if !write_file(str(directory, separator, "gg_function_", id, ".s"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
+        if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[id].assembly = true;
     }
 }

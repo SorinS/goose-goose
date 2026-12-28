@@ -5,32 +5,42 @@
 //	(a) the host goose, `goose run program.goose`;
 //	(b) goose-goose's C (`-o out.c`), built with the C compiler;
 //	(c) goose-goose's C with `-s dir`, which leaves out the functions the
-//	    backend takes and writes each as dir/gg_function_<id>.s, linked
-//	    with those files.
+//	    backend takes and writes each as dir/gg_function_<id>.asm, NASM
+//	    text, assembled by the assembler (-as, nasm by default) and linked.
 //
-// All three must match exactly. Before (c) is linked, every .s file is
-// checked against the form Doppio's AsmRead reads (tools/asmread at Doppio
-// 519cff12133ef034313107a7b46c8822be52f905): `.text` first, `.globl`,
-// `.type N, @function`, the label, instructions, `retq` and `.size N, .-N`;
-// only the registers the caller saves; no memory operand and no label
-// operand; every instruction form a row of the allowed-instruction list
-// marked `allowed`, read as AsmRead's formKeys reads it; and immediates
-// in the ranges AsmRead's checkInstr accepts. The list is Doppio's
-// tools/asmread/allowed-instructions.tsv at that commit, unchanged, in
+// All three must match exactly. Before (c) is linked, every .asm file is
+// checked against the form Graken's asm_text_nasm reads (goose-graken's
+// Graken/Nasm/AsmText.lean, which follows Doppio's AsmRead): `section
+// .text`, `global gg_function_<id>`, the label, instructions and `ret`; only
+// the registers the caller saves; no memory operand and no label operand.
+// Each instruction's AT&T spelling, as Graken's ATT.attLine writes it in
+// AsmRead's conventions (the mnemonic with its width's suffix, `movslq`,
+// `movzbl`, `movabsq`, `retq`, the operands in AT&T's order), must be a
+// form of the allowed-instruction list marked `allowed`, read as AsmRead's
+// formKeys reads it, with immediates in the ranges AsmRead's checkInstr
+// accepts. The list is Doppio's tools/asmread/allowed-instructions.tsv at
+// commit 519cff12133ef034313107a7b46c8822be52f905, unchanged, in
 // tests/doppio (Apache-2.0, as goose-goose is; SHA-256 cf9263a9...cceea).
+// The check also refuses the spellings nasm assembles as another
+// instruction than the text says (Graken's README lists them): `imul r,
+// imm` (nasm writes `imul r, r, imm`), `mov r64, n` for 0 <= n < 2^32
+// (`mov r32, n`), `movsxd rax, eax`, `movsx eax, ax` and `movsx ax, al`
+// (cdqe, cwde, cbw) and `xchg` (its operands swapped), so that the bytes
+// decode to the program the file says.
 //
 // The `// asm:` lines of a program name the functions that must come out
 // as assembly, and none other may, so that a function falling back to C
 // fails the test rather than making it vacuous.
 //
-// (c) needs x86-64: on Linux x86-64 the files link as written (ELF); on
-// macOS they are rewritten for Mach-O (a leading underscore, no `.type`,
-// `.size` or comments) and built with -arch x86_64, which runs under Rosetta
-// on Apple silicon. Elsewhere only (a) and (b) run.
+// (c) needs x86-64: on Linux x86-64 the files are assembled as ELF (`-f
+// elf64`) and linked natively; on macOS as Mach-O (`-f macho64 --gprefix
+// _`, the leading underscore C symbols have there), linked with -arch
+// x86_64, which runs under Rosetta on Apple silicon. Elsewhere only (a) and
+// (b) run. -asflags replaces the format flags, for another assembler.
 //
 // Usage, from the repository's root (`make difftest`):
 //
-//	go run tests/difftest.go [-goose goose] [-gg build/stage1] [-cc cc] [-asm auto|elf|macho|none] [-forms] [-keep] tests/b1/*.goose
+//	go run tests/difftest.go [-goose goose] [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-asm auto|elf|macho|none] [-forms] [-keep] tests/b1/*.goose
 //
 // Each program's files are in a temporary work directory, which is removed
 // when all pass and kept, and named, when one fails or with -keep.
@@ -57,9 +67,11 @@ var (
 	hostGoose = flag.String("goose", envOr("GOOSE", "goose"), "the host goose")
 	gg        = flag.String("gg", "build/stage1", "the goose-goose compiler")
 	cc        = flag.String("cc", envOr("CC", "cc"), "the C compiler")
-	asmMode   = flag.String("asm", "auto", "how (c) links its .s files: elf, macho, none, or auto for this machine's")
+	assembler = flag.String("as", "nasm", "the assembler for the .asm files (nasm, or goose-asm's binary)")
+	asFlags   = flag.String("asflags", "", "the assembler's format flags (default: -f elf64, or -f macho64 --gprefix _ for -asm macho)")
+	asmMode   = flag.String("asm", "auto", "how (c) links its .asm files: elf, macho, none, or auto for this machine's")
 	allowed   = flag.String("allowed", "tests/doppio/allowed-instructions.tsv", "Doppio's allowed-instruction list")
-	showForms = flag.Bool("forms", false, "list the instruction forms the .s files use")
+	showForms = flag.Bool("forms", false, "list the instruction forms the .asm files use")
 	keep      = flag.Bool("keep", false, "keep the work directory")
 	timeout   = flag.Duration("timeout", 2*time.Minute, "the limit for each command")
 )
@@ -166,7 +178,7 @@ func expectedAssembly(path string) (map[string]bool, bool, error) {
 	return names, found, s.Err()
 }
 
-// ---- The form AsmRead reads -------------------------------------------
+// ---- The form asm_text_nasm reads ------------------------------------------
 
 // The rows of the allowed list marked `allowed`, keyed as AsmRead's
 // allowedForms keys them: "mnemonic\toperands".
@@ -188,8 +200,8 @@ func readAllowed(path string) (map[string]bool, error) {
 	return forms, nil
 }
 
-// The general-purpose registers by width, as AsmRead's Lines names them,
-// and the ones the caller saves, which alone may hold values here.
+// The general-purpose registers by width, as NASM names them, and the ones
+// the caller saves, which alone may hold values here.
 var registerBits = map[string]int{}
 var callerSaved = map[string]bool{}
 
@@ -218,7 +230,8 @@ var integerPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]*|0x[0-9a-f]+)$`)
 var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// AsmRead's parseInt: decimal without a leading zero, or 0x hex.
+// A number as goose-goose writes one, in decimal (or 0x hex), which nasm
+// and AsmRead's parseInt read alike.
 func parseImmediate(s string) (*bigInt, bool) {
 	if !integerPattern.MatchString(s) {
 		return nil, false
@@ -252,7 +265,8 @@ func (v *bigInt) within(lo uint64, hi uint64, hiIs64 bool) bool {
 	return hiIs64 || v.mag < hi
 }
 
-// What checkInstr requires of an immediate of an operation `bits` wide.
+// What checkInstr requires of an immediate of an operation `bits` wide,
+// given the instruction's AT&T mnemonic.
 func immediateOK(mnemonic string, v *bigInt, bits int) bool {
 	for _, p := range []string{"shl", "shr", "sar", "sal", "rol", "ror", "rcl", "rcr", "shld", "shrd"} {
 		if strings.HasPrefix(mnemonic, p) {
@@ -269,7 +283,7 @@ func immediateOK(mnemonic string, v *bigInt, bits int) bool {
 	}
 }
 
-// The width Kraken gives an instruction: its suffix's.
+// The width Kraken gives an AT&T mnemonic: its suffix's.
 func operationBits(mnemonic string) int {
 	switch mnemonic[len(mnemonic)-1] {
 	case 'q':
@@ -284,17 +298,102 @@ func operationBits(mnemonic string) int {
 	return 0
 }
 
-// Checks one .s file as goose-goose writes it: the layout, the registers,
+// The AT&T suffix of a width.
+func suffix(bits int) string {
+	switch bits {
+	case 64:
+		return "q"
+	case 32:
+		return "l"
+	case 16:
+		return "w"
+	}
+	return "b"
+}
+
+// One operand of a NASM instruction: a register, with its width, or an
+// immediate.
+type operand struct {
+	text string
+	reg  bool
+	bits int
+	imm  *bigInt
+}
+
+// The AT&T form of a NASM instruction of registers and immediates, as
+// Graken's ATT.attLine spells it: its mnemonic, and each operand's possible
+// kinds in AT&T's order (cl is cl or r8), or why it is refused.
+func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
+	// What nasm would assemble as another instruction than the text says.
+	switch {
+	case mnemonic == "xchg":
+		return "", nil, fmt.Errorf("nasm swaps xchg's register operands")
+	case mnemonic == "imul" && len(ops) == 2 && !ops[1].reg:
+		return "", nil, fmt.Errorf("nasm writes imul r, imm as imul r, r, imm: write the three operands")
+	case mnemonic == "mov" && len(ops) == 2 && ops[0].reg && ops[0].bits == 64 && !ops[1].reg && !ops[1].imm.neg && ops[1].imm.mag < 1<<32:
+		return "", nil, fmt.Errorf("nasm writes mov r64, n for 0 <= n < 2^32 as mov r32, n: write the 32-bit destination")
+	case mnemonic == "movsxd" && len(ops) == 2 && ops[0].text == "rax" && ops[1].text == "eax",
+		mnemonic == "movsx" && len(ops) == 2 && ops[0].text == "eax" && ops[1].text == "ax",
+		mnemonic == "movsx" && len(ops) == 2 && ops[0].text == "ax" && ops[1].text == "al":
+		return "", nil, fmt.Errorf("nasm writes it as cdqe, cwde or cbw")
+	}
+	kinds := func(o operand) []string {
+		switch {
+		case o.text == "cl":
+			return []string{"cl", "r8"}
+		case o.reg:
+			return []string{"r" + strconv.Itoa(o.bits)}
+		}
+		return []string{"imm"}
+	}
+	switch mnemonic {
+	case "ret":
+		if len(ops) != 0 {
+			return "", nil, fmt.Errorf("ret takes nothing")
+		}
+		return "retq", nil, nil
+	case "movsx", "movzx", "movsxd":
+		if len(ops) != 2 || !ops[0].reg || !ops[1].reg || ops[1].bits >= ops[0].bits || (mnemonic == "movsxd") != (ops[1].bits == 32) {
+			return "", nil, fmt.Errorf("bad operands")
+		}
+		return "mov" + mnemonic[3:4] + suffix(ops[1].bits) + suffix(ops[0].bits), [][]string{kinds(ops[1]), kinds(ops[0])}, nil
+	}
+	if len(ops) == 0 || !ops[0].reg {
+		return "", nil, fmt.Errorf("the destination is not a register")
+	}
+	bits := ops[0].bits
+	shift := strings.HasPrefix(mnemonic, "sh") || strings.HasPrefix(mnemonic, "sa") || strings.HasPrefix(mnemonic, "ro")
+	for k, o := range ops[1:] {
+		if o.reg && o.bits != bits && !(shift && k == 0 && o.text == "cl") {
+			return "", nil, fmt.Errorf("operand widths differ")
+		}
+	}
+	att := mnemonic + suffix(bits)
+	if mnemonic == "mov" && bits == 64 && len(ops) == 2 && !ops[1].reg && !ops[1].imm.within(1<<31, 1<<31, false) {
+		att = "movabsq"
+	}
+	var out [][]string
+	for k := len(ops) - 1; k >= 0; k-- {
+		if att == "movabsq" && !ops[k].reg {
+			out = append(out, []string{"imm64"})
+		} else {
+			out = append(out, kinds(ops[k]))
+		}
+	}
+	return att, out, nil
+}
+
+// Checks one .asm file as goose-goose writes it: the layout, the registers,
 // and each instruction's form. Returns the Goose function's name, from the
-// header comment, and the forms used.
+// header comment, and the forms used (as AT&T keys).
 func checkAssembly(path string, allowedForms map[string]bool) (string, []string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", nil, err
 	}
-	symbol := strings.TrimSuffix(filepath.Base(path), ".s")
+	symbol := strings.TrimSuffix(filepath.Base(path), ".asm")
 	if !namePattern.MatchString(symbol) || strings.Contains(symbol, "__") || !strings.HasPrefix(symbol, "gg_function_") {
-		return "", nil, fmt.Errorf("%s: not a file gg_function_<id>.s", path)
+		return "", nil, fmt.Errorf("%s: not a file gg_function_<id>.asm", path)
 	}
 	var function string
 	var forms []string
@@ -311,7 +410,7 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 			}
 		}
 		code := raw
-		if i := strings.IndexByte(code, '#'); i >= 0 {
+		if i := strings.IndexByte(code, ';'); i >= 0 {
 			comment := code[i+1:]
 			code = code[:i]
 			if strings.HasPrefix(comment, " goose-goose: ") && function == "" {
@@ -326,70 +425,56 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 			lines = append(lines, code)
 		}
 	}
-	if len(lines) < 6 {
+	if len(lines) < 4 {
 		return "", nil, fmt.Errorf("%s: too short", path)
 	}
-	head := []string{".text", ".globl " + symbol, ".type " + symbol + ", @function", symbol + ":"}
+	head := []string{"section .text", "global " + symbol, symbol + ":"}
 	for i, want := range head {
 		if lines[i] != want {
 			return "", nil, fmt.Errorf("%s: line %d of the code is %q, not %q", path, i+1, lines[i], want)
 		}
 	}
-	if last := lines[len(lines)-1]; last != ".size "+symbol+", .-"+symbol {
-		return "", nil, fmt.Errorf("%s: the last line is %q, not .size", path, last)
-	}
-	body := lines[4 : len(lines)-1]
-	if body[len(body)-1] != "retq" {
-		return "", nil, fmt.Errorf("%s: the last instruction is %q, not retq", path, body[len(body)-1])
+	body := lines[3:]
+	if body[len(body)-1] != "ret" {
+		return "", nil, fmt.Errorf("%s: the last line is %q, not ret", path, body[len(body)-1])
 	}
 	for _, line := range body {
-		if strings.HasPrefix(line, ".") || strings.HasSuffix(line, ":") || strings.Contains(line, ";") {
-			return "", nil, fmt.Errorf("%s: %q: only instructions between the label and .size", path, line)
-		}
 		mnemonic, rest, _ := strings.Cut(line, " ")
+		switch mnemonic {
+		case "section", "global", "extern", "static", "bits", "default":
+			return "", nil, fmt.Errorf("%s: %q: only instructions after the label", path, line)
+		}
+		if strings.HasSuffix(line, ":") {
+			return "", nil, fmt.Errorf("%s: %q: only instructions after the label", path, line)
+		}
 		if !mnemonicPattern.MatchString(mnemonic) {
 			return "", nil, fmt.Errorf("%s: %q: bad mnemonic", path, line)
 		}
-		if mnemonic == "retq" && rest != "" {
-			return "", nil, fmt.Errorf("%s: %q: retq takes nothing", path, line)
-		}
-		// AsmRead's kinds: a register by its width (%cl as cl or r8), an
-		// immediate as imm (imm64 for movabsq). No memory, no labels.
-		kinds := [][]string{}
+		var ops []operand
 		if rest != "" {
-			for _, operand := range strings.Split(rest, ",") {
-				operand = strings.TrimSpace(operand)
-				switch {
-				case strings.HasPrefix(operand, "%"):
-					name := operand[1:]
-					bits, ok := registerBits[name]
-					if !ok {
-						return "", nil, fmt.Errorf("%s: %q: unknown register %s", path, line, operand)
+			for _, o := range strings.Split(rest, ",") {
+				o = strings.TrimSpace(o)
+				if bits, ok := registerBits[o]; ok {
+					if !callerSaved[o] {
+						return "", nil, fmt.Errorf("%s: %q: %s is not a register the caller saves", path, line, o)
 					}
-					if !callerSaved[name] {
-						return "", nil, fmt.Errorf("%s: %q: %s is not a register the caller saves", path, line, operand)
-					}
-					if name == "cl" {
-						kinds = append(kinds, []string{"cl", "r8"})
-					} else {
-						kinds = append(kinds, []string{"r" + strconv.Itoa(bits)})
-					}
-				case strings.HasPrefix(operand, "$"):
-					v, ok := parseImmediate(operand[1:])
-					if !ok {
-						return "", nil, fmt.Errorf("%s: %q: bad immediate %s", path, line, operand)
-					}
-					if !immediateOK(mnemonic, v, operationBits(mnemonic)) {
-						return "", nil, fmt.Errorf("%s: %q: immediate %s out of range", path, line, operand)
-					}
-					if mnemonic == "movabsq" {
-						kinds = append(kinds, []string{"imm64"})
-					} else {
-						kinds = append(kinds, []string{"imm"})
-					}
-				default:
-					return "", nil, fmt.Errorf("%s: %q: %s is a memory or label operand", path, line, operand)
+					ops = append(ops, operand{text: o, reg: true, bits: bits})
+					continue
 				}
+				v, ok := parseImmediate(o)
+				if !ok {
+					return "", nil, fmt.Errorf("%s: %q: %s is a memory or label operand, or no number", path, line, o)
+				}
+				ops = append(ops, operand{text: o, imm: v})
+			}
+		}
+		att, kinds, err := attForm(mnemonic, ops)
+		if err != nil {
+			return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
+		}
+		for _, o := range ops {
+			if o.imm != nil && !immediateOK(att, o.imm, operationBits(att)) {
+				return "", nil, fmt.Errorf("%s: %q: immediate %s out of range", path, line, o.text)
 			}
 		}
 		keys := []string{""}
@@ -411,41 +496,55 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 			if k == "" {
 				k = "-"
 			}
-			if allowedForms[mnemonic+"\t"+k] {
-				form = mnemonic + " " + k
+			if allowedForms[att+"\t"+k] {
+				form = att + " " + k
 				break
 			}
 		}
 		if form == "" {
-			return "", nil, fmt.Errorf("%s: %q: the form is not allowed", path, line)
+			return "", nil, fmt.Errorf("%s: %q: the form (%s) is not allowed", path, line, att)
 		}
 		forms = append(forms, form)
 	}
 	if function == "" {
-		return "", nil, fmt.Errorf("%s: no '# goose-goose: name(...)' comment", path)
+		return "", nil, fmt.Errorf("%s: no '; goose-goose: name(...)' comment", path)
 	}
 	return function, forms, nil
 }
 
-// The file for Mach-O: the symbol with a leading underscore, without the
-// ELF-only `.type` and `.size`, and without comments, some of which the
-// Darwin assembler would read as directives.
-func machO(data []byte) []byte {
-	var out bytes.Buffer
-	for _, line := range strings.SplitAfter(string(data), "\n") {
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case trimmed == "" || strings.HasPrefix(trimmed, "#"):
-		case strings.HasPrefix(trimmed, ".type") || strings.HasPrefix(trimmed, ".size"):
-		case strings.HasPrefix(trimmed, ".globl"):
-			out.WriteString("\t.globl\t_" + strings.TrimSpace(strings.TrimPrefix(trimmed, ".globl")) + "\n")
-		case strings.HasSuffix(trimmed, ":"):
-			out.WriteString("_" + trimmed + "\n")
-		default:
-			out.WriteString(line)
-		}
+// The assembler's format flags for a link mode.
+func assemblerFlags(mode string) []string {
+	if *asFlags != "" {
+		return strings.Fields(*asFlags)
 	}
-	return out.Bytes()
+	if mode == "macho" {
+		return []string{"-f", "macho64", "--gprefix", "_"}
+	}
+	return []string{"-f", "elf64"}
+}
+
+// Assembles each .asm file into an object beside it.
+func assemble(files []string, mode string) ([]string, error) {
+	var objects []string
+	for _, f := range files {
+		o := strings.TrimSuffix(f, ".asm") + ".o"
+		args := append(append([]string{}, assemblerFlags(mode)...), "-o", o, f)
+		if err := build(*assembler, args...); err != nil {
+			return nil, err
+		}
+		objects = append(objects, o)
+	}
+	return objects, nil
+}
+
+// The C compiler's arguments that link the assembler's objects with C for
+// a link mode: x86-64 on macOS, and on Linux a stack that is not
+// executable, which nasm's objects do not ask for.
+func linkFlags(mode string, args []string) []string {
+	if mode == "macho" {
+		return append([]string{"-arch", "x86_64"}, args...)
+	}
+	return append(args, "-Wl,-z,noexecstack")
 }
 
 // ---- One program ---------------------------------------------------------
@@ -499,7 +598,7 @@ func testProgram(program, work, mode string, allowedForms map[string]bool) (repo
 	if err := build(*gg, "-o", hFile, "-s", sDir, program); err != nil {
 		return rep, err
 	}
-	files, err := filepath.Glob(filepath.Join(sDir, "*.s"))
+	files, err := filepath.Glob(filepath.Join(sDir, "*.asm"))
 	if err != nil {
 		return rep, err
 	}
@@ -539,29 +638,12 @@ func testProgram(program, work, mode string, allowedForms map[string]bool) (repo
 			return rep, fmt.Errorf("assembly expected for %v but not written; written for %v but not expected", missing, extra)
 		}
 	}
-	link := []string{"-O2", "-w", "-o", hExe, hFile}
-	if mode == "macho" {
-		mDir := filepath.Join(dir, "macho")
-		if err := os.MkdirAll(mDir, 0o755); err != nil {
-			return rep, err
-		}
-		for _, f := range files {
-			data, err := os.ReadFile(f)
-			if err != nil {
-				return rep, err
-			}
-			m := filepath.Join(mDir, filepath.Base(f))
-			if err := os.WriteFile(m, machO(data), 0o644); err != nil {
-				return rep, err
-			}
-			link = append(link, m)
-		}
-		link = append([]string{"-arch", "x86_64"}, link...)
-	} else {
-		link = append(link, files...)
-		link = append(link, "-Wl,-z,noexecstack")
+	objects, err := assemble(files, mode)
+	if err != nil {
+		return rep, err
 	}
-	if err := build(*cc, append(link, libraries()...)...); err != nil {
+	link := append([]string{"-O2", "-w", "-o", hExe, hFile}, objects...)
+	if err := build(*cc, append(linkFlags(mode, link), libraries()...)...); err != nil {
 		return rep, err
 	}
 	hybrid, err := run("", hExe)
@@ -605,6 +687,12 @@ func main() {
 	for _, p := range []*string{gg} {
 		if abs, err := filepath.Abs(*p); err == nil {
 			*p = abs
+		}
+	}
+	if mode != "none" {
+		if _, err := exec.LookPath(*assembler); err != nil {
+			fmt.Fprintf(os.Stderr, "difftest: the assembler: %v\n", err)
+			os.Exit(2)
 		}
 	}
 	work, err := os.MkdirTemp("", "difftest-")
