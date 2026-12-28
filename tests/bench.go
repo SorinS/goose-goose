@@ -1,0 +1,876 @@
+// bench: how fast goose-goose's assembly is against the C it replaces.
+//
+// The rule it checks: a function may move from the C file to assembly only
+// if it is at least as fast as its C version. For each program (`make bench`
+// takes tests/b1 and tests/bench):
+//
+//   - Per function. Each function the backend takes (`-s dir`, assembled by
+//     the assembler as difftest assembles it) is timed against its C
+//     version: goose-goose's C for the program (`-o out.c`), with the
+//     function renamed, defined outside the file and `noinline`, built by the
+//     same C compiler with the same flags (-O2) in a file of its own, so that
+//     both are opaque calls. A second copy of the C, built from the same text
+//     under other names (`d_`), is timed as a third contender: it is the
+//     same machine code at another address, so its ratio to the first copy is
+//     the noise of the measurement. One loop function per signature calls
+//     each contender through a function pointer that it cannot see through,
+//     over 512 sets of random arguments: in `thr` mode the calls are
+//     independent (throughput); in `lat` mode the first argument of each call
+//     depends on the previous result (latency, as in ChaCha20's chained
+//     steps). Each run times every function, mode and contender once, in an
+//     order that rotates; a function's time is the median of the runs, in ns
+//     a call, loop included.
+//   - Placement. A call and its loop take about five cycles, so one cycle is
+//     20%, and where code lands relative to 32-byte boundaries can move a
+//     call by a cycle: the same C, built into two programs, timed a cycle
+//     apart. So the timing program puts every function at a 64-byte boundary
+//     and every loop at a 32-byte one: -falign-functions=64 -falign-loops=32
+//     for the C, and on Linux the assembly objects' .text realigned to 64 by
+//     objcopy (a copy for timing; the bytes are the same). Only the code then
+//     differs. The whole programs are built as they would be, -O2 alone.
+//   - Instructions a call: the .asm file's lines, and the C version's
+//     instructions up to its ret, from objdump of its object. Both are
+//     straight-line code, so these are what a call executes. (perf stat's
+//     counters need perf_event_paranoid <= 2, or root, where they are not
+//     available.)
+//   - The gate. A function fails if its assembly is slower than its C by
+//     more than the noise threshold in either mode. Each failure is timed
+//     again with -recheck times the runs, and only failures that stay count.
+//     The run reports its own C-against-C ratios, and warns where they
+//     exceed the threshold: then the machine is too noisy for the gate to
+//     mean anything. bench exits 1 if a function fails, unless -report-only.
+//     The threshold, 5%, comes from three runs with each compiler on the
+//     Linux box the gate is meant for (an i7-8700, the runs pinned to one
+//     CPU): the second C copy was within 2.5% of the first in 95% of the
+//     timings and within 5% to 10% at most (before rechecks), and the
+//     assembly's ratios fall into two groups, within 4% and beyond 8%, with
+//     the same verdicts in every run.
+//   - Whole programs, reported apart and not gated: each program built from
+//     goose-goose's C alone and from its C with the assembly, run -wholeruns
+//     times each, alternately, the median wall time of each. Here the C
+//     compiler can inline a small function into its caller and assembly
+//     cannot; the per-function numbers do not show that.
+//
+// Usage, from the repository's root (`make bench`):
+//
+//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 7] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-work build/bench] [-tag name] programs...
+//
+// On Linux, -cpu N pins every timed run to that CPU with taskset. The
+// results go to the work directory: <tag>-functions.tsv, <tag>-programs.tsv
+// and <tag>-code.txt, each function's assembly beside its C version's
+// disassembly.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	gg         = flag.String("gg", "build/stage1", "the goose-goose compiler")
+	cc         = flag.String("cc", envOr("CC", "cc"), "the C compiler")
+	copt       = flag.String("copt", "-O2", "the C compiler's optimization flags, for both versions")
+	assembler  = flag.String("as", "nasm", "the assembler for the .asm files (nasm, or goose-asm's binary)")
+	asFlags    = flag.String("asflags", "", "the assembler's format flags (default: -f elf64 on Linux, -f macho64 --gprefix _ on macOS)")
+	runs       = flag.Int("runs", 7, "the timed runs of each function, mode and contender (at least 5)")
+	target     = flag.Duration("target", 2*time.Millisecond, "how long one timing of the first C copy takes, at least")
+	noise      = flag.Float64("noise", 0.05, "the gate's threshold: how much slower than its C a function may time, as a fraction")
+	recheck    = flag.Int("recheck", 3, "the failures are timed again with this many times the runs")
+	wholeRuns  = flag.Int("wholeruns", 7, "the runs of each whole program, each way")
+	cpu        = flag.Int("cpu", -1, "the CPU to pin timed runs to (Linux, with taskset); -1 for none")
+	reportOnly = flag.Bool("report-only", false, "report, and exit 0 whatever the gate says")
+	workFlag   = flag.String("work", "build/bench", "the work directory")
+	tag        = flag.String("tag", "", "the name of this run's result files (default: the C compiler's)")
+	timeout    = flag.Duration("timeout", 10*time.Minute, "the limit for each command")
+)
+
+func envOr(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// ---- Commands --------------------------------------------------------------
+
+type result struct {
+	code   int
+	stdout []byte
+	stderr []byte
+}
+
+func run(dir string, name string, args ...string) (result, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
+	r := result{stdout: out.Bytes(), stderr: errOut.Bytes()}
+	if ctx.Err() == context.DeadlineExceeded {
+		return r, fmt.Errorf("%s timed out after %v", name, *timeout)
+	}
+	if exit, ok := err.(*exec.ExitError); ok {
+		r.code = exit.ExitCode()
+		return r, nil
+	}
+	return r, err
+}
+
+func build(name string, args ...string) error {
+	r, err := run("", name, args...)
+	if err == nil && r.code != 0 {
+		err = fmt.Errorf("exit status %d", r.code)
+	}
+	if err != nil {
+		return fmt.Errorf("%s %s: %v\n%s", name, strings.Join(args, " "), err, tail(r.stderr, 20))
+	}
+	return nil
+}
+
+func tail(b []byte, lines int) string {
+	all := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(all) > lines {
+		all = all[len(all)-lines:]
+	}
+	return strings.Join(all, "\n")
+}
+
+// A timed command: pinned to -cpu where taskset is there.
+func pinned(exe string, args ...string) (string, []string) {
+	if *cpu >= 0 && runtime.GOOS == "linux" {
+		if ts, err := exec.LookPath("taskset"); err == nil {
+			return ts, append([]string{"-c", strconv.Itoa(*cpu), exe}, args...)
+		}
+	}
+	return exe, args
+}
+
+func libraries() []string {
+	if runtime.GOOS == "linux" {
+		return []string{"-lm"}
+	}
+	return nil
+}
+
+// macOS runs the assembly as x86-64 under Rosetta; elsewhere it must be
+// x86-64 Linux.
+func macho() bool { return runtime.GOOS == "darwin" }
+
+func assemblerFlags() []string {
+	if *asFlags != "" {
+		return strings.Fields(*asFlags)
+	}
+	if macho() {
+		return []string{"-f", "macho64", "--gprefix", "_"}
+	}
+	return []string{"-f", "elf64"}
+}
+
+// The C compiler's flags: the optimization, and x86-64 on macOS.
+func cflags() []string {
+	f := strings.Fields(*copt)
+	if macho() {
+		f = append([]string{"-arch", "x86_64"}, f...)
+	}
+	return append(f, "-w")
+}
+
+// The timing program's C flags: every function at a 64-byte boundary and
+// every loop at a 32-byte one, so that placement does not move the times.
+func timingCflags() []string {
+	return append(cflags(), "-falign-functions=64", "-falign-loops=32")
+}
+
+// An assembly object's copy for the timing program, its .text aligned to
+// 64 bytes as the C's functions are: with objcopy on Linux; on macOS, where
+// no timing counts, the object itself.
+func alignedObject(o string) (string, error) {
+	if macho() {
+		return o, nil
+	}
+	a := strings.TrimSuffix(o, ".o") + ".a64.o"
+	if err := build("objcopy", "--set-section-alignment", ".text=64", o, a); err != nil {
+		return "", err
+	}
+	return a, nil
+}
+
+func linkFlags(args []string) []string {
+	if macho() {
+		return args
+	}
+	return append(args, "-Wl,-z,noexecstack")
+}
+
+// ---- What the backend took -------------------------------------------------
+
+// A function in assembly, as h.c declares it extern.
+type signature struct {
+	id     string
+	result string
+	params []string // the last is the stack base, which nothing reads
+}
+
+var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
+
+func externs(hFile string) ([]signature, error) {
+	data, err := os.ReadFile(hFile)
+	if err != nil {
+		return nil, err
+	}
+	var out []signature
+	for _, m := range externPattern.FindAllStringSubmatch(string(data), -1) {
+		sig := signature{id: m[2], result: m[1]}
+		for _, p := range strings.Split(m[3], ", ") {
+			words := strings.Fields(p)
+			sig.params = append(sig.params, strings.Join(words[:len(words)-1], " "))
+		}
+		out = append(out, sig)
+	}
+	return out, nil
+}
+
+// goose-goose's C with the functions in sigs renamed with a prefix,
+// defined outside the file and never inlined, and main renamed.
+func renamedC(cText, prefix string, sigs []signature) string {
+	text := cText
+	for _, sig := range sigs {
+		name := regexp.MustCompile(`\bgg_function_` + sig.id + `\b`)
+		text = name.ReplaceAllString(text, prefix+"gg_function_"+sig.id)
+		decl := regexp.MustCompile(`(?m)^static ([a-z0-9_]+ ` + prefix + `gg_function_` + sig.id + `\()`)
+		text = decl.ReplaceAllString(text, "__attribute__((noinline)) $1")
+	}
+	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + text
+}
+
+// The Goose name of each function, from its .asm file's header comment.
+func gooseName(asmFile string) string {
+	data, err := os.ReadFile(asmFile)
+	if err != nil {
+		return "?"
+	}
+	line := strings.SplitN(string(data), "\n", 2)[0]
+	rest, ok := strings.CutPrefix(line, "; goose-goose: ")
+	if !ok {
+		return "?"
+	}
+	if j := strings.IndexByte(rest, '('); j > 0 {
+		return rest[:j]
+	}
+	return "?"
+}
+
+// The instructions of an .asm file (all after the label but comments).
+func asmInstructions(asmFile string) (int, string) {
+	data, err := os.ReadFile(asmFile)
+	if err != nil {
+		return 0, ""
+	}
+	n, body, seenLabel := 0, []string{}, false
+	for _, line := range strings.Split(string(data), "\n") {
+		code := line
+		if i := strings.IndexByte(code, ';'); i >= 0 {
+			code = code[:i]
+		}
+		code = strings.TrimSpace(code)
+		if code == "" {
+			continue
+		}
+		if strings.HasSuffix(code, ":") {
+			seenLabel = true
+			continue
+		}
+		if seenLabel {
+			n++
+			body = append(body, "\t"+strings.Join(strings.Fields(code), " "))
+		}
+	}
+	return n, strings.Join(body, "\n")
+}
+
+// Each C version's instructions up to its first ret, from objdump.
+func cInstructions(object string) (map[string]int, map[string]string, error) {
+	r, err := run("", "objdump", "-d", "--no-show-raw-insn", object)
+	if err != nil {
+		return nil, nil, err
+	}
+	if r.code != 0 {
+		return nil, nil, fmt.Errorf("objdump: %s", tail(r.stderr, 5))
+	}
+	counts, text := map[string]int{}, map[string]string{}
+	symbol := regexp.MustCompile(`^[0-9a-f]+ <_?c_gg_function_([0-9]+)>:$`)
+	insn := regexp.MustCompile(`^\s+[0-9a-f]+:\s+(.*)$`)
+	current, done := "", false
+	var body []string
+	flush := func() {
+		if current != "" {
+			text[current] = strings.Join(body, "\n")
+		}
+	}
+	for _, line := range strings.Split(string(r.stdout), "\n") {
+		if m := symbol.FindStringSubmatch(line); m != nil {
+			flush()
+			current, done, body = m[1], false, nil
+			continue
+		}
+		if strings.HasSuffix(line, ">:") {
+			flush()
+			current = ""
+			continue
+		}
+		if current == "" || done {
+			continue
+		}
+		if m := insn.FindStringSubmatch(line); m != nil {
+			ins := strings.Join(strings.Fields(m[1]), " ")
+			counts[current]++
+			body = append(body, "\t"+ins)
+			if strings.HasPrefix(ins, "ret") {
+				done = true
+			}
+		}
+	}
+	flush()
+	return counts, text, nil
+}
+
+// ---- The timing program ----------------------------------------------------
+
+// The contenders, in the timing program's order.
+var contenders = []string{"asm", "c", "c2"}
+var modes = []string{"thr", "lat"}
+
+// The C program that times every function: argv[1] the runs, argv[2] the
+// target nanoseconds of one timing, argv[3] a comma-separated list of the
+// function ids to time (all where absent). It prints `iters ID N` for each
+// function, then `t RUN ID MODE CONTENDER NS` for each timing (the whole
+// loop's nanoseconds, for N calls).
+func timingProgram(sigs []signature) string {
+	var b strings.Builder
+	b.WriteString(`#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#define N 512
+static uint64_t R[5][N];
+static uint64_t state = 0x9E3779B97F4A7C15u;
+static uint64_t next(void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; }
+static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+static volatile uint64_t sink;
+static void warm(uint64_t ns) { uint64_t end = now() + ns, x = 1; while (now() < end) { for (int i = 0; i < 1000; i++) x = x * 6364136223846793005u + 1; } sink = x; }
+`)
+	for _, sig := range sigs {
+		n := len(sig.params) - 1
+		id := sig.id
+		fmt.Fprintf(&b, "typedef %s (*fp_%s)(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "extern %s gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "extern %s d_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "static fp_%s volatile fps_%s[3] = {gg_function_%s, c_gg_function_%s, d_gg_function_%s};\n", id, id, id, id, id)
+		var thrArgs, latArgs []string
+		for k := 0; k < n; k++ {
+			thrArgs = append(thrArgs, fmt.Sprintf("(%s)R[%d][j]", sig.params[k], k))
+			if k == 0 {
+				latArgs = append(latArgs, fmt.Sprintf("(%s)(R[0][j] ^ x)", sig.params[k]))
+			} else {
+				latArgs = append(latArgs, fmt.Sprintf("(%s)R[%d][j]", sig.params[k], k))
+			}
+		}
+		thrArgs = append(thrArgs, "0")
+		latArgs = append(latArgs, "0")
+		fmt.Fprintf(&b, "__attribute__((noinline)) static uint64_t thr_%s(fp_%s f, long n) { uint64_t x = 0; for (long i = 0; i < n; i++) { long j = i & (N - 1); x += (uint64_t)f(%s); } return x; }\n",
+			id, id, strings.Join(thrArgs, ", "))
+		fmt.Fprintf(&b, "__attribute__((noinline)) static uint64_t lat_%s(fp_%s f, long n) { uint64_t x = 0; for (long i = 0; i < n; i++) { long j = i & (N - 1); x = (uint64_t)f(%s); } return x; }\n",
+			id, id, strings.Join(latArgs, ", "))
+		fmt.Fprintf(&b, "static uint64_t time_%s(int mode, int who, long n) { fp_%s f = fps_%s[who]; uint64_t t0 = now(); sink += mode ? lat_%s(f, n) : thr_%s(f, n); return now() - t0; }\n",
+			id, id, id, id, id)
+	}
+	b.WriteString("typedef uint64_t (*timer)(int, int, long);\n")
+	b.WriteString("static const struct { int id; timer t; } fns[] = {\n")
+	for _, sig := range sigs {
+		fmt.Fprintf(&b, "\t{%s, time_%s},\n", sig.id, sig.id)
+	}
+	b.WriteString(`};
+#define FNS (int)(sizeof fns / sizeof fns[0])
+int main(int argc, char **argv) {
+	int runs = argc > 1 ? atoi(argv[1]) : 7;
+	uint64_t target = argc > 2 ? strtoull(argv[2], 0, 10) : 2000000;
+	int chosen[FNS];
+	for (int f = 0; f < FNS; f++) chosen[f] = argc <= 3;
+	if (argc > 3) {
+		char *list = strdup(argv[3]);
+		for (char *p = strtok(list, ","); p; p = strtok(0, ","))
+			for (int f = 0; f < FNS; f++) if (fns[f].id == atoi(p)) chosen[f] = 1;
+	}
+	for (int k = 0; k < 5; k++) for (int j = 0; j < N; j++) R[k][j] = next();
+	warm(300000000u);
+	long iters[FNS];
+	for (int f = 0; f < FNS; f++) {
+		if (!chosen[f]) continue;
+		long n = 1000;
+		fns[f].t(0, 1, n);
+		while (fns[f].t(0, 1, n) < target) n *= 2;
+		iters[f] = n;
+		printf("iters %d %ld\n", fns[f].id, n);
+	}
+	for (int r = 0; r < runs; r++)
+		for (int f = 0; f < FNS; f++) {
+			if (!chosen[f]) continue;
+			for (int mode = 0; mode < 2; mode++)
+				for (int k = 0; k < 3; k++) {
+					int who = (k + r + f) % 3;
+					uint64_t t = fns[f].t(mode, who, iters[f]);
+					printf("t %d %d %d %d %llu\n", r, fns[f].id, mode, who, (unsigned long long)t);
+				}
+		}
+	return 0;
+}
+`)
+	return b.String()
+}
+
+// ---- One program -----------------------------------------------------------
+
+// A function's timings: the medians, in ns a call, by mode and contender.
+type function struct {
+	program    string
+	name       string
+	id         string
+	params     int
+	asmInsns   int
+	cInsns     int
+	median     [2][3]float64
+	iters      int64
+	rechecked  bool
+	failed     bool
+	failReason string
+}
+
+func (f *function) ratio(mode, who int) float64 { return f.median[mode][who] / f.median[mode][1] }
+
+type programBench struct {
+	name      string
+	dir       string
+	timingExe string
+	functions []*function
+	byID      map[string]*function
+	cOnlyExe  string
+	hybridExe string
+	cOnlyMs   float64
+	hybridMs  float64
+	outputsOK bool
+}
+
+func median(xs []float64) float64 {
+	s := append([]float64{}, xs...)
+	sort.Float64s(s)
+	if len(s) == 0 {
+		return math.NaN()
+	}
+	if len(s)%2 == 1 {
+		return s[len(s)/2]
+	}
+	return (s[len(s)/2-1] + s[len(s)/2]) / 2
+}
+
+// Builds a program's timing program, its two whole builds, and the code
+// listing, and fills in each function's instructions.
+func prepare(program, work string, code *strings.Builder) (*programBench, error) {
+	name := strings.TrimSuffix(filepath.Base(program), ".goose")
+	dir := filepath.Join(work, name)
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
+	sDir := filepath.Join(dir, "s")
+	if err := os.MkdirAll(sDir, 0o755); err != nil {
+		return nil, err
+	}
+	pb := &programBench{name: name, dir: dir, byID: map[string]*function{}}
+	cFile, hFile := filepath.Join(dir, "c.c"), filepath.Join(dir, "h.c")
+	if err := build(*gg, "-o", cFile, program); err != nil {
+		return nil, err
+	}
+	if err := build(*gg, "-o", hFile, "-s", sDir, program); err != nil {
+		return nil, err
+	}
+	files, err := filepath.Glob(filepath.Join(sDir, "*.asm"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	var objects, alignedObjects []string
+	for _, f := range files {
+		o := strings.TrimSuffix(f, ".asm") + ".o"
+		if err := build(*assembler, append(append([]string{}, assemblerFlags()...), "-o", o, f)...); err != nil {
+			return nil, err
+		}
+		a, err := alignedObject(o)
+		if err != nil {
+			return nil, err
+		}
+		objects, alignedObjects = append(objects, o), append(alignedObjects, a)
+	}
+	sigs, err := externs(hFile)
+	if err != nil {
+		return nil, err
+	}
+	if len(sigs) != len(files) {
+		return nil, fmt.Errorf("%s: h.c declares %d functions extern, and there are %d .asm files", name, len(sigs), len(files))
+	}
+	cText, err := os.ReadFile(cFile)
+	if err != nil {
+		return nil, err
+	}
+	// The two copies of the C versions, each its own object.
+	var cObjects []string
+	for _, prefix := range []string{"c_", "d_"} {
+		src := filepath.Join(dir, prefix+"funcs.c")
+		obj := filepath.Join(dir, prefix+"funcs.o")
+		if err := os.WriteFile(src, []byte(renamedC(string(cText), prefix, sigs)), 0o644); err != nil {
+			return nil, err
+		}
+		if err := build(*cc, append(timingCflags(), "-c", "-o", obj, src)...); err != nil {
+			return nil, err
+		}
+		cObjects = append(cObjects, obj)
+	}
+	timingC := filepath.Join(dir, "timing.c")
+	if err := os.WriteFile(timingC, []byte(timingProgram(sigs)), 0o644); err != nil {
+		return nil, err
+	}
+	pb.timingExe = filepath.Join(dir, "timing")
+	link := append(append(append(timingCflags(), "-o", pb.timingExe, timingC), cObjects...), alignedObjects...)
+	if err := build(*cc, append(linkFlags(link), libraries()...)...); err != nil {
+		return nil, err
+	}
+	// The whole programs.
+	pb.cOnlyExe, pb.hybridExe = filepath.Join(dir, "c-only"), filepath.Join(dir, "c-and-asm")
+	if err := build(*cc, append(append(cflags(), "-o", pb.cOnlyExe, cFile), libraries()...)...); err != nil {
+		return nil, err
+	}
+	link = append(append(cflags(), "-o", pb.hybridExe, hFile), objects...)
+	if err := build(*cc, append(linkFlags(link), libraries()...)...); err != nil {
+		return nil, err
+	}
+	// Instructions, and the listing.
+	cCounts, cText2, err := cInstructions(cObjects[0])
+	if err != nil {
+		return nil, err
+	}
+	for _, sig := range sigs {
+		asmFile := filepath.Join(sDir, "gg_function_"+sig.id+".asm")
+		f := &function{program: name, name: gooseName(asmFile), id: sig.id, params: len(sig.params) - 1, cInsns: cCounts[sig.id]}
+		var asmText string
+		f.asmInsns, asmText = asmInstructions(asmFile)
+		pb.functions = append(pb.functions, f)
+		pb.byID[sig.id] = f
+		fmt.Fprintf(code, "== %s %s (gg_function_%s): assembly %d instructions, C %d\n-- assembly\n%s\n-- C (%s %s)\n%s\n\n",
+			name, f.name, sig.id, f.asmInsns, f.cInsns, asmText, *cc, *copt, cText2[sig.id])
+	}
+	return pb, nil
+}
+
+// Times the functions (all, or those listed) with `runs` runs each, and
+// sets their medians.
+func timeFunctions(pb *programBench, runCount int, only []string) error {
+	args := []string{strconv.Itoa(runCount), strconv.FormatInt(target.Nanoseconds(), 10)}
+	if len(only) > 0 {
+		args = append(args, strings.Join(only, ","))
+	}
+	exe, exeArgs := pinned(pb.timingExe, args...)
+	r, err := run(pb.dir, exe, exeArgs...)
+	if err != nil {
+		return err
+	}
+	if r.code != 0 {
+		return fmt.Errorf("%s: exit status %d\n%s", pb.timingExe, r.code, tail(r.stderr, 10))
+	}
+	samples := map[string]*[2][3][]float64{}
+	iters := map[string]int64{}
+	s := bufio.NewScanner(bytes.NewReader(r.stdout))
+	for s.Scan() {
+		f := strings.Fields(s.Text())
+		switch {
+		case len(f) == 3 && f[0] == "iters":
+			n, _ := strconv.ParseInt(f[2], 10, 64)
+			iters[f[1]] = n
+		case len(f) == 6 && f[0] == "t":
+			mode, _ := strconv.Atoi(f[3])
+			who, _ := strconv.Atoi(f[4])
+			ns, _ := strconv.ParseFloat(f[5], 64)
+			if samples[f[2]] == nil {
+				samples[f[2]] = &[2][3][]float64{}
+			}
+			samples[f[2]][mode][who] = append(samples[f[2]][mode][who], ns/float64(iters[f[2]]))
+		}
+	}
+	for id, smp := range samples {
+		fn := pb.byID[id]
+		if fn == nil {
+			continue
+		}
+		fn.iters = iters[id]
+		for m := 0; m < 2; m++ {
+			for w := 0; w < 3; w++ {
+				fn.median[m][w] = median(smp[m][w])
+			}
+		}
+	}
+	return nil
+}
+
+// Runs both whole builds alternately and keeps the median wall times; their
+// outputs must be the same.
+func timeWhole(pb *programBench) error {
+	var cOnly, hybrid []float64
+	var outC, outH []byte
+	for k := 0; k < *wholeRuns; k++ {
+		for _, which := range []int{k % 2, 1 - k%2} {
+			exe := pb.cOnlyExe
+			if which == 1 {
+				exe = pb.hybridExe
+			}
+			name, args := pinned(exe)
+			t0 := time.Now()
+			r, err := run(pb.dir, name, args...)
+			ms := float64(time.Since(t0).Microseconds()) / 1000
+			if err != nil {
+				return err
+			}
+			if r.code != 0 {
+				return fmt.Errorf("%s: exit status %d", exe, r.code)
+			}
+			if which == 0 {
+				cOnly, outC = append(cOnly, ms), r.stdout
+			} else {
+				hybrid, outH = append(hybrid, ms), r.stdout
+			}
+		}
+	}
+	pb.cOnlyMs, pb.hybridMs = median(cOnly), median(hybrid)
+	pb.outputsOK = bytes.Equal(outC, outH)
+	if !pb.outputsOK {
+		return fmt.Errorf("%s: the C-only and the C-and-assembly builds print different output", pb.name)
+	}
+	return nil
+}
+
+// ---- Reporting -------------------------------------------------------------
+
+func percent(r float64) string { return fmt.Sprintf("%+.1f%%", (r-1)*100) }
+
+func quantile(xs []float64, q float64) float64 {
+	s := append([]float64{}, xs...)
+	sort.Float64s(s)
+	if len(s) == 0 {
+		return math.NaN()
+	}
+	k := int(math.Ceil(q*float64(len(s)))) - 1
+	if k < 0 {
+		k = 0
+	}
+	return s[k]
+}
+
+func main() {
+	flag.Parse()
+	programs := flag.Args()
+	if len(programs) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: go run tests/bench.go [flags] program.goose...")
+		os.Exit(2)
+	}
+	if *runs < 5 {
+		fmt.Fprintln(os.Stderr, "bench: -runs must be at least 5")
+		os.Exit(2)
+	}
+	if !macho() && !(runtime.GOOS == "linux" && runtime.GOARCH == "amd64") {
+		fmt.Fprintf(os.Stderr, "bench: the assembly runs on x86-64 Linux, or macOS under Rosetta, not %s/%s\n", runtime.GOOS, runtime.GOARCH)
+		os.Exit(2)
+	}
+	if abs, err := filepath.Abs(*gg); err == nil {
+		*gg = abs
+	}
+	if *tag == "" {
+		*tag = filepath.Base(*cc)
+	}
+	work, err := filepath.Abs(*workFlag)
+	if err == nil {
+		err = os.MkdirAll(work, 0o755)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		os.Exit(2)
+	}
+	ccVersion := "?"
+	if r, err := run("", *cc, "--version"); err == nil {
+		ccVersion = strings.SplitN(string(r.stdout), "\n", 2)[0]
+	}
+	fmt.Printf("bench: %s (%s) %s; assembler %s %s; functions at 64-byte boundaries; %d runs of %v a timing, median; gate %.1f%%; %s/%s",
+		*cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "), *runs, *target, *noise*100, runtime.GOOS, runtime.GOARCH)
+	if *cpu >= 0 {
+		fmt.Printf(", pinned to CPU %d", *cpu)
+	}
+	if macho() {
+		fmt.Printf(" (the assembly under Rosetta: no timing here counts)")
+	}
+	fmt.Println()
+	var code strings.Builder
+	var all []*function
+	var benches []*programBench
+	for _, p := range programs {
+		pb, err := prepare(p, work, &code)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			os.Exit(2)
+		}
+		if err := timeFunctions(pb, *runs, nil); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			os.Exit(2)
+		}
+		if err := timeWhole(pb); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			os.Exit(2)
+		}
+		benches = append(benches, pb)
+		all = append(all, pb.functions...)
+		fmt.Printf("  %-10s %3d functions timed; whole program %.1f ms in C, %.1f ms with assembly\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs)
+	}
+	// The noise: the second C copy against the first.
+	var aa []float64
+	for _, f := range all {
+		for m := 0; m < 2; m++ {
+			aa = append(aa, math.Abs(f.ratio(m, 2)-1))
+		}
+	}
+	aaP95, aaMax := quantile(aa, 0.95), quantile(aa, 1)
+	// The gate, with the failures timed again.
+	check := func(f *function) {
+		f.failed, f.failReason = false, ""
+		for m := 0; m < 2; m++ {
+			if f.ratio(m, 0) > 1+*noise {
+				f.failed = true
+				f.failReason += fmt.Sprintf(" %s %s", modes[m], percent(f.ratio(m, 0)))
+			}
+		}
+	}
+	for _, f := range all {
+		check(f)
+	}
+	for _, pb := range benches {
+		var again []string
+		for _, f := range pb.functions {
+			if f.failed {
+				again = append(again, f.id)
+			}
+		}
+		if len(again) == 0 || *recheck <= 1 {
+			continue
+		}
+		if err := timeFunctions(pb, *runs**recheck, again); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			os.Exit(2)
+		}
+		for _, id := range again {
+			pb.byID[id].rechecked = true
+			check(pb.byID[id])
+		}
+	}
+	// The per-function table.
+	var tsv strings.Builder
+	tsv.WriteString("program\tfunction\tid\tparams\tasm_insns\tc_insns\tthr_asm_ns\tthr_c_ns\tthr_c2_ns\tlat_asm_ns\tlat_c_ns\tlat_c2_ns\tthr_ratio\tlat_ratio\tverdict\n")
+	sort.SliceStable(all, func(i, j int) bool {
+		ri := math.Max(all[i].ratio(0, 0), all[i].ratio(1, 0))
+		rj := math.Max(all[j].ratio(0, 0), all[j].ratio(1, 0))
+		return ri > rj
+	})
+	failed, faster, same := 0, 0, 0
+	for _, f := range all {
+		verdict := "ok"
+		switch {
+		case f.failed:
+			verdict = "SLOWER"
+			failed++
+		case f.ratio(0, 0) < 1-*noise && f.ratio(1, 0) < 1-*noise:
+			verdict = "faster"
+			faster++
+		default:
+			same++
+		}
+		fmt.Fprintf(&tsv, "%s\t%s\t%s\t%d\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.4f\t%.4f\t%s\n",
+			f.program, f.name, f.id, f.params, f.asmInsns, f.cInsns,
+			f.median[0][0], f.median[0][1], f.median[0][2], f.median[1][0], f.median[1][1], f.median[1][2],
+			f.ratio(0, 0), f.ratio(1, 0), verdict)
+	}
+	fmt.Printf("\nper function (%d): assembly against its C, ns a call (loop included), median of %d runs; C2 is the C again at another address\n", len(all), *runs)
+	fmt.Printf("  %-10s %-14s %9s %9s %8s %8s %8s %8s %8s %8s  %s\n", "program", "function", "insns", "", "thr asm", "thr C", "thr", "lat asm", "lat C", "lat", "")
+	fmt.Printf("  %-10s %-14s %9s %9s %8s %8s %8s %8s %8s %8s  %s\n", "", "", "asm/C", "C2/C thr", "ns", "ns", "asm/C", "ns", "ns", "asm/C", "verdict")
+	for _, f := range all {
+		verdict := ""
+		if f.failed {
+			verdict = "SLOWER" + f.failReason
+		} else if f.rechecked {
+			verdict = "ok on recheck"
+		}
+		fmt.Printf("  %-10s %-14s %4d/%-4d %9s %8.2f %8.2f %8s %8.2f %8.2f %8s  %s\n", f.program, f.name, f.asmInsns, f.cInsns, percent(f.ratio(0, 2)),
+			f.median[0][0], f.median[0][1], percent(f.ratio(0, 0)), f.median[1][0], f.median[1][1], percent(f.ratio(1, 0)), verdict)
+	}
+	// The summary by instruction counts, and the whole programs.
+	moreInsns, fewerInsns, sameInsns := 0, 0, 0
+	for _, f := range all {
+		switch {
+		case f.asmInsns > f.cInsns:
+			moreInsns++
+		case f.asmInsns < f.cInsns:
+			fewerInsns++
+		default:
+			sameInsns++
+		}
+	}
+	fmt.Printf("\ninstructions a call: assembly more than C in %d functions, fewer in %d, the same in %d\n", moreInsns, fewerInsns, sameInsns)
+	var ptsv strings.Builder
+	ptsv.WriteString("program\tfunctions\tc_only_ms\tc_and_asm_ms\tratio\n")
+	fmt.Printf("\nwhole programs (not gated): median wall time of %d runs each, alternating\n", *wholeRuns)
+	fmt.Printf("  %-10s %9s %10s %12s %8s\n", "program", "functions", "C only ms", "C + asm ms", "asm/C")
+	for _, pb := range benches {
+		fmt.Printf("  %-10s %9d %10.1f %12.1f %8s\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs, percent(pb.hybridMs/pb.cOnlyMs))
+		fmt.Fprintf(&ptsv, "%s\t%d\t%.2f\t%.2f\t%.4f\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs, pb.hybridMs/pb.cOnlyMs)
+	}
+	for name, text := range map[string]string{"functions.tsv": tsv.String(), "programs.tsv": ptsv.String(), "code.txt": code.String()} {
+		if err := os.WriteFile(filepath.Join(work, *tag+"-"+name), []byte(text), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			os.Exit(2)
+		}
+	}
+	fmt.Printf("\nnoise, C2 against C over %d timings: 95%% within %.2f%%, all within %.2f%%; the gate's threshold is %.1f%%\n", len(aa), aaP95*100, aaMax*100, *noise*100)
+	noisy := aaP95 > *noise
+	if noisy {
+		fmt.Printf("bench: WARNING: the noise exceeds the threshold on this machine; the gate means little here\n")
+	}
+	fmt.Printf("results: %s/%s-{functions.tsv,programs.tsv,code.txt}\n", work, *tag)
+	fmt.Printf("gate: %d of %d functions slower than their C beyond %.1f%% (after rechecks), %d faster, %d within\n", failed, len(all), *noise*100, faster, same)
+	if failed > 0 && !*reportOnly {
+		fmt.Println("bench: FAIL")
+		os.Exit(1)
+	}
+	if failed > 0 {
+		fmt.Println("bench: the gate fails (report only)")
+	} else {
+		fmt.Println("bench: pass")
+	}
+}

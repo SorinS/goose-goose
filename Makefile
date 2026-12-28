@@ -3,10 +3,14 @@
 # output, checks that they emit identical C, and has stage 2 check its own
 # sources. The generated compilers need a 64 MiB stack, as goose's own test
 # runner gives them: a link flag on macOS, a raised soft limit elsewhere.
-# `make difftest` runs tests/b1 through the host goose, stage 1's C, and
-# stage 1's C with its assembly (tests/difftest.go, with Go). `make
-# goosetests` runs goose's own test suite (GOOSE_TESTS, goose.git's test/)
-# through stage 1 against tests/goosetests.baseline (tests/goosetests.go).
+# `make difftest` runs tests/b1 and tests/bench through the host goose,
+# stage 1's C, and stage 1's C with its assembly (tests/difftest.go, with
+# Go). `make goosetests` runs goose's own test suite (GOOSE_TESTS,
+# goose.git's test/) through stage 1 against tests/goosetests.baseline
+# (tests/goosetests.go).
+# `make bench` times each function in assembly against its C version, and
+# fails if one is slower beyond the noise; it also times the whole programs
+# both ways (tests/bench.go; BENCH_FLAGS, e.g. -cpu 3 or -report-only).
 #
 # The backend writes NASM text, which ASM assembles: nasm (NASM, the
 # default) or goose-asm (GOOSE_ASM, its binary), as ELF on Linux and as
@@ -21,6 +25,8 @@ GOOSE_TESTS ?= ../goose.git/test
 ASM   ?= nasm
 NASM  ?= nasm
 GOOSE_ASM ?= goose-asm
+BENCH_PROGRAMS ?= $(wildcard tests/b1/*.goose) $(wildcard tests/bench/*.goose)
+BENCH_FLAGS ?=
 BUILD := build
 MAIN  := src/main.goose
 SRCS  := $(wildcard src/*.goose)
@@ -49,7 +55,7 @@ ASM_FLAGS ?= -f elf64
 endif
 ASM_ARGS := -as "$(ASSEMBLER)" -asflags "$(ASM_FLAGS)"
 
-.PHONY: all stage1 bootstrap difftest goosetests clean
+.PHONY: all stage1 bootstrap difftest goosetests bench clean
 
 all: stage1
 
@@ -73,10 +79,13 @@ bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 	@out=$$($(RUN) $(BUILD)/stage2 --check $(MAIN)); echo "self-check: $$out"; echo "$$out" | grep -Eq '^checked [0-9]+ specializations, [0-9]+ types$$'
 
 difftest: $(BUILD)/stage1
-	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) tests/b1/*.goose
+	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) tests/b1/*.goose tests/bench/*.goose
 
 goosetests: $(BUILD)/stage1
 	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS)
+
+bench: $(BUILD)/stage1
+	$(GO) run tests/bench.go -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) $(BENCH_FLAGS) $(BENCH_PROGRAMS)
 
 clean:
 	rm -rf $(BUILD)
