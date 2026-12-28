@@ -1,0 +1,161 @@
+# The baseline of make goosetests (tests/goosetests.go): goose's own test
+# suite through goose-goose, at goose's commit below. A program on a match
+# line whose C path no longer matches goose's expected output fails the run,
+# as does one on an asm line whose C-and-assembly path no longer matches or
+# has fewer functions in assembly, and a rejection test goose-goose accepts
+# that has no accepts line. go run tests/goosetests.go -update rewrites it.
+commit 55c1b442f617f9d57e5a05b0d0d897b94e636b23
+
+# 46 programs whose C path matches
+match codegen/fixed_array_bulk_fill.goose
+match codegen/growth_seen_through_holder.goose
+match codegen/growth_through_two_parameters.goose
+match codegen/index_call_cached_counts.goose
+match codegen/index_cast_generic_cached_counts.goose
+match codegen/index_cast_ref_cached_counts.goose
+match codegen/large_fixed_fills.goose
+match codegen/local_name_suffixes.goose
+match codegen/narrow_resize_counts.goose
+match codegen/narrow_shift_sign.goose
+match codegen/reassigned_table_bounds.goose
+match codegen/reftops_call_sync.goose
+match codegen/root_component_index_abort.goose
+match codegen/view_aliases.goose
+match lifetimes/byteview_global_lists.goose
+match lifetimes/byteview_global_stores.goose
+match lifetimes/byteview_global_tables.goose
+match lifetimes/cycle_holder_results.goose
+match lifetimes/cycle_threaded_before_join.goose
+match lifetimes/cycle_threaded_results.goose
+match lifetimes/cycle_threaded_slices.goose
+match lifetimes/growshrink_literal_views.goose
+match lifetimes/holder_param_bounds.goose
+match lifetimes/reached_through_const_ref.goose
+match lifetimes/rebind_chain_loop.goose
+match lifetimes/slice_ref_loads.goose
+match lifetimes/slice_ref_stores.goose
+match optimizer/basecase_copied_shrink.goose
+match optimizer/bce_inlined_class_arg.goose
+match optimizer/bce_slice_always_aborts.goose
+match optimizer/bce_slice_empty_range.goose
+match optimizer/bce_slice_index_step.goose
+match optimizer/dividend_order.goose
+match optimizer/loop_shapes_countdown_abort.goose
+match optimizer/loop_shapes_strip_abort.goose
+match optimizer/reassoc_discarded_value.goose
+match optimizer/tre_trailing_abort.goose
+match runtime/assert_ufcs_fails.goose
+match runtime/resize_fill_overflow.goose
+match runtime/resize_negative.goose
+match syntax/namespace_comparisons.goose
+match syntax/namespaces_lib.goose
+match syntax/raw_strings_crlf.goose
+match syntax/root_identifier.goose
+match typing/let_contents.goose
+match typing/nested_call_depth.goose
+
+# 4 programs whose C-and-assembly path matches, and their functions in assembly
+asm codegen/local_name_suffixes.goose 3
+asm codegen/reftops_call_sync.goose 1
+asm syntax/root_identifier.goose 3
+asm typing/nested_call_depth.goose 2
+
+# 98 rejection tests goose-goose accepts
+accepts errors/extern_symbol_twice.goose
+accepts errors_tc/array_fill_limit.goose
+accepts errors_tc/balanced_shrink_mark_nested_written.goose
+accepts errors_tc/balanced_shrink_mark_written.goose
+accepts errors_tc/balanced_shrink_mark_written_after.goose
+accepts errors_tc/branch_reference_overload_ambiguous.goose
+accepts errors_tc/conditional_constants_no_fit.goose
+accepts errors_tc/const_element_reference_write.goose
+accepts errors_tc/const_field_bound_write.goose
+accepts errors_tc/const_field_for_write.goose
+accepts errors_tc/const_field_slice_write.goose
+accepts errors_tc/const_name_fill_local.goose
+accepts errors_tc/const_name_generic_body.goose
+accepts errors_tc/const_name_global_block.goose
+accepts errors_tc/const_name_nested_body.goose
+accepts errors_tc/const_name_nested_param_type.goose
+accepts errors_tc/const_name_signature_result.goose
+accepts errors_tc/const_name_size_parameter.goose
+accepts errors_tc/const_slice_field_assign.goose
+accepts errors_tc/const_slice_field_reference.goose
+accepts errors_tc/copy_ref_across_recursive_cycle.goose
+accepts errors_tc/cycle_argument_branch.goose
+accepts errors_tc/cycle_argument_call.goose
+accepts errors_tc/cycle_construction_print.goose
+accepts errors_tc/cycle_result_argument.goose
+accepts errors_tc/cycle_result_discarded.goose
+accepts errors_tc/cycle_temporary_condition.goose
+accepts errors_tc/cycle_temporary_earlier.goose
+accepts errors_tc/cycle_temporary_sequence.goose
+accepts errors_tc/elementwise_compound_bitwise.goose
+accepts errors_tc/elementwise_compound_mixed.goose
+accepts errors_tc/empty_array_branch_slice.goose
+accepts errors_tc/extern_symbol_ident.goose
+accepts errors_tc/extern_symbol_keyword.goose
+accepts errors_tc/field_default_default_call.goose
+accepts errors_tc/for_sequence_call.goose
+accepts errors_tc/for_sequence_callee.goose
+accepts errors_tc/for_sequence_callee_growonly.goose
+accepts errors_tc/for_sequence_element_growonly.goose
+accepts errors_tc/for_sequence_field.goose
+accepts errors_tc/for_sequence_nested.goose
+accepts errors_tc/for_sequence_param_pair.goose
+accepts errors_tc/for_sequence_param_pair_growonly.goose
+accepts errors_tc/for_sequence_reference_element.goose
+accepts errors_tc/for_sequence_reference_path.goose
+accepts errors_tc/for_sequence_reference_result.goose
+accepts errors_tc/for_sequence_reference_slot.goose
+accepts errors_tc/for_sequence_slice.goose
+accepts errors_tc/for_sequence_slice_growonly.goose
+accepts errors_tc/for_sequence_slice_index.goose
+accepts errors_tc/for_sequence_slice_slot.goose
+accepts errors_tc/growshrink_slice_ref_elem_store.goose
+accepts errors_tc/growshrink_slot_merged_param.goose
+accepts errors_tc/growshrink_slot_read_rebind.goose
+accepts errors_tc/index_type_extern.goose
+accepts errors_tc/index_type_fixed_bound_oob.goose
+accepts errors_tc/index_type_fixed_negative.goose
+accepts errors_tc/index_type_fixed_oob.goose
+accepts errors_tc/index_type_fixed_width_overflow.goose
+accepts errors_tc/index_type_let_array.goose
+accepts errors_tc/lexical_name_nested_body.goose
+accepts errors_tc/lexical_name_nested_fn_assign.goose
+accepts errors_tc/lexical_name_nested_fn_size.goose
+accepts errors_tc/lexical_name_nested_signature.goose
+accepts errors_tc/lexical_name_outer_local.goose
+accepts errors_tc/lexical_name_struct_field.goose
+accepts errors_tc/lexical_name_type_param_assign.goose
+accepts errors_tc/lexical_name_type_param_call.goose
+accepts errors_tc/lexical_name_type_param_fill.goose
+accepts errors_tc/lexical_name_type_param_member_type.goose
+accepts errors_tc/lexical_name_type_param_signature.goose
+accepts errors_tc/named_const_literal_written_before.goose
+accepts errors_tc/negate_minimum_written.goose
+accepts errors_tc/ns_ufcs_type_first.goose
+accepts errors_tc/root_component_const.goose
+accepts errors_tc/root_struct_enum.goose
+accepts errors_tc/root_struct_ffi.goose
+accepts errors_tc/root_struct_own_param.goose
+accepts errors_tc/root_struct_own_result.goose
+accepts errors_tc/root_struct_slice.goose
+accepts errors_tc/root_struct_uninitialized.goose
+accepts errors_tc/shrink_exit_continue.goose
+accepts errors_tc/shrink_exit_inner_break.goose
+accepts errors_tc/shrink_slice_ref_byref_elem_pop.goose
+accepts errors_tc/shrink_temporary_for_copy.goose
+accepts errors_tc/shrink_temporary_growonly_block_value.goose
+accepts errors_tc/slice_ref_byref_field_return.goose
+accepts errors_tc/slice_ref_elem_return.goose
+accepts errors_tc/slice_ref_holder_return.goose
+accepts errors_tc/slice_ref_load_const_ref.goose
+accepts errors_tc/slice_ref_readonly_slot_global.goose
+accepts errors_tc/slice_ref_readonly_slot_let.goose
+accepts errors_tc/slice_ref_readonly_slot_result.goose
+accepts errors_tc/thread_fn_member_call.goose
+accepts errors_tc/zero_length_element.goose
+accepts errors_tc/zero_length_field.goose
+accepts errors_tc/zero_length_inferred_element.goose
+accepts errors_tc/zero_length_slice_element.goose
