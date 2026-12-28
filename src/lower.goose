@@ -24,7 +24,8 @@ const IR_RETURN = 14;
 // count, b, is of any integer type and is taken modulo the width; >> is
 // arithmetic for a signed value. A conversion wraps a to its type.
 // The rest is the backend's: the value whose register holds this one,
-// whether the result reads it, the last instruction that reads that
+// what that register holds above a value of fewer than 64 bits (x86.goose's
+// EXT_*), whether the result reads it, the last instruction that reads that
 // register, and the register.
 struct IrValue {
     op: i64,
@@ -35,6 +36,7 @@ struct IrValue {
     constant: u64 = 0,
     index: i64 = 0,
     same: MaybeValue = MaybeValue {},
+    ext: i64 = 0,
     read: bool = false,
     last_use: i64 = -1,
     home: i64 = -1,
