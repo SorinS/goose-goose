@@ -724,11 +724,24 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     }
     hints(first, last, parameters);
     // Each argument where it arrives, nothing known above its bits; the
-    // fourth, in rcx, is cl's count until a shift needs another (vacate_rcx).
+    // fourth, in rcx, moves to a free register where a shift needs cl, and
+    // cl still holds it as a count. (Kept in rcx until cl had to change, it
+    // saved a move in tests/b1/counts.goose's arrives, and timed 25% slower
+    // in its types, on the i7-8700, where it was masked in place first.)
+    i = first;
+    while i < first + parameters { ctx.ir_values[i].home = argument_register(ctx.ir_values[i].index); i++; }
     i = first;
     while i < first + parameters {
-        ctx.ir_values[i].home = argument_register(ctx.ir_values[i].index);
-        if ctx.ir_values[i].home == RCX { now.asm_cl_value = i; }
+        let x = ctx.ir_values[i];
+        if x.home == RCX && now.asm_cl {
+            now.asm_cl_value = i;
+            if x.last_use >= 0 {
+                let d = free_register(first + parameters);
+                x86("mov", str(x86_register(d, 64), ", rcx"));
+                copied(d, RCX, 64);
+                ctx.ir_values[i].home = d;
+            }
+        }
         i++;
     }
     // The first constant that no immediate holds (a 64-bit one, for a
