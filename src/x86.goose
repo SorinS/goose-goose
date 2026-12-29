@@ -3268,6 +3268,9 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // calls' seven, nine and ten timed 5% to 12% slower than their C
     // (README).
     if !now.flow_all && now.flow_stack_args { flow_why_rule("eligibility: an argument on the stack"); now.flow_mode = false; return false; }
+    // B2.4: and one with a constant local array in the frame, which the C
+    // compilers read from .rodata (memory.goose's mem_bind_array).
+    if !now.flow_all && now.flow_rodata { flow_why_rule("eligibility: a constant local array, which the C reads from .rodata"); now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.

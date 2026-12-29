@@ -16,6 +16,8 @@ fn lit4(a: u32, b: u32) -> u32 {
     t[3] = t[3] * 5;
     return t[0] + t[1] * 2 + t[2] + t[3];
 }
+// A constant table: the eligibility rule keeps lookup in C without --all
+// (the C reads it from .rodata; the gate timed it 1.54 times clang's code).
 fn lookup(i: i64) -> u32 {
     let t: u32[8] = [3, 1, 4, 1, 5, 9, 2, 6];
     return t[i & 7] * 10 + t[(i >> 3) & 7];

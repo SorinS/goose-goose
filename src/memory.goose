@@ -659,6 +659,16 @@ fn mem_bind_array(n: NodeId, s: SymbolId) -> bool {
         view = FlowName { symbol: s, variable: first, kind: MEM_ELEMS, count: t.count, root: some_symbol(s) };
     } else {
         view.frame = flow_frame_area(t.bytes);
+        // B2.4: a `let` or `const` array of constants indexed where no
+        // constant is (in the frame, then), which the C compilers read from
+        // .rodata, built here in the frame at each call: the eligibility rule
+        // keeps its function in C (tests/b5/locals' lookup timed 1.54 times
+        // clang's code and 1.31 times GCC's).
+        if x.flags & 1 == 0 {
+            var constant = true;
+            for k in mark..ctx.flow_struct_values.len { if ctx.ir_values[ctx.flow_struct_values[k]].op != IR_CONST { constant = false; } }
+            if constant { now.flow_rodata = true; }
+        }
     }
     ctx.flow_names.push(view);
     mem_write_array(view, ty, mark);

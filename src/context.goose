@@ -260,5 +260,6 @@ struct Progress {
     flow_rbp: bool = false,
     flags_arith: i64 = -1,
     flags_arith_width: i64 = 0,
+    flow_rodata: bool = false,
 }
 var now = Progress {};

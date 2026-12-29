@@ -48,6 +48,8 @@ fn keeps_across(a: u32, b: u32, c: u32) -> u32 {
 }
 fn mixed_widths(a: i8, b: u16) -> i64 { return four(two(a, b), (b as u64) << 33, (a as i64) * 1000, (b >> 8) as! u8); }
 // A function that stays in C (an array is memory) called from assembly.
+// (B2.4) A constant local table, in the frame: the eligibility rule keeps
+// table and call_c in C without --all (the C reads it from .rodata).
 fn table(i: u32) -> u32 { let t: u32[8] = [3, 1, 4, 1, 5, 9, 2, 6]; return t[(i & 7) as i64]; }
 fn call_c(x: u32) -> u32 { return table(x) + table(x >> 3) * 10; }
 // A C callee that formats a float: snprintf saves xmm registers with movaps.
