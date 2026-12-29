@@ -352,6 +352,19 @@ fn select_binary(i: i64) {
     let mnemonic = x86_mnemonic(x.op);
     let right = ctx.ir_values[b];
     let logic = x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+    // A mask of the low 8, 16 or 32 bits into another register is movzx,
+    // or mov of 32 bits: a copy and a mask in one.
+    if x.op == IR_AND && right.op == IR_CONST && ctx.ir_values[a].op != IR_CONST {
+        let low = right.constant & width_mask(width);
+        let ra = ctx.ir_values[a].home;
+        if (low == 255 || low == 65535 || (width == 64 && low == 4294967295)) && (!dies(a, i) || hint_writable(i, ra, -1) >= 0) {
+            let d = if hint_writable(i, ra, -1) >= 0 { hint_writable(i, ra, -1) } else { free_register(i) };
+            if low == 4294967295 { x86("mov", str(x86_register(d, 32), ", ", x86_register(ra, 32))); }
+            else { x86("movzx", str(x86_register(d, 32), ", ", x86_register(ra, if low == 255 { 8 } else { 16 }))); }
+            set_bits(d, RegisterBits { zero_from: significant(low) });
+            define(i, d); return;
+        }
+    }
     if right.op == IR_CONST && immediate_fits(right.constant, width) {
         let ra = operand_register(a, i, width);
         if x.op == IR_MUL {

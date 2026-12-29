@@ -298,6 +298,55 @@ fn rotates(fam: i64, bits: i64, mark: i64) {
         i++;
     }
 }
+// An expression of & | ^ ~ and constants over one value, `base`, bit by
+// bit: each bit of it is 0, 1, the base's bit or its inverse, which is
+// (base & a) ^ b, of at most two instructions: a has the bits the base's
+// decide, and b those that are 1 or inverted. `operations` counts the
+// expression's & | ^ ~. Not ok where two values are in it, or a value of
+// another type.
+struct BitForm { ok: bool = false, base: MaybeValue = MaybeValue {}, a: u64 = 0, b: u64 = 0, operations: i64 = 0 }
+recursive fn bit_form(v: ValueId, bits: i64, signed: bool) -> BitForm {
+    let x = ctx.ir_values[v];
+    let mask = width_mask(bits);
+    if x.op == IR_CONST { return BitForm { ok: true, b: x.constant & mask }; }
+    let logic = x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR || x.op == IR_NOT;
+    if !logic || x.bits != bits || x.signed != signed {
+        // Anything else as rebuilt, which may be a constant (-c is).
+        let n = rebuilt(v);
+        if ctx.ir_values[n].op == IR_CONST { return BitForm { ok: true, b: ctx.ir_values[n].constant & mask }; }
+        return BitForm { ok: true, base: some_value(n), a: mask };
+    }
+    let f = bit_form(the_value(x.a), bits, signed);
+    if !f.ok { return f; }
+    if x.op == IR_NOT { return BitForm { ok: true, base: f.base, a: f.a, b: f.b ^ mask, operations: f.operations + 1 }; }
+    let g = bit_form(the_value(x.b), bits, signed);
+    if !g.ok || (f.base.past > 0 && g.base.past > 0 && f.base.past != g.base.past) { return BitForm {}; }
+    let base = if f.base.past > 0 { f.base } else { g.base };
+    let operations = f.operations + g.operations + 1;
+    if x.op == IR_XOR { return BitForm { ok: true, base: base, a: f.a ^ g.a, b: f.b ^ g.b, operations: operations }; }
+    // A bit constant in one operand gives the result, or the other's bit;
+    // the base's bit in both gives it, or with its inverse 0 for & and 1
+    // for |.
+    let fc = ~f.a & mask; let gc = ~g.a & mask;
+    let both = f.a & g.a;
+    let same = ~(f.b ^ g.b) & mask;
+    if x.op == IR_AND {
+        let zero = (fc & ~f.b) | (gc & ~g.b);
+        let take_g = fc & f.b & ~zero;
+        let take_f = gc & g.b & ~zero & ~take_g;
+        return BitForm { ok: true, base: base, a: ((take_g & g.a) | (take_f & f.a) | (both & same)) & mask, b: ((take_g & g.b) | (take_f & f.b) | (both & same & f.b)) & mask, operations: operations };
+    }
+    let one = (fc & f.b) | (gc & g.b);
+    let take_g = fc & ~f.b & ~one;
+    let take_f = gc & ~g.b & ~one & ~take_g;
+    return BitForm { ok: true, base: base, a: ((take_g & g.a) | (take_f & f.a) | (both & same)) & mask, b: (one | (take_g & g.b) | (take_f & f.b) | (both & same & f.b) | (both & ~same)) & mask, operations: operations };
+}
+// (base & a) ^ b, with what is no instruction left out.
+fn from_bit_form(f: BitForm, bits: i64, signed: bool) -> ValueId {
+    let base = the_value(f.base);
+    let masked = if f.a == width_mask(bits) { base } else { operation(IR_AND, bits, signed, base, some_value(constant(bits, signed, f.a))) };
+    return operation(IR_XOR, bits, signed, masked, some_value(constant(bits, signed, f.b)));
+}
 // A chain's value: its terms gathered, the constants among them folded into
 // one, the terms that cancel left out, a term counted more than once
 // multiplied, and the rest combined ready soonest first: for + and -, those
@@ -306,6 +355,10 @@ fn rotates(fam: i64, bits: i64, mark: i64) {
 recursive fn chain(v: ValueId) -> ValueId {
     let x = ctx.ir_values[v];
     let fam = family(x.op); let bits = x.bits; let signed = x.signed;
+    if fam != IR_ADD {
+        let f = bit_form(v, bits, signed);
+        if f.ok && f.base.past > 0 && f.operations >= 2 { return from_bit_form(f, bits, signed); }
+    }
     let mark = ctx.ir_terms.len;
     gather(v, 1, fam, true, mark);
     var total = if fam == IR_AND { all_ones(bits, signed) } else { 0 as u64 };
