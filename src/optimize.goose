@@ -29,15 +29,16 @@ fn numbered(v: IrValue) -> ValueId {
     while i > now.opt_first {
         i--;
         let x = ctx.ir_values[i];
-        if x.op != v.op || x.bits != v.bits || x.signed != v.signed || x.constant != v.constant || x.index != v.index { continue; }
+        if x.op != v.op || x.bits != v.bits || x.signed != v.signed || x.constant != v.constant || x.index != v.index || x.c.past != v.c.past || x.exact != v.exact { continue; }
         if x.a.past == v.a.past && x.b.past == v.b.past { return i as ValueId; }
         if commutes && x.a.past == v.b.past && x.b.past == v.a.past { return i as ValueId; }
     }
     var depth = 0;
     if v.a.past > 0 { depth = ctx.ir_values[the_value(v.a)].depth; }
     if v.b.past > 0 && ctx.ir_values[the_value(v.b)].depth > depth { depth = ctx.ir_values[the_value(v.b)].depth; }
+    if v.c.past > 0 && ctx.ir_values[the_value(v.c)].depth > depth { depth = ctx.ir_values[the_value(v.c)].depth; }
     var cost = if v.op == IR_MUL { 3 } else { 1 };
-    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN { cost = 0; }
+    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET { cost = 0; }
     if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
     var w = v;
     w.depth = depth + cost;
@@ -96,6 +97,7 @@ recursive fn counted(v: ValueId, bits: i64) -> ValueId {
 // none for unary - and ~, and a shift's count, of any integer type, for <<
 // and >>.
 recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second: MaybeValue) -> ValueId {
+    if is_compare(op) { return comparison(op, first, the_value(second)); }
     let x = ctx.ir_values[first];
     if op == IR_NEG || op == IR_NOT {
         if x.op == IR_CONST { return constant(bits, signed, folded(op, bits, signed, x.constant, 0)); }
@@ -210,6 +212,10 @@ recursive fn converted_to(v: ValueId, bits: i64, signed: bool) -> ValueId {
     let x = ctx.ir_values[v];
     if x.bits == bits && x.signed == signed { return v; }
     if x.op == IR_CONST { return constant(bits, signed, x.constant); }
+    // A value narrowed exactly (flow.goose's range bindings: the wider value
+    // is one of the narrow type, extended as it is) widened again is the
+    // wider value converted: the same value.
+    if x.op == IR_CONVERT && x.exact && bits >= x.bits { return converted_to(the_value(x.a), bits, signed); }
     if x.op == IR_CONVERT {
         let inner = ctx.ir_values[the_value(x.a)];
         if bits <= x.bits || (x.bits > inner.bits && (x.signed == inner.signed || !inner.signed)) { return converted_to(the_value(x.a), bits, signed); }
@@ -541,12 +547,59 @@ recursive fn chain(v: ValueId) -> ValueId {
     return the_value(result);
 }
 
+// A comparison of a and b of one type, a boolean: two constants folded, a
+// constant second, the same value compared with itself folded, and the
+// unsigned comparisons with 0 and 1 that are tests of 0 written as such.
+fn comparison(op: i64, first: ValueId, second: ValueId) -> ValueId {
+    var o = op; var a = first; var b = second;
+    let p0 = ctx.ir_values[a]; let q0 = ctx.ir_values[b];
+    if p0.op == IR_CONST && q0.op == IR_CONST { return constant(8, false, bit_of(compared(o, p0.bits, p0.signed, p0.constant, q0.constant))); }
+    if p0.op == IR_CONST { o = swapped_compare(o); a = second; b = first; }
+    if a == b { return constant(8, false, bit_of(o == IR_EQ || o == IR_LE || o == IR_GE)); }
+    let p = ctx.ir_values[a]; let q = ctx.ir_values[b];
+    if q.op == IR_CONST && !p.signed {
+        let c = wrapped(q.constant, p.bits, false);
+        if c == 0 && o == IR_GT { o = IR_NE; }
+        if c == 0 && o == IR_LE { o = IR_EQ; }
+        if c == 0 && o == IR_GE { return constant(8, false, 1); }
+        if c == 0 && o == IR_LT { return constant(8, false, 0); }
+        if c == 1 && o == IR_LT { o = IR_EQ; b = constant(p.bits, false, 0); }
+        if c == 1 && o == IR_GE { o = IR_NE; b = constant(p.bits, false, 0); }
+    }
+    return numbered(IrValue { op: o, bits: 8, signed: false, a: some_value(a), b: some_value(b), boolean: true });
+}
+// c ? a : b: a constant condition taking an arm, two arms alike one.
+fn selection(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
+    let x = ctx.ir_values[c];
+    if x.op == IR_CONST { return if x.constant != 0 { a } else { b }; }
+    if a == b { return a; }
+    let y = ctx.ir_values[a];
+    let z = ctx.ir_values[b];
+    // c ? 1 : 0 is c, 0 or 1 in its register; c ? 0 : 1 is !c.
+    if y.op == IR_CONST && z.op == IR_CONST && y.bits >= 8 {
+        if wrapped(y.constant, y.bits, false) == 1 && z.constant == 0 { return converted_to(c, y.bits, y.signed); }
+        if y.constant == 0 && wrapped(z.constant, z.bits, false) == 1 {
+            let n = if is_compare(x.op) { comparison(inverse_compare(x.op), the_value(x.a), the_value(x.b)) } else { operation(IR_XOR, 8, false, c, some_value(constant(8, false, 1))) };
+            return converted_to(n, y.bits, y.signed);
+        }
+    }
+    return numbered(IrValue { op: IR_SELECT, bits: y.bits, signed: y.signed, a: some_value(a), b: some_value(b), c: some_value(c) });
+}
+
 // Old value v's new value, rebuilt once.
 recursive fn rebuilt(v: ValueId) -> ValueId {
     let x = ctx.ir_values[v];
     if x.map.past > 0 { return the_value(x.map); }
     var n = v;
     if x.op == IR_CONST { n = constant(x.bits, x.signed, x.constant); }
+    else if x.op == IR_SELECT {
+        let c = rebuilt(the_value(x.c)); let a = rebuilt(the_value(x.a));
+        n = selection(c, a, rebuilt(the_value(x.b)));
+    }
+    else if x.op == IR_CONVERT && x.exact {
+        let a = rebuilt(the_value(x.a));
+        n = if ctx.ir_values[a].bits == x.bits && ctx.ir_values[a].signed == x.signed { a } else { numbered(IrValue { op: IR_CONVERT, bits: x.bits, signed: x.signed, a: some_value(a), exact: true }) };
+    }
     else if x.op == IR_CONVERT { n = converted_to(rebuilt(the_value(x.a)), x.bits, x.signed); }
     else if family(x.op) != 0 { n = chain(v); }
     else if x.b.past == 0 { n = operation(x.op, x.bits, x.signed, rebuilt(the_value(x.a)), MaybeValue {}); }
@@ -624,6 +677,7 @@ recursive fn placed(v: ValueId, order: i64) -> ValueId {
     var y = x;
     var second_first = order == 2;
     if order == 0 && x.b.past > 0 && ctx.ir_values[the_value(x.b)].depth > ctx.ir_values[the_value(x.a)].depth { second_first = true; }
+    if x.c.past > 0 { y.c = some_value(placed(the_value(x.c), order)); }
     if second_first && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), order)); }
     if x.a.past > 0 { y.a = some_value(placed(the_value(x.a), order)); }
     if !second_first && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), order)); }
@@ -682,4 +736,119 @@ fn optimize_function(first: i64, last: ValueId) -> ValueId {
     let ret = ctx.ir_values[last];
     let r = rebuilt(the_value(ret.a));
     return ir_value(IrValue { op: IR_RETURN, bits: ret.bits, signed: ret.signed, a: some_value(r) });
+}
+
+// ---- Blocks (flow.goose) ------------------------------------------------------
+
+// The leaves of values first..last (parameters and variables' values at
+// the block's start) copied after them, in order, each the new value of its
+// old one; every other value's new value cleared.
+fn copied_leaves(first: i64, last: i64) {
+    var i = first;
+    while i <= last {
+        let x = ctx.ir_values[i];
+        ctx.ir_values[i].map = MaybeValue {};
+        if x.op == IR_PARAM || x.op == IR_GET {
+            let n = ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index });
+            ctx.ir_values[i].map = some_value(n);
+        }
+        i++;
+    }
+}
+// The value among the leaves copied from now.opt_first on that is variable
+// v's at the block's start, made where there is none.
+fn block_leaf(index: i64) -> ValueId {
+    var i = now.opt_first;
+    while i < ctx.ir_values.len {
+        let x = ctx.ir_values[i];
+        if x.op == IR_GET && x.index == index { return i as ValueId; }
+        i++;
+    }
+    let v = ctx.ir_vars[now.flow_vars + index];
+    return ir_value(IrValue { op: IR_GET, bits: v.bits, signed: v.signed, boolean: v.boolean, index: index });
+}
+// Rebuilds block b, as optimize_function a function, after its values in
+// ctx.ir_values: its leaves first, then what its roots read, then its
+// roots: an IR_KEEP of each variable live after the block, the value it
+// assigns or, where it assigns none, the value it came in with, and the
+// terminator last. Returns the new terminator; now.opt_first is the new
+// first value.
+fn optimize_block(b: i64) -> ValueId {
+    let blk = ctx.ir_blocks[b];
+    let first = blk.first; let last = blk.last;
+    var i = first;
+    while i <= last { ctx.ir_values[i].uses = 0; ctx.ir_values[i].user = MaybeValue {}; i++; }
+    ctx.ir_values[last].uses = 1;
+    i = last;
+    while i >= first {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP && blk.live_out & flow_bit(now.flow_vars + x.index) != 0 { ctx.ir_values[i].uses = 1; }
+        if ctx.ir_values[i].uses > 0 {
+            for operand in [x.a, x.b, x.c] {
+                if operand.past == 0 { continue; }
+                ctx.ir_values[the_value(operand)].uses++;
+                ctx.ir_values[the_value(operand)].user = some_value(i as ValueId);
+            }
+        }
+        i--;
+    }
+    now.opt_first = ctx.ir_values.len;
+    copied_leaves(first, last);
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.uses > 0 && x.op != IR_PARAM && x.op != IR_GET && x.op != IR_KEEP && !inside_chain(i as ValueId) { rebuilt(i as ValueId); }
+        i++;
+    }
+    // The roots: the values first, then the roots after them.
+    var kept = 0 as u64;
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP && x.uses > 0 { rebuilt(the_value(x.a)); kept |= flow_bit(now.flow_vars + x.index); }
+        i++;
+    }
+    let t = ctx.ir_values[last];
+    var ta = MaybeValue {};
+    if t.a.past > 0 { ta = some_value(rebuilt(the_value(t.a))); }
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP && x.uses > 0 { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(rebuilt(the_value(x.a))), boolean: x.boolean, index: x.index }); }
+        i++;
+    }
+    for k in 0..(ctx.ir_vars.len - now.flow_vars) {
+        let bit = (1 as u64) << k;
+        if blk.live_out & bit != 0 && kept & bit == 0 {
+            let v = ctx.ir_vars[now.flow_vars + k];
+            ir_value(IrValue { op: IR_KEEP, bits: v.bits, signed: v.signed, a: some_value(block_leaf(k)), boolean: v.boolean, index: k });
+        }
+    }
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta });
+}
+// The simplified values of a block, first..last, copied after them in the
+// order its roots read them, as `scheduled` orders a function's: the leaves
+// first, then each root's operands (the variables' in order, then the
+// terminator's, so that a branch's comparison comes last), then the roots.
+// Returns the new terminator; now.opt_first is the new first value.
+fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId {
+    now.opt_first = ctx.ir_values.len;
+    copied_leaves(first, last);
+    var i = first;
+    while i < last {
+        let k = if reverse { last - 1 - (i - first) } else { i };
+        let x = ctx.ir_values[k];
+        if x.op == IR_KEEP { placed(the_value(x.a), order); }
+        i++;
+    }
+    let t = ctx.ir_values[last];
+    var ta = MaybeValue {};
+    if t.a.past > 0 { ta = some_value(placed(the_value(t.a), order)); }
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index }); }
+        i++;
+    }
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta });
 }
