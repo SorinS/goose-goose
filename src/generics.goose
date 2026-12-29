@@ -64,7 +64,7 @@ recursive fn specialize_signature(symbol: SymbolId, call: NodeId, caller_scope: 
         if written.past > 0 { if probing { return MaybeSymbol {}; } error_at(call_token, "non-generic function takes no type arguments"); }
         return some_symbol(symbol);
     }
-    if child_count(the_node(decl.a)) != child_count(call) { if probing { return MaybeSymbol {}; } error_at(call_token, "argument count mismatch"); }
+    if !arity_fits(the_node(decl.a), call) { if probing { return MaybeSymbol {}; } error_at(call_token, "argument count mismatch"); }
     let bindings = scope_new(some_scope(original.scope), ctx.scopes[original.scope].function);
     let first_binding = ctx.symbols.len;
     var g = decl.first.past; var supplied = written.past;
@@ -131,6 +131,51 @@ recursive fn specialize_signature(symbol: SymbolId, call: NodeId, caller_scope: 
     return some_symbol(concrete);
 }
 
+// Whether a call's arguments fit a function's parameters: as many, or
+// fewer where each parameter left out has a default (spec 7.1).
+fn arity_fits(params: NodeId, call: NodeId) -> bool {
+    let written = child_count(call);
+    var count = 0;
+    var p = ctx.nodes[params].first.past;
+    while p > 0 {
+        if count >= written && ctx.nodes[ctx.edges[p - 1].value].b.past == 0 { return false; }
+        count++; p = ctx.edges[p - 1].next.past;
+    }
+    return written <= count;
+}
+// The defaults of the parameters a call leaves out, as arguments after the
+// written ones: each a copy of its default, checked in the declaration's
+// scope (it names what the declaration could, never the caller's locals)
+// as an argument of its parameter's type. The written arguments are
+// checked first, in the caller's scope, as check_function would.
+recursive fn add_default_arguments(concrete: SymbolId, call: NodeId, caller_scope: ScopeId) {
+    let decl = ctx.nodes[the_node(ctx.symbols[concrete].decl)];
+    let params = the_node(decl.a);
+    let written = child_count(call);
+    if written >= child_count(params) { return; }
+    let scope = ctx.symbols[concrete].scope;
+    let call_flags = ctx.nodes[call].flags;
+    var p = ctx.nodes[params].first.past;
+    var a = ctx.nodes[call].first.past;
+    var index = 0;
+    while p > 0 {
+        let param = ctx.nodes[ctx.edges[p - 1].value];
+        if param.a.past == 0 { error_at(param.token, "not implemented yet: inferred parameter types"); }
+        let expected = resolve_type(the_node(param.a), scope);
+        let edge = a;
+        if index < written && edge > 0 {
+            let arg = ctx.edges[edge - 1].value;
+            if call_flags & 512 == 0 && !(edge == ctx.nodes[call].first.past && call_flags & 256 != 0) { check_expression(arg, caller_scope, some_type(expected)); }
+            a = ctx.edges[edge - 1].next.past;
+        } else if index >= written {
+            let value = clone_tree(the_node(param.b));
+            child(call, value);
+            check_expression(value, scope, some_type(expected));
+        }
+        index++; p = ctx.edges[p - 1].next.past;
+    }
+    ctx.nodes[call].flags |= 512;
+}
 fn overload_member(candidate: SymbolId, selected: SymbolId) -> bool {
     let a = ctx.symbols[candidate]; let b = ctx.symbols[selected];
     return a.kind == 3 && a.scope == b.scope && same_name(a.token, b.token) && (a.scope != 0 || same_namespace(a.ns, b.ns));
@@ -152,7 +197,7 @@ recursive fn resolve_overload(selected: SymbolId, call: NodeId, scope: ScopeId) 
         let candidate = i as SymbolId;
         if !overload_member(candidate, selected) { continue; }
         let original = ctx.nodes[the_node(ctx.symbols[candidate].decl)];
-        if child_count(the_node(original.a)) != child_count(call) { continue; }
+        if !arity_fits(the_node(original.a), call) { continue; }
         let found = specialize_signature(candidate, call, scope, true);
         if found.past == 0 { continue; }
         let concrete = the_symbol(found);

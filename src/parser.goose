@@ -529,6 +529,13 @@ recursive fn function_decl(nested: bool) -> NodeId {
             let p = node(N_PARAM, identifier());
             if mutable { ctx.nodes[p].flags = 1; }
             if take(":") { ctx.nodes[p].a = some_node(parse_type()); }
+            // A default value: a call may leave the trailing ones out.
+            if take("=") {
+                if ctx.nodes[p].a.past == 0 { error_at(behind(), "a parameter with a default has a type"); }
+                ctx.nodes[p].b = some_node(expression(0, true, false));
+            } else if ctx.nodes[params].first.past > 0 && ctx.nodes[ctx.edges[the_edge(ctx.nodes[params].last)].value].b.past > 0 {
+                error_at(ctx.nodes[p].token, "a parameter after one with a default needs a default");
+            }
             child(params, p);
             if !take(",") || at(")") { break; }
         }

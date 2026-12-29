@@ -797,6 +797,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     let s = the_symbol(found);
     if ctx.symbols[s].scope != 0 && ctx.symbols[s].state != 2 { error_at(ctx.nodes[callee].token, "nested function called before its declaration is reached"); }
     let concrete = resolve_overload(s, n, scope);
+    add_default_arguments(concrete, n, scope);
     let id = check_function(concrete, some_node(n), scope);
     ctx.checked_calls.push(CheckedCall { node: n, scope: scope, callee: id });
     check_shrinks(id, n, scope);
