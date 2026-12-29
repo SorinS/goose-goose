@@ -21,13 +21,27 @@
 //     order that rotates; a function's time is the median of the runs, in ns
 //     a call, loop included.
 //   - Placement. A call and its loop take about five cycles, so one cycle is
-//     20%, and where code lands relative to 32-byte boundaries can move a
-//     call by a cycle: the same C, built into two programs, timed a cycle
-//     apart. So the timing program puts every function at a 64-byte boundary
-//     and every loop at a 32-byte one: -falign-functions=64 -falign-loops=32
-//     for the C, and on Linux the assembly objects' .text realigned to 64 by
-//     objcopy (a copy for timing; the bytes are the same). Only the code then
-//     differs. The whole programs are built as they would be, -O2 alone.
+//     20%, and where code lands can move a call by a cycle: relative to the
+//     32-byte windows of the µop cache and the 64-byte lines, and at a
+//     larger scale where the linker puts it (on b2-calls the second copy of
+//     the C, the same bytes 64-byte aligned at another address, timed more
+//     than 5% slower than the first in 3 to 11 functions a run, and code
+//     whose bytes had not changed crossed the gate from one link to the
+//     next). So each program is timed in several layouts (-layouts, 4 on
+//     Linux): every timed function, the assembly and both copies of the C
+//     alike, starts at 16 * k bytes past a 64-byte boundary in layout k (0,
+//     16, 32, 48: every place a 16-byte aligned function can land in a
+//     line), and layouts 0 and 2 link the C copies first, 1 and 3 the
+//     assembly first. The C copies are compiled to assembly
+//     (-falign-functions=64 -falign-loops=32) and padded before each copy's
+//     label; the assembly's timing copies are the same files with `section
+//     .text align=64` and the padding before the label. A function's time
+//     on each side is its best layout's median (-rule best): each side at
+//     the placement that suits it, so that where the linker happens to put
+//     either does not decide the verdict (README: the noise with each rule).
+//     -rule median and -rule paired (the median of the layouts' ratios) are
+//     the other rules the run reports. The whole programs are built as they
+//     would be, -O2 alone.
 //   - Instructions: the .asm file's instruction lines (labels left out),
 //     and the C version's instructions from objdump of its object, up to
 //     the next symbol, the padding after its last ret or jmp left out. For
@@ -55,12 +69,13 @@
 //
 // Usage, from the repository's root (`make bench`):
 //
-//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 7] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-override a.asm,b.asm] [-work build/bench] [-tag name] programs...
+//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 6] [-layouts 4] [-rule best] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-override a.asm,b.asm] [-work build/bench] [-tag name] programs...
 //
 // On Linux, -cpu N pins every timed run to that CPU with taskset. The
-// results go to the work directory: <tag>-functions.tsv, <tag>-programs.tsv
-// and <tag>-code.txt, each function's assembly beside its C version's
-// disassembly. -code-only writes only the listing and <tag>-insns.tsv, each
+// results go to the work directory: <tag>-functions.tsv, <tag>-programs.tsv,
+// <tag>-layouts.tsv (each function's median in each layout, mode and
+// contender) and <tag>-code.txt, each function's assembly beside its C
+// version's disassembly. -code-only writes only the listing and <tag>-insns.tsv, each
 // function's instructions in assembly and in C, and links and times
 // nothing: the comparison of the code alone, in seconds, on any machine
 // whose C compiler writes x86-64. On macOS, for example, `-copt
@@ -96,7 +111,9 @@ var (
 	copt       = flag.String("copt", "-O2", "the C compiler's optimization flags, for both versions")
 	assembler  = flag.String("as", "nasm", "the assembler for the .asm files (nasm, or goose-asm's binary)")
 	asFlags    = flag.String("asflags", "", "the assembler's format flags (default: -f elf64 on Linux, -f macho64 --gprefix _ on macOS)")
-	runs       = flag.Int("runs", 7, "the timed runs of each function, mode and contender (at least 5)")
+	runs       = flag.Int("runs", 6, "the timed runs of each function, mode and contender in each layout (at least 4), in two passes over the layouts")
+	layouts    = flag.Int("layouts", 0, "the layouts each function is timed in (1 to 4; default 4 on Linux, 1 elsewhere): layout k starts every timed function 16k bytes past a 64-byte boundary, the C copies linked first in even layouts and the assembly first in odd ones")
+	ruleFlag   = flag.String("rule", "best", "how a function's layouts make its time on each side: best (each side's best layout median), median (the median of the layouts' medians) or paired (the median of the layouts' ratios)")
 	target     = flag.Duration("target", 2*time.Millisecond, "how long one timing of the first C copy takes, at least")
 	noise      = flag.Float64("noise", 0.05, "the gate's threshold: how much slower than its C a function may time, as a fraction")
 	recheck    = flag.Int("recheck", 3, "the failures are timed again with this many times the runs")
@@ -206,23 +223,60 @@ func cflags() []string {
 }
 
 // The timing program's C flags: every function at a 64-byte boundary and
-// every loop at a 32-byte one, so that placement does not move the times.
+// every loop at a 32-byte one, from which each layout moves the timed
+// functions by its offset.
 func timingCflags() []string {
 	return append(cflags(), "-falign-functions=64", "-falign-loops=32")
 }
 
-// An assembly object's copy for the timing program, its .text aligned to
-// 64 bytes as the C's functions are: with objcopy on Linux; on macOS, where
-// no timing counts, the object itself.
-func alignedObject(o string) (string, error) {
-	if macho() {
-		return o, nil
+// The layouts: 4 on Linux unless -layouts says otherwise, 1 on macOS (where
+// no timing counts, and the objects are Mach-O) and for -code-only.
+func layoutCount() int {
+	if *codeOnly || macho() {
+		return 1
 	}
-	a := strings.TrimSuffix(o, ".o") + ".a64.o"
-	if err := build("objcopy", "--set-section-alignment", ".text=64", o, a); err != nil {
-		return "", err
+	if *layouts <= 0 {
+		return 4
 	}
-	return a, nil
+	if *layouts > 4 {
+		return 4
+	}
+	return *layouts
+}
+
+// Layout k's offset of every timed function past a 64-byte boundary, and
+// whether it links the assembly before the C copies.
+func layoutOffset(k int) int { return (16 * k) % 64 }
+func asmFirst(k int) bool    { return k%2 == 1 }
+
+var copyLabel = regexp.MustCompile(`(?m)^_?[cd]_gg_function_[0-9]+:`)
+
+// The C copies' assembly (the C compiler's -S output) with each copy's label
+// moved `offset` bytes past the 64-byte boundary its .p2align 6 gives it, by
+// filler bytes before the label that nothing runs.
+func paddedC(text string, offset int) string {
+	if offset == 0 {
+		return text
+	}
+	return copyLabel.ReplaceAllStringFunc(text, func(label string) string {
+		return fmt.Sprintf("\t.skip %d, 0x90\n%s", offset, label)
+	})
+}
+
+// A .asm file's timing copy: its section aligned to 64 bytes as the C's
+// functions are, and its label `offset` bytes past that boundary, after nops
+// that nothing runs. The instructions are the file's own.
+func timingAsm(text string, offset int) string {
+	text = strings.Replace(text, "section .text\n", "section .text align=64\n", 1)
+	if offset == 0 {
+		return text
+	}
+	label := regexp.MustCompile(`(?m)^gg_function_[0-9]+:$`)
+	loc := label.FindStringIndex(text)
+	if loc == nil {
+		return text
+	}
+	return text[:loc[0]] + fmt.Sprintf("times %d nop\n", offset) + text[loc[0]:]
 }
 
 func linkFlags(args []string) []string {
@@ -417,7 +471,8 @@ var contenders = []string{"asm", "c", "c2"}
 var modes = []string{"thr", "lat"}
 
 // The C program that times every function: argv[1] the runs, argv[2] the
-// target nanoseconds of one timing, argv[3] a comma-separated list of the
+// target nanoseconds of one timing, argv[3] the number of the first run (the
+// contenders' order rotates with it), argv[4] a comma-separated list of the
 // function ids to time (all where absent). It prints `iters ID N` for each
 // function, then `t RUN ID MODE CONTENDER NS` for each timing (the whole
 // loop's nanoseconds, for N calls).
@@ -477,10 +532,11 @@ static void warm(uint64_t ns) { uint64_t end = now() + ns, x = 1; while (now() <
 int main(int argc, char **argv) {
 	int runs = argc > 1 ? atoi(argv[1]) : 7;
 	uint64_t target = argc > 2 ? strtoull(argv[2], 0, 10) : 2000000;
+	int first = argc > 3 ? atoi(argv[3]) : 0;
 	int chosen[FNS];
-	for (int f = 0; f < FNS; f++) chosen[f] = argc <= 3;
-	if (argc > 3) {
-		char *list = strdup(argv[3]);
+	for (int f = 0; f < FNS; f++) chosen[f] = argc <= 4;
+	if (argc > 4) {
+		char *list = strdup(argv[4]);
 		for (char *p = strtok(list, ","); p; p = strtok(0, ","))
 			for (int f = 0; f < FNS; f++) if (fns[f].id == atoi(p)) chosen[f] = 1;
 	}
@@ -496,7 +552,7 @@ int main(int argc, char **argv) {
 		iters[f] = n;
 		printf("iters %d %ld\n", fns[f].id, n);
 	}
-	for (int r = 0; r < runs; r++)
+	for (int r = first; r < first + runs; r++)
 		for (int f = 0; f < FNS; f++) {
 			if (!chosen[f]) continue;
 			for (int mode = 0; mode < 2; mode++)
@@ -514,7 +570,10 @@ int main(int argc, char **argv) {
 
 // ---- One program -----------------------------------------------------------
 
-// A function's timings: the medians, in ns a call, by mode and contender.
+// A function's timings: in each layout the medians, in ns a call, by mode
+// and contender (lmed), and what the rule makes of them (median: each
+// contender's time; for the paired rule, the time that makes ratio the
+// median of the layouts' ratios).
 type function struct {
 	program    string
 	name       string
@@ -522,6 +581,7 @@ type function struct {
 	params     int
 	asmInsns   int
 	cInsns     int
+	lmed       [][2][3]float64
 	median     [2][3]float64
 	iters      int64
 	rechecked  bool
@@ -531,11 +591,44 @@ type function struct {
 
 func (f *function) ratio(mode, who int) float64 { return f.median[mode][who] / f.median[mode][1] }
 
+// A rule's time for each mode and contender, from the layouts' medians.
+func ruled(lmed [][2][3]float64, rule string) [2][3]float64 {
+	var out [2][3]float64
+	for m := 0; m < 2; m++ {
+		for w := 0; w < 3; w++ {
+			var xs []float64
+			for _, l := range lmed {
+				xs = append(xs, l[m][w])
+			}
+			switch rule {
+			case "median":
+				out[m][w] = median(xs)
+			case "paired":
+				// The C's best, and the others at the median of their
+				// layouts' ratios to it.
+				var rs []float64
+				best := math.Inf(1)
+				for _, l := range lmed {
+					rs = append(rs, l[m][w]/l[m][1])
+					best = math.Min(best, l[m][1])
+				}
+				out[m][w] = median(rs) * best
+			default:
+				out[m][w] = math.Inf(1)
+				for _, x := range xs {
+					out[m][w] = math.Min(out[m][w], x)
+				}
+			}
+		}
+	}
+	return out
+}
+
 type programBench struct {
-	name      string
-	dir       string
-	timingExe string
-	functions []*function
+	name       string
+	dir        string
+	timingExes []string
+	functions  []*function
 	byID      map[string]*function
 	cOnlyExe  string
 	hybridExe string
@@ -592,19 +685,41 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err := applyOverrides(files); err != nil {
 		return nil, err
 	}
-	var objects, alignedObjects []string
+	var objects []string
 	for _, f := range files {
 		o := strings.TrimSuffix(f, ".asm") + ".o"
 		if err := build(*assembler, append(append([]string{}, assemblerFlags()...), "-o", o, f)...); err != nil {
 			return nil, err
 		}
-		a := o
-		if !*codeOnly {
-			if a, err = alignedObject(o); err != nil {
+		objects = append(objects, o)
+	}
+	// Each layout's timing copies of the assembly (on macOS, the objects).
+	L := layoutCount()
+	timedObjects := make([][]string, L)
+	for k := 0; k < L; k++ {
+		if macho() || *codeOnly {
+			timedObjects[k] = objects
+			continue
+		}
+		tDir := filepath.Join(dir, fmt.Sprintf("t%d", k))
+		if err := os.MkdirAll(tDir, 0o755); err != nil {
+			return nil, err
+		}
+		for _, f := range files {
+			text, err := os.ReadFile(f)
+			if err != nil {
 				return nil, err
 			}
+			t := filepath.Join(tDir, filepath.Base(f))
+			if err := os.WriteFile(t, []byte(timingAsm(string(text), layoutOffset(k))), 0o644); err != nil {
+				return nil, err
+			}
+			o := strings.TrimSuffix(t, ".asm") + ".o"
+			if err := build(*assembler, append(append([]string{}, assemblerFlags()...), "-o", o, t)...); err != nil {
+				return nil, err
+			}
+			timedObjects[k] = append(timedObjects[k], o)
 		}
-		objects, alignedObjects = append(objects, o), append(alignedObjects, a)
 	}
 	sigs, err := externs(hFile)
 	if err != nil {
@@ -621,12 +736,14 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		return nil, err
 	}
 	// The two copies of the C versions, each its own object; the first alone
-	// for the listing.
+	// for the listing. Each layout's objects are the C compiler's assembly
+	// of the copies, padded to the layout's offset.
 	prefixes := []string{"c_", "d_"}
 	if *codeOnly {
 		prefixes = prefixes[:1]
 	}
 	var cObjects []string
+	cLayouts := make([][]string, L)
 	for _, prefix := range prefixes {
 		src := filepath.Join(dir, prefix+"funcs.c")
 		obj := filepath.Join(dir, prefix+"funcs.o")
@@ -637,6 +754,32 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 			return nil, err
 		}
 		cObjects = append(cObjects, obj)
+		if *codeOnly {
+			continue
+		}
+		if L == 1 {
+			cLayouts[0] = append(cLayouts[0], obj)
+			continue
+		}
+		asmSrc := filepath.Join(dir, prefix+"funcs.s")
+		if err := build(*cc, append(timingCflags(), "-S", "-o", asmSrc, src)...); err != nil {
+			return nil, err
+		}
+		asmText, err := os.ReadFile(asmSrc)
+		if err != nil {
+			return nil, err
+		}
+		for k := 0; k < L; k++ {
+			s := filepath.Join(dir, fmt.Sprintf("%sfuncs-%d.s", prefix, k))
+			o := strings.TrimSuffix(s, ".s") + ".o"
+			if err := os.WriteFile(s, []byte(paddedC(string(asmText), layoutOffset(k))), 0o644); err != nil {
+				return nil, err
+			}
+			if err := build(*cc, append(cflags(), "-c", "-o", o, s)...); err != nil {
+				return nil, err
+			}
+			cLayouts[k] = append(cLayouts[k], o)
+		}
 	}
 	if *codeOnly {
 		return pb, listCode(pb, sigs, sDir, cObjects[0], code)
@@ -658,22 +801,40 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err := os.WriteFile(timingC, []byte(timingProgram(sigs)), 0o644); err != nil {
 		return nil, err
 	}
-	pb.timingExe = filepath.Join(dir, "timing")
-	// The program's own C, which nothing times, goes last, after the
-	// assembly: the timed code lies as it did before the program's C was
-	// linked, which moved the assembly's addresses (identical code timed 16%
-	// apart at two: shapes' sums_live, 1.92 and 2.23 ns a call).
-	link := append(append(append(append(timingCflags(), "-o", pb.timingExe, timingC), cObjects...), alignedObjects...), hObj)
-	if err := build(*cc, append(linkFlags(link), libraries()...)...); err != nil {
+	timingObj := filepath.Join(dir, "timing.o")
+	if err := build(*cc, append(timingCflags(), "-c", "-o", timingObj, timingC)...); err != nil {
 		return nil, err
+	}
+	// Each layout's timing program: the timing loops, the C copies and the
+	// assembly in the layout's order; the program's own C, which nothing
+	// times, last (B2.2: its size, linked before, moved the timed code).
+	for k := 0; k < L; k++ {
+		exe := filepath.Join(dir, fmt.Sprintf("timing-%d", k))
+		var objs []string
+		if asmFirst(k) {
+			for j := len(timedObjects[k]) - 1; j >= 0; j-- {
+				objs = append(objs, timedObjects[k][j])
+			}
+			for j := len(cLayouts[k]) - 1; j >= 0; j-- {
+				objs = append(objs, cLayouts[k][j])
+			}
+			objs = append(objs, timingObj)
+		} else {
+			objs = append(append(append(objs, timingObj), cLayouts[k]...), timedObjects[k]...)
+		}
+		link := append(append(append(cflags(), "-o", exe), objs...), hObj)
+		if err := build(*cc, append(linkFlags(link), libraries()...)...); err != nil {
+			return nil, err
+		}
+		pb.timingExes = append(pb.timingExes, exe)
 	}
 	// The whole programs.
 	pb.cOnlyExe, pb.hybridExe = filepath.Join(dir, "c-only"), filepath.Join(dir, "c-and-asm")
 	if err := build(*cc, append(append(cflags(), "-o", pb.cOnlyExe, cFile), libraries()...)...); err != nil {
 		return nil, err
 	}
-	link = append(append(cflags(), "-o", pb.hybridExe, hFile), objects...)
-	if err := build(*cc, append(linkFlags(link), libraries()...)...); err != nil {
+	whole := append(append(cflags(), "-o", pb.hybridExe, hFile), objects...)
+	if err := build(*cc, append(linkFlags(whole), libraries()...)...); err != nil {
 		return nil, err
 	}
 	return pb, listCode(pb, sigs, sDir, cObjects[0], code)
@@ -745,51 +906,77 @@ func instructionSummary(all []*function) string {
 	return fmt.Sprintf("instructions a call: assembly more than C in %d functions, fewer in %d, the same in %d; %d in all against %d", more, fewer, same, asmTotal, cTotal)
 }
 
-// Times the functions (all, or those listed) with `runs` runs each, and
-// sets their medians.
+// Times the functions (all, or those listed) with `runs` runs each in each
+// layout, in two passes over the layouts (so that a slow drift of the
+// machine meets every layout alike), and sets their layouts' medians and
+// what the rule makes of them.
 func timeFunctions(pb *programBench, runCount int, only []string) error {
-	args := []string{strconv.Itoa(runCount), strconv.FormatInt(target.Nanoseconds(), 10)}
-	if len(only) > 0 {
-		args = append(args, strings.Join(only, ","))
+	L := len(pb.timingExes)
+	samples := make([]map[string]*[2][3][]float64, L)
+	for k := range samples {
+		samples[k] = map[string]*[2][3][]float64{}
 	}
-	exe, exeArgs := pinned(pb.timingExe, args...)
-	r, err := run(pb.dir, exe, exeArgs...)
-	if err != nil {
-		return err
-	}
-	if r.code != 0 {
-		return fmt.Errorf("%s: exit status %d\n%s", pb.timingExe, r.code, tail(r.stderr, 10))
-	}
-	samples := map[string]*[2][3][]float64{}
 	iters := map[string]int64{}
-	s := bufio.NewScanner(bytes.NewReader(r.stdout))
-	for s.Scan() {
-		f := strings.Fields(s.Text())
-		switch {
-		case len(f) == 3 && f[0] == "iters":
-			n, _ := strconv.ParseInt(f[2], 10, 64)
-			iters[f[1]] = n
-		case len(f) == 6 && f[0] == "t":
-			mode, _ := strconv.Atoi(f[3])
-			who, _ := strconv.Atoi(f[4])
-			ns, _ := strconv.ParseFloat(f[5], 64)
-			if samples[f[2]] == nil {
-				samples[f[2]] = &[2][3][]float64{}
-			}
-			samples[f[2]][mode][who] = append(samples[f[2]][mode][who], ns/float64(iters[f[2]]))
+	passes := [2]int{(runCount + 1) / 2, runCount / 2}
+	first := 0
+	for _, n := range passes {
+		if n == 0 {
+			continue
 		}
+		for k, timing := range pb.timingExes {
+			args := []string{strconv.Itoa(n), strconv.FormatInt(target.Nanoseconds(), 10), strconv.Itoa(first)}
+			if len(only) > 0 {
+				args = append(args, strings.Join(only, ","))
+			}
+			exe, exeArgs := pinned(timing, args...)
+			r, err := run(pb.dir, exe, exeArgs...)
+			if err != nil {
+				return err
+			}
+			if r.code != 0 {
+				return fmt.Errorf("%s: exit status %d\n%s", timing, r.code, tail(r.stderr, 10))
+			}
+			local := map[string]int64{}
+			s := bufio.NewScanner(bytes.NewReader(r.stdout))
+			for s.Scan() {
+				f := strings.Fields(s.Text())
+				switch {
+				case len(f) == 3 && f[0] == "iters":
+					v, _ := strconv.ParseInt(f[2], 10, 64)
+					local[f[1]] = v
+					iters[f[1]] = v
+				case len(f) == 6 && f[0] == "t":
+					mode, _ := strconv.Atoi(f[3])
+					who, _ := strconv.Atoi(f[4])
+					ns, _ := strconv.ParseFloat(f[5], 64)
+					if samples[k][f[2]] == nil {
+						samples[k][f[2]] = &[2][3][]float64{}
+					}
+					samples[k][f[2]][mode][who] = append(samples[k][f[2]][mode][who], ns/float64(local[f[2]]))
+				}
+			}
+		}
+		first += n
 	}
-	for id, smp := range samples {
+	for id := range samples[0] {
 		fn := pb.byID[id]
 		if fn == nil {
 			continue
 		}
 		fn.iters = iters[id]
-		for m := 0; m < 2; m++ {
-			for w := 0; w < 3; w++ {
-				fn.median[m][w] = median(smp[m][w])
+		fn.lmed = make([][2][3]float64, L)
+		for k := 0; k < L; k++ {
+			smp := samples[k][id]
+			if smp == nil {
+				return fmt.Errorf("%s: layout %d did not time function %s", pb.name, k, id)
+			}
+			for m := 0; m < 2; m++ {
+				for w := 0; w < 3; w++ {
+					fn.lmed[k][m][w] = median(smp[m][w])
+				}
 			}
 		}
+		fn.median = ruled(fn.lmed, *ruleFlag)
 	}
 	return nil
 }
@@ -877,8 +1064,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: go run tests/bench.go [flags] program.goose...")
 		os.Exit(2)
 	}
-	if *runs < 5 {
-		fmt.Fprintln(os.Stderr, "bench: -runs must be at least 5")
+	if *runs < 4 {
+		fmt.Fprintln(os.Stderr, "bench: -runs must be at least 4")
+		os.Exit(2)
+	}
+	if *ruleFlag != "best" && *ruleFlag != "median" && *ruleFlag != "paired" {
+		fmt.Fprintln(os.Stderr, "bench: -rule is best, median or paired")
 		os.Exit(2)
 	}
 	if !macho() && !(runtime.GOOS == "linux" && runtime.GOARCH == "amd64") {
@@ -906,8 +1097,8 @@ func main() {
 	if *codeOnly {
 		fmt.Printf("bench: %s (%s) %s; assembler %s %s; the code alone, nothing timed\n", *cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "))
 	} else {
-		fmt.Printf("bench: %s (%s) %s; assembler %s %s; functions at 64-byte boundaries; %d runs of %v a timing, median; gate %.1f%%; %s/%s",
-			*cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "), *runs, *target, *noise*100, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("bench: %s (%s) %s; assembler %s %s; %d layouts (functions 0, 16, 32, 48 bytes past a 64-byte boundary, the C or the assembly linked first); %d runs of %v a timing in each, median; rule %s; gate %.1f%%; %s/%s",
+			*cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "), layoutCount(), *runs, *target, *ruleFlag, *noise*100, runtime.GOOS, runtime.GOARCH)
 		if *cpu >= 0 {
 			fmt.Printf(", pinned to CPU %d", *cpu)
 		}
@@ -945,13 +1136,33 @@ func main() {
 		listOnly(work, all, code.String())
 		return
 	}
-	// The noise: the second C copy against the first.
-	var aa []float64
-	for _, f := range all {
-		for m := 0; m < 2; m++ {
-			aa = append(aa, math.Abs(f.ratio(m, 2)-1))
+	// The noise: the second C copy against the first, by the rule (what the
+	// gate sees), and in each layout alone (what a gate of one layout saw).
+	noiseOf := func(all []*function) (aa []float64, over int, raw []float64, rawOver int) {
+		for _, f := range all {
+			worst := 0.0
+			for m := 0; m < 2; m++ {
+				aa = append(aa, math.Abs(f.ratio(m, 2)-1))
+				worst = math.Max(worst, f.ratio(m, 2)-1)
+			}
+			if worst > *noise {
+				over++
+			}
+			for _, l := range f.lmed {
+				w := 0.0
+				for m := 0; m < 2; m++ {
+					r := l[m][2] / l[m][1]
+					raw = append(raw, math.Abs(r-1))
+					w = math.Max(w, r-1)
+				}
+				if w > *noise {
+					rawOver++
+				}
+			}
 		}
+		return
 	}
+	aa, aaOver, raw, rawOver := noiseOf(all)
 	aaP95, aaMax := quantile(aa, 0.95), quantile(aa, 1)
 	// The gate, with the failures timed again.
 	check := func(f *function) {
@@ -1011,7 +1222,7 @@ func main() {
 			f.median[0][0], f.median[0][1], f.median[0][2], f.median[1][0], f.median[1][1], f.median[1][2],
 			f.ratio(0, 0), f.ratio(1, 0), verdict)
 	}
-	fmt.Printf("\nper function (%d): assembly against its C, ns a call (loop included), median of %d runs; C2 is the C again at another address\n", len(all), *runs)
+	fmt.Printf("\nper function (%d): assembly against its C, ns a call (loop included), the %s of %d layouts' medians of %d runs; C2 is the C again at other addresses\n", len(all), map[string]string{"best": "best", "median": "median", "paired": "paired ratio"}[*ruleFlag], layoutCount(), *runs)
 	fmt.Printf("  %-10s %-14s %9s %9s %8s %8s %8s %8s %8s %8s  %s\n", "program", "function", "insns", "", "thr asm", "thr C", "thr", "lat asm", "lat C", "lat", "")
 	fmt.Printf("  %-10s %-14s %9s %9s %8s %8s %8s %8s %8s %8s  %s\n", "", "", "asm/C", "C2/C thr", "ns", "ns", "asm/C", "ns", "ns", "asm/C", "verdict")
 	for _, f := range all {
@@ -1034,18 +1245,27 @@ func main() {
 		fmt.Printf("  %-10s %9d %10.1f %12.1f %8s\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs, percent(pb.hybridMs/pb.cOnlyMs))
 		fmt.Fprintf(&ptsv, "%s\t%d\t%.2f\t%.2f\t%.4f\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs, pb.hybridMs/pb.cOnlyMs)
 	}
-	for name, text := range map[string]string{"functions.tsv": tsv.String(), "programs.tsv": ptsv.String(), "code.txt": code.String()} {
+	// Each function's medians in each layout, for the rules' comparison.
+	var ltsv strings.Builder
+	ltsv.WriteString("program\tfunction\tid\tlayout\toffset\tasm_first\tthr_asm_ns\tthr_c_ns\tthr_c2_ns\tlat_asm_ns\tlat_c_ns\tlat_c2_ns\n")
+	for _, f := range all {
+		for k, l := range f.lmed {
+			fmt.Fprintf(&ltsv, "%s\t%s\t%s\t%d\t%d\t%v\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\n", f.program, f.name, f.id, k, layoutOffset(k), asmFirst(k), l[0][0], l[0][1], l[0][2], l[1][0], l[1][1], l[1][2])
+		}
+	}
+	for name, text := range map[string]string{"functions.tsv": tsv.String(), "programs.tsv": ptsv.String(), "code.txt": code.String(), "layouts.tsv": ltsv.String()} {
 		if err := os.WriteFile(filepath.Join(work, *tag+"-"+name), []byte(text), 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, "bench:", err)
 			os.Exit(2)
 		}
 	}
-	fmt.Printf("\nnoise, C2 against C over %d timings: 95%% within %.2f%%, all within %.2f%%; the gate's threshold is %.1f%%\n", len(aa), aaP95*100, aaMax*100, *noise*100)
+	fmt.Printf("\nnoise, C2 against C by the rule (%s), over %d timings: 95%% within %.2f%%, all within %.2f%%; %d of %d functions' C2 slower than their C beyond %.1f%%; the gate's threshold is %.1f%%\n", *ruleFlag, len(aa), aaP95*100, aaMax*100, aaOver, len(all), *noise*100, *noise*100)
+	fmt.Printf("noise in each layout alone, over %d timings: 95%% within %.2f%%, all within %.2f%%; %d of %d function-layouts beyond %.1f%%\n", len(raw), quantile(raw, 0.95)*100, quantile(raw, 1)*100, rawOver, len(all)*layoutCount(), *noise*100)
 	noisy := aaP95 > *noise
 	if noisy {
 		fmt.Printf("bench: WARNING: the noise exceeds the threshold on this machine; the gate means little here\n")
 	}
-	fmt.Printf("results: %s/%s-{functions.tsv,programs.tsv,code.txt}\n", work, *tag)
+	fmt.Printf("results: %s/%s-{functions.tsv,programs.tsv,layouts.tsv,code.txt}\n", work, *tag)
 	fmt.Printf("gate: %d of %d functions slower than their C beyond %.1f%% (after rechecks), %d faster, %d within\n", failed, len(all), *noise*100, faster, same)
 	if failed > 0 && !*reportOnly {
 		fmt.Println("bench: FAIL")
