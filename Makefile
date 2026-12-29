@@ -7,7 +7,9 @@
 # stage 1's C, and stage 1's C with its assembly (tests/difftest.go, with
 # Go). `make goosetests` runs goose's own test suite (GOOSE_TESTS,
 # goose.git's test/) through stage 1 against tests/goosetests.baseline
-# (tests/goosetests.go).
+# (tests/goosetests.go). `make cryptotests` runs every file of goose-crypto
+# (GOOSE_CRYPTO, its checkout) through stage 1, layer by layer, against
+# tests/cryptotests.baseline (tests/cryptotests.go).
 # `make bench` times each function in assembly against its C version, and
 # fails if one is slower beyond the noise; it also times the whole programs
 # both ways (tests/bench.go; BENCH_FLAGS, e.g. -cpu 3 or -report-only).
@@ -30,6 +32,7 @@ CC    ?= cc
 GO    ?= go
 COPT  ?= -O2
 GOOSE_TESTS ?= ../goose.git/test
+GOOSE_CRYPTO ?= ../goose-crypto.git
 NASM  ?= nasm
 GOOSE_ASM_VERSION ?= v0.4.0
 GOOSE_ASM_GIT ?= https://github.com/SorinS/goose-asm.git
@@ -74,7 +77,7 @@ ASM_FLAGS ?= -f elf64 -g -F dwarf
 endif
 ASM_ARGS := -as "$(ASSEMBLER)" -asflags "$(ASM_FLAGS)"
 
-.PHONY: all stage1 goose-asm bootstrap difftest goosetests bench clean
+.PHONY: all stage1 goose-asm bootstrap difftest goosetests cryptotests bench clean
 
 all: stage1
 
@@ -113,6 +116,9 @@ difftest: $(BUILD)/stage1 $(ASM_DEP)
 
 goosetests: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)"
+
+cryptotests: $(BUILD)/stage1
+	$(GO) run tests/cryptotests.go -crypto "$(GOOSE_CRYPTO)" -gg $(BUILD)/stage1 -goose "$(GOOSE)" -cc "$(CC)"
 
 bench: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/bench.go -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "$(GG_LINES)" $(BENCH_FLAGS) $(BENCH_PROGRAMS)

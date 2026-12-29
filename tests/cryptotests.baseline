@@ -1,0 +1,19 @@
+# The baseline of make cryptotests (tests/cryptotests.go): goose-crypto
+# through goose-goose, at goose-crypto's commit below. Each line names a
+# file and the last layer it passes (parse, check, c, run); a file that
+# passes fewer layers fails the run, as does a file goose rejects that
+# goose-goose's --check accepts without an accepts line. Files that do not
+# parse are not listed. go run tests/cryptotests.go -update rewrites it.
+commit 03ddabd368d76d2e12586c453e2400a44a1e9aaf
+
+# 0 files whose last layer is run
+
+# 0 files whose last layer is c
+
+# 0 files whose last layer is check
+
+# 2 files whose last layer is parse
+parse bignum/p256_table.goose
+parse crypto.goose
+
+# 0 files goose rejects that goose-goose's --check accepts
