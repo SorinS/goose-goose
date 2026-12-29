@@ -452,23 +452,49 @@ fn select_unary(i: i64) {
     else { x86("not", x86_register(d, width)); set_bits(d, RegisterBits { zero_from: width, sign32_from: before.sign32_from, sign64_from: if width == 64 { before.sign64_from } else { 64 } }); }
     define(i, d);
 }
+// rcx about to be written for a count at instruction i: a value in it that
+// is read after i, or shifted at i (a), moves to a free register first.
+// The fourth argument stays in rcx where it arrives until then.
+fn vacate_rcx(a: ValueId, i: i64) {
+    var d = -1;
+    var j = now.asm_first;
+    while j < i {
+        let y = ctx.ir_values[j];
+        if y.home == RCX && (y.last_use > i || (j == a && y.last_use >= i)) {
+            if d < 0 {
+                d = free_register(i);
+                x86("mov", str(x86_register(d, 64), ", rcx"));
+                copied(d, RCX, 64);
+            }
+            ctx.ir_values[j].home = d;
+        }
+        j++;
+    }
+}
 // A variable count into cl for instruction i, masked with `mask` (the
 // width less one, for an 8- or 16-bit shift), unless cl holds it so: a
-// count read before, the fourth argument where it arrived; a count -n,
-// computed here alone, is cl negated where cl holds n (and masked again),
-// since x86 and the mask take it modulo the width.
-fn count_in_cl(b: ValueId, mask: i64, i: i64) {
+// count read before, the fourth argument where it arrived; a count -n or
+// n + c, computed here alone, is cl negated or added to where cl holds n
+// (and masked again), since x86 and the mask take it modulo the width, and
+// otherwise n moved and negated, or lea ecx, [n+c].
+fn count_in_cl(b: ValueId, mask: i64, a: ValueId, i: i64) {
     let x = ctx.ir_values[b];
     if now.asm_cl_value == b && (now.asm_cl_mask == mask || (mask != 0 && (now.asm_cl_mask == 0 || now.asm_cl_mask > mask))) {
-        if now.asm_cl_mask != mask { x86("and", str("ecx, ", mask)); now.asm_cl_mask = mask; }
+        if now.asm_cl_mask != mask { vacate_rcx(a, i); x86("and", str("ecx, ", mask)); now.asm_cl_mask = mask; }
         return;
     }
+    vacate_rcx(a, i);
     if x.fused {
         let n = the_value(x.a);
-        if !(now.asm_cl_value == n && (now.asm_cl_mask == 0 || (mask != 0 && now.asm_cl_mask >= mask))) {
-            x86("mov", str("ecx, ", x86_register(ctx.ir_values[n].home, 32)));
+        let holds = now.asm_cl_value == n && (now.asm_cl_mask == 0 || (mask != 0 && now.asm_cl_mask >= mask));
+        if x.op == IR_NEG {
+            if !holds { x86("mov", str("ecx, ", x86_register(ctx.ir_values[n].home, 32))); }
+            x86("neg", "ecx");
+        } else {
+            let c = displacement(ctx.ir_values[the_value(x.b)].constant, 32, 32);
+            if holds { x86("add", str("ecx, ", c)); }
+            else { x86("lea", str("ecx, ", address(ctx.ir_values[n].home, -1, 1, c))); }
         }
-        x86("neg", "ecx");
     } else { x86("mov", str("ecx, ", x86_register(operand_register(b, i, 32), 32))); }
     if mask != 0 { x86("and", str("ecx, ", mask)); }
     now.asm_cl_value = b; now.asm_cl_mask = mask;
@@ -496,7 +522,7 @@ fn select_shift(i: i64) {
     let count = ctx.ir_values[b];
     let name = if x.op == IR_SHL { "shl" } else if x.signed { "sar" } else { "shr" };
     var width = x86_width(x);
-    if count.op != IR_CONST { count_in_cl(b, if x.bits < 32 { x.bits - 1 } else { 0 }, i); }
+    if count.op != IR_CONST { count_in_cl(b, if x.bits < 32 { x.bits - 1 } else { 0 }, a, i); }
     var ra = operand_register(a, i, width);
     // << 1, 2 or 3 into another register than a's: [a + a], [a * 4], [a * 8].
     if x.op == IR_SHL && count.op == IR_CONST {
@@ -553,7 +579,7 @@ fn select_rotate(i: i64) {
     let count = ctx.ir_values[b];
     let name = if x.op == IR_ROTL { "rol" } else { "ror" };
     let width = x86_width(x);
-    if count.op != IR_CONST { count_in_cl(b, 0, i); }
+    if count.op != IR_CONST { count_in_cl(b, 0, a, i); }
     let d = in_place(a, operand_register(a, i, width), i, width);
     let before = ctx.asm_bits[d];
     if count.op == IR_CONST { x86(name, str(x86_register(d, x.bits), ", ", (count.constant & ((x.bits - 1) as u64)) as! i64)); }
@@ -651,14 +677,15 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         }
         i++;
     }
-    // A count -n that only its shift or rotate reads is computed in cl
-    // there, by neg.
+    // A count -n or n + c that only its shift or rotate reads is computed in
+    // cl there, by neg or add, or by lea.
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
         if x.read && (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) {
             let c = ctx.ir_values[the_value(x.b)];
-            if c.op == IR_NEG && c.readers == 1 && ctx.ir_values[the_value(c.a)].op != IR_CONST { ctx.ir_values[the_value(x.b)].fused = true; }
+            let offset = c.op == IR_ADD && ctx.ir_values[the_value(c.b)].op == IR_CONST;
+            if (c.op == IR_NEG || offset) && c.readers == 1 && ctx.ir_values[the_value(c.a)].op != IR_CONST { ctx.ir_values[the_value(x.b)].fused = true; }
         }
         i++;
     }
@@ -694,21 +721,12 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
     }
     hints(first, last, parameters);
-    // Each argument where it arrives, nothing known above its bits; one in
-    // rcx moves where a shift needs cl.
-    i = first;
-    while i < first + parameters { ctx.ir_values[i].home = argument_register(ctx.ir_values[i].index); i++; }
+    // Each argument where it arrives, nothing known above its bits; the
+    // fourth, in rcx, is cl's count until a shift needs another (vacate_rcx).
     i = first;
     while i < first + parameters {
-        let x = ctx.ir_values[i];
-        if x.last_use >= 0 && x.home == RCX && now.asm_cl {
-            let d = free_register(first + parameters);
-            let width = if x.bits == 64 { 64 } else { 32 };
-            x86("mov", str(x86_register(d, width), ", ", x86_register(RCX, width)));
-            copied(d, RCX, width);
-            ctx.ir_values[i].home = d;
-            now.asm_cl_value = i;
-        }
+        ctx.ir_values[i].home = argument_register(ctx.ir_values[i].index);
+        if ctx.ir_values[i].home == RCX { now.asm_cl_value = i; }
         i++;
     }
     // Nothing is computed that nothing reads: none of these operations traps.
