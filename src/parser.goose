@@ -450,12 +450,18 @@ recursive fn binding() -> NodeId {
     else if take("const") { ctx.nodes[n].flags |= 2; }
     else { expect("let"); }
     loop { child(n, name_node(N_NAME)); if !take(",") { break; } }
+    // A qualified name decides the namespace of the declaration and of the
+    // names inside it (spec 11.1; hiss: parse_decl_name's namespace).
+    let old_namespace = now.current_namespace;
+    let first = ctx.nodes[the_node(first_child(n))];
+    if first.flags & 1 != 0 { now.current_namespace = first.ns; }
     if take(":") { ctx.nodes[n].a = some_node(parse_type()); }
     if take("=") || take(".=") {
         if ctx.tokens[behind()].text == ".=" { ctx.nodes[n].flags |= 16; }
         let values = node(N_BLOCK, here()); ctx.nodes[n].b = some_node(values);
         loop { let value = expression(0, true, false); ctx.nodes[value].standalone = true; child(values, value); if !take(",") { break; } }
     }
+    now.current_namespace = old_namespace;
     expect(";"); return n;
 }
 // A block's statements and its value (hiss: parse_block_range and
