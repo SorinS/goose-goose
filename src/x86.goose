@@ -1163,15 +1163,19 @@ fn select_load(i: i64) {
 fn load_variable(d: i64, v: i64) {
     let x = ctx.ir_vars[v];
     let address = variable_address(v - now.flow_vars);
+    // A signed one sign-extended to 64 bits (movsx of a byte or a word,
+    // movsxd of a dword), so that a conversion to 64 bits costs nothing, as
+    // clang reads one (calls' nine read it extended to 32 bits and again to
+    // 64, 9% slower than clang's code).
+    if x.stack_param >= 0 && x.bits < 64 && x.signed && !x.boolean {
+        if x.bits == 32 { x86("movsxd", str(x86_register(d, 64), ", dword ", address)); }
+        else { x86("movsx", str(x86_register(d, 64), ", ", if x.bits == 8 { "byte " } else { "word " }, address)); }
+        set_bits(d, RegisterBits { sign32_from: x.bits, sign64_from: x.bits });
+        return;
+    }
     if x.stack_param >= 0 && x.bits < 32 {
-        let size = if x.bits == 8 { "byte " } else { "word " };
-        if x.signed && !x.boolean {
-            x86("movsx", str(x86_register(d, 32), ", ", size, address));
-            set_bits(d, RegisterBits { zero_from: 32, sign32_from: x.bits });
-        } else {
-            x86("movzx", str(x86_register(d, 32), ", ", size, address));
-            set_bits(d, RegisterBits { zero_from: x.bits });
-        }
+        x86("movzx", str(x86_register(d, 32), ", ", if x.bits == 8 { "byte " } else { "word " }, address));
+        set_bits(d, RegisterBits { zero_from: x.bits });
         return;
     }
     let width = if x.bits == 64 { 64 } else { 32 };
@@ -1265,10 +1269,13 @@ fn select_udiv(i: i64) {
         }
         now.asm_scratch |= 1 << rb;
     }
-    if !nonzero(b, x.bits) {
+    if !nonzero(b, x.bits) && now.asm_tested != b {
         x86("test", str(x86_register(rb, width), ", ", x86_register(rb, width)));
         panic_jump("e");
         now.flow_helpers |= 1 << HELPER_DIVISION_BY_ZERO;
+        // Not tested again by the next division by it in the block, as the C
+        // compilers know (divide's assign_div timed 6% slower testing twice).
+        now.asm_tested = b;
     }
     // The dividend in rax.
     let z = ctx.ir_values[a];
@@ -1480,7 +1487,7 @@ fn emit_moves(busy: i64) {
 // holds the argument as it arrived.
 fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_cl_value = -1; now.asm_cl_mask = 0;
-    now.asm_last = last; now.asm_pair_value = -1; now.asm_pair_register = -1;
+    now.asm_last = last; now.asm_pair_value = -1; now.asm_pair_register = -1; now.asm_tested = -1;
     now.flags_from = -1; now.flags_logic = -1; now.flags_key = "";
     now.asm_hoist_register = -1; now.asm_hoist_until = -1;
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
@@ -1782,8 +1789,8 @@ fn argument_bits(x: IrVariable) -> RegisterBits {
     // to 32 bits as its type is, a 32-bit one zero-extended to 64.
     if x.stack_param >= 0 {
         if x.bits == 64 { return RegisterBits {}; }
+        if x.signed && !x.boolean { return RegisterBits { sign32_from: x.bits, sign64_from: x.bits }; }
         if x.bits == 32 { return RegisterBits { zero_from: 32 }; }
-        if x.signed && !x.boolean { return RegisterBits { zero_from: 32, sign32_from: x.bits }; }
         return RegisterBits { zero_from: x.bits };
     }
     if x.bits >= 32 { return RegisterBits {}; }

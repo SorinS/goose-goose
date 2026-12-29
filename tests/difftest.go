@@ -503,11 +503,14 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 	// width a register gives or the size written; or a store of an
 	// immediate of the size written.
 	// An argument on the stack of 8 or 16 bits: movzx or movsx of its bytes.
-	if (mnemonic == "movzx" || mnemonic == "movsx") && len(ops) == 2 && ops[1].slot {
-		if !ops[0].reg || ops[0].bits != 32 || (ops[1].bits != 8 && ops[1].bits != 16) {
-			return "", nil, fmt.Errorf("movzx and movsx read a byte or a word of a stack slot into a 32-bit register")
+	if (mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd") && len(ops) == 2 && ops[1].slot {
+		ok := ops[0].reg && ((mnemonic == "movsxd" && ops[0].bits == 64 && ops[1].bits == 32) ||
+			(mnemonic == "movzx" && ops[0].bits == 32 && (ops[1].bits == 8 || ops[1].bits == 16)) ||
+			(mnemonic == "movsx" && (ops[0].bits == 32 || ops[0].bits == 64) && (ops[1].bits == 8 || ops[1].bits == 16)))
+		if !ok {
+			return "", nil, fmt.Errorf("movzx, movsx and movsxd read a byte, a word or a dword of a stack slot into a wider register")
 		}
-		return "mov" + mnemonic[3:4] + suffix(ops[1].bits) + "l", [][]string{{"m" + strconv.Itoa(ops[1].bits)}, kinds(ops[0])}, nil
+		return "mov" + mnemonic[3:4] + suffix(ops[1].bits) + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[1].bits)}, kinds(ops[0])}, nil
 	}
 	if mnemonic == "mov" && len(ops) == 2 && (ops[0].slot || ops[1].slot) {
 		switch {

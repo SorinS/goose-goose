@@ -198,5 +198,6 @@ struct Progress {
     asm_pair_register: i64 = -1,
     asm_eliminable: bool = false,
     asm_inplace: i64 = 0,
+    asm_tested: i64 = -1,
 }
 var now = Progress {};
