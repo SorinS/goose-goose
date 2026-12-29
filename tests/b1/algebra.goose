@@ -6,12 +6,18 @@
 // and not where it is not; ^ of the sign bit as + of it, into another
 // register by lea; a conversion that a register of another conversion of
 // the same value holds already; and an operand that is shifted right
-// first, the shift's extension doubling as the copy. main runs each over
-// every 8-bit argument, the 16-bit ones over every value, the rest over
-// random arguments, and prints a checksum of each group.
+// first, the shift's extension doubling as the copy. A 64-bit value
+// shifted right and masked to bits below 32, computed in 32 bits, at the
+// edge where it can be and past it; a mask a right shift makes redundant;
+// (z + c) << k as (z << k) + (c << k); a signed 8- or 16-bit value shifted
+// right for a conversion to 64 bits, extended to 64 first; one value that
+// several readers extend, extended once. main runs each over every 8-bit
+// argument, the 16-bit ones over every value, the rest over random
+// arguments, and prints a checksum of each group.
 // asm: coef_u32 coef_i64 coef_neg sub_two nest_add nest_xor nest_and nest_or
 // asm: fac_vars fac_plus fac_minus fac_none sign_u8 sign_i16 sign_u32 sign_keep
-// asm: conv_reuse conv_two shl_shr_u8 shl_shr_i16 mix
+// asm: conv_reuse conv_two shl_shr_u8 shl_shr_i16 low_byte low_edge low_past
+// asm: low_add kept_u32 kept_u8 shl_add wide_i8 wide_i16 once_i8 mix
 
 // Coefficients: 2654435761 is -1640531535 at 32 bits, which imul takes
 // either way; -1 and -4 are cheaper subtracted.
@@ -44,6 +50,22 @@ fn conv_two(a: u16) -> u64 { let w: u32 = a; let x: u64 = a; let y: u64 = w; ret
 fn shl_shr_u8(a: u8, n: u8) -> u8 { return (a << n) ^ (a >> n); }
 fn shl_shr_i16(a: i16, n: i16) -> i16 { return (a >> n) - (a << n); }
 
+// Bits below 32 of a 64-bit value: computed in 32 bits.
+fn low_byte(a: u64) -> u64 { return (a * 2654435761) >> 24 & 255; }
+fn low_edge(a: u64) -> u64 { return (a * 40503 + 7) >> 16 & 65535; }
+fn low_past(a: u64) -> u64 { return (a * 40503) >> 16 & 131071; }
+fn low_add(a: u64, b: u64) -> u64 { return ((a ^ b) - (a << 3)) >> 8 & 0xffff; }
+// A mask that a right shift makes redundant.
+fn kept_u32(a: u32) -> u32 { return (a >> 20) & 4095; }
+fn kept_u8(a: u8, b: u8) -> u8 { return ((a + b) >> 5) & 7; }
+// (z + c) << k.
+fn shl_add(a: i32, b: i32) -> i32 { return (a * b + 3) << 2; }
+// Shifted right for a conversion to 64 bits.
+fn wide_i8(a: i8, b: i8) -> i64 { let s = (a + b) >> 2; return s; }
+fn wide_i16(a: i16) -> u64 { let s = (a * 3) >> 5; return s as! u64; }
+// Extended once for several readers.
+fn once_i8(a: i8) -> i64 { let b = a ^ 0x55; let x: i64 = b; let y: i64 = b >> 1; let z: i64 = b >> 3; return x + y - z; }
+
 var seed: u64 = 0xCBBB9D5DC1059ED8;
 fn next_random() -> u64 {
     seed ^= seed << 13;
@@ -56,12 +78,15 @@ fn mix(h: u64, v: u64) -> u64 { return (h ^ v) * 0x100000001b3; }
 fn main() {
     var h8: u64 = 0; var h16: u64 = 0; var h: u64 = 0;
     for i in 0..256 {
-        h8 = mix(h8, nest_or(i as! u8)); h8 = mix(h8, sign_u8(i as! u8));
-        for n in 0..256 { h8 = mix(h8, shl_shr_u8(i as! u8, n as! u8)); }
+        h8 = mix(h8, nest_or(i as! u8)); h8 = mix(h8, sign_u8(i as! u8)); h8 = mix(h8, once_i8(i as! i8) as! u64);
+        for n in 0..256 {
+            h8 = mix(h8, shl_shr_u8(i as! u8, n as! u8)); h8 = mix(h8, kept_u8(i as! u8, n as! u8)); h8 = mix(h8, wide_i8(i as! i8, n as! i8) as! u64);
+        }
     }
     for i in 0..65536 {
         h16 = mix(h16, nest_add(i as! u16)); h16 = mix(h16, sign_i16(i as! i16) as! u64); h16 = mix(h16, conv_two(i as! u16));
         h16 = mix(h16, fac_minus(i as! i16, (i * 31) as! i16) as! u64); h16 = mix(h16, shl_shr_i16(i as! i16, (i >> 4) as! i16) as! u64);
+        h16 = mix(h16, wide_i16(i as! i16));
     }
     for k in 0..20000 {
         let r = next_random(); let q = next_random(); let s = next_random();
@@ -69,6 +94,8 @@ fn main() {
         h = mix(h, sub_two(r as! i32, q as! i32, s as! i32) as! u64); h = mix(h, nest_xor(r)); h = mix(h, nest_and(r as! i32) as! u64);
         h = mix(h, fac_vars(r as! i32) as! u64); h = mix(h, fac_plus(r, q)); h = mix(h, fac_none(r as! u32, q as! u32));
         h = mix(h, sign_u32(r as! u32)); h = mix(h, sign_keep(r as! i32) as! u64); h = mix(h, conv_reuse(r as! i64));
+        h = mix(h, low_byte(r)); h = mix(h, low_edge(r)); h = mix(h, low_past(r)); h = mix(h, low_add(r, q));
+        h = mix(h, kept_u32(r as! u32)); h = mix(h, shl_add(r as! i32, q as! i32) as! u64);
     }
     print("8-bit ", h8, " 16-bit ", h16, " wide ", h);
 }

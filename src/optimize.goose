@@ -129,6 +129,11 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
             if op == IR_SHL || !signed { return constant(bits, signed, 0); }
             return operation(op, bits, signed, the_value(x.a), some_value(count_constant((bits - 1) as u64)));
         }
+        // (z + c) << k is (z << k) + (c << k), which lea takes whole.
+        if op == IR_SHL && x.op == IR_ADD && x.bits == bits && x.signed == signed && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+            let shifted = operation(IR_SHL, bits, signed, the_value(x.a), some_value(count_constant(n)));
+            return operation(IR_ADD, bits, signed, shifted, some_value(constant(bits, signed, ctx.ir_values[the_value(x.b)].constant << n)));
+        }
         return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: some_value(count_constant(n)) });
     }
     // + - * & | ^, with a constant second where the operation commutes.
@@ -141,6 +146,21 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
     if q.op == IR_CONST {
         let c = q.constant;
         if c == 0 && (op == IR_ADD || op == IR_SUB || op == IR_OR || op == IR_XOR) { return a; }
+        // A mask of all the bits a logical right shift by s leaves, of a
+        // w-bit value, changes nothing; one of fewer than 32 - s bits of a
+        // 64-bit value reads bits below 32 alone, which 32-bit operations
+        // compute (next_byte's (i * K) >> 24 & 255 is imul and shr of 32
+        // bits).
+        if op == IR_AND && p.op == IR_SHR && !p.signed && p.bits == bits && ctx.ir_values[the_value(p.b)].op == IR_CONST {
+            let shift = ctx.ir_values[the_value(p.b)].constant & ((bits - 1) as u64);
+            let kept = width_mask(bits) >> shift;
+            if c & kept == kept { return a; }
+            if bits == 64 && shift < 32 && c & width_mask(bits) <= (4294967295 as u64) >> shift {
+                let low = truncated(the_value(p.a));
+                let narrow = operation(IR_AND, 32, false, operation(IR_SHR, 32, false, low, some_value(count_constant(shift))), some_value(constant(32, false, c)));
+                return converted_to(narrow, 64, signed);
+            }
+        }
         // (z op c1) op c2 is z op (c1 op c2), for + ^ & |.
         if (op == IR_ADD || op == IR_XOR || op == IR_AND || op == IR_OR) && p.op == op && p.bits == bits && p.signed == signed && ctx.ir_values[the_value(p.b)].op == IR_CONST {
             return operation(op, bits, signed, the_value(p.a), some_value(constant(bits, signed, folded(op, bits, signed, ctx.ir_values[the_value(p.b)].constant, c))));
@@ -166,6 +186,21 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
     return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(a), b: some_value(b) });
 }
 
+// The low 32 bits of a 64-bit value, as an unsigned 32-bit value: + - * &
+// | ^ ~ unary - and << by less than 32 of 64-bit values, whose low 32 bits
+// depend on their operands' low 32 bits alone, computed in 32 bits.
+recursive fn truncated(v: ValueId) -> ValueId {
+    let x = ctx.ir_values[v];
+    if x.bits == 64 && (x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR) {
+        let a = truncated(the_value(x.a));
+        return operation(x.op, 32, false, a, some_value(truncated(the_value(x.b))));
+    }
+    if x.bits == 64 && (x.op == IR_NOT || x.op == IR_NEG) { return operation(x.op, 32, false, truncated(the_value(x.a)), MaybeValue {}); }
+    if x.bits == 64 && x.op == IR_SHL && ctx.ir_values[the_value(x.b)].op == IR_CONST && ctx.ir_values[the_value(x.b)].constant & 63 < 32 {
+        return operation(IR_SHL, 32, false, truncated(the_value(x.a)), x.b);
+    }
+    return converted_to(v, 32, false);
+}
 // A value converted to a type as ir_convert converts it, and a conversion
 // of a conversion as one conversion where it is one: narrowed to no more
 // than the middle type's width, or widened twice with no sign extended in

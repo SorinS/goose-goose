@@ -473,6 +473,15 @@ fn count_in_cl(b: ValueId, mask: i64, i: i64) {
     if mask != 0 { x86("and", str("ecx, ", mask)); }
     now.asm_cl_value = b; now.asm_cl_mask = mask;
 }
+// Whether operand a, read later and by another reader that may extend it,
+// is extended once in its own register at instruction i, rather than into
+// the register of each reader, with now.asm_extend_once: then a's later
+// readers find it extended. Counts this reader off a's.
+fn extend_once(a: ValueId, i: i64) -> bool {
+    let x = ctx.ir_values[a];
+    ctx.ir_values[a].extensions--;
+    return now.asm_extend_once && x.op != IR_CONST && x.extensions > 1 && !dies(a, i) && extensible(a, i);
+}
 // << and >>, the count taken modulo the width. A constant count is masked
 // here. Any other goes to cl, which x86 masks to 5 bits for 8-, 16- and
 // 32-bit shifts and to 6 for 64-bit ones, so an 8- or 16-bit count is
@@ -486,9 +495,9 @@ fn select_shift(i: i64) {
     let a = the_value(x.a); let b = the_value(x.b);
     let count = ctx.ir_values[b];
     let name = if x.op == IR_SHL { "shl" } else if x.signed { "sar" } else { "shr" };
-    let width = x86_width(x);
+    var width = x86_width(x);
     if count.op != IR_CONST { count_in_cl(b, if x.bits < 32 { x.bits - 1 } else { 0 }, i); }
-    let ra = operand_register(a, i, width);
+    var ra = operand_register(a, i, width);
     // << 1, 2 or 3 into another register than a's: [a + a], [a * 4], [a * 8].
     if x.op == IR_SHL && count.op == IR_CONST {
         let n = (count.constant & ((x.bits - 1) as u64)) as! i64;
@@ -500,11 +509,19 @@ fn select_shift(i: i64) {
         }
     }
     var d = 0;
-    let extended = if x.signed { sign_above(ra, x.bits, 32) } else { zero_above(ra, x.bits) };
+    // A signed 8- or 16-bit value shifted right for a conversion to 64 bits
+    // is extended to 64 and shifted in 64, which keeps it so.
+    let wide = x.op == IR_SHR && x.signed && x.bits < 32 && x.wide;
+    if wide { width = 64; }
+    var extended = if x.signed { sign_above(ra, x.bits, if wide { 64 } else { 32 }) } else { zero_above(ra, x.bits) };
+    if x.op == IR_SHR && x.bits < 32 && !extended && extend_once(a, i) {
+        let e = extend(i, ra, ra, x.bits, x.signed, if x.signed && (wide || ctx.ir_values[a].wide) { 64 } else { 32 });
+        ctx.ir_values[a].home = e; ra = e; extended = true;
+    }
     if x.op == IR_SHR && x.bits < 32 && !extended {
         var target = if dies(a, i) && (ctx.ir_values[a].op == IR_CONST || extensible(a, i)) { ra } else { free_register(i) };
         if target == ra && ctx.ir_values[i].hint >= 0 && ctx.ir_values[i].hint != ra && register_free(ctx.ir_values[i].hint, i) { target = ctx.ir_values[i].hint; }
-        d = extend(i, ra, target, x.bits, x.signed, 32);
+        d = extend(i, ra, target, x.bits, x.signed, width);
     } else { d = in_place(a, ra, i, width); }
     let before = ctx.asm_bits[d];
     if count.op == IR_CONST {
@@ -554,9 +571,17 @@ fn select_convert(i: i64) {
     let x = ctx.ir_values[i];
     let a = the_value(x.a);
     let source = ctx.ir_values[a];
-    let ra = source.home;
+    var ra = source.home;
     let to = if x.bits == 64 { 64 } else { 32 };
-    if x.bits <= source.bits || (!source.signed && zero_above(ra, source.bits)) || (source.signed && sign_above(ra, source.bits, to)) { define(i, ra); return; }
+    if x.bits <= source.bits || (!source.signed && zero_above(ra, source.bits)) || (source.signed && sign_above(ra, source.bits, to)) {
+        if x.bits > source.bits { ctx.ir_values[a].extensions--; }
+        define(i, ra); return;
+    }
+    if extend_once(a, i) {
+        ra = extend(i, ra, ra, source.bits, source.signed, if source.signed && source.wide { 64 } else { to });
+        ctx.ir_values[a].home = ra;
+        if (!source.signed && zero_above(ra, source.bits)) || (source.signed && sign_above(ra, source.bits, to)) { define(i, ra); return; }
+    }
     // Another conversion of a, read at i or later, whose register holds a
     // extended so.
     var j = now.asm_first;
@@ -584,7 +609,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     while i <= last {
         let x = ctx.ir_values[i];
         ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
-        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false;
+        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0;
         if x.op == IR_PARAM { parameters++; }
         i++;
     }
@@ -599,6 +624,8 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
                 ctx.ir_values[the_value(operand)].read = true;
                 ctx.ir_values[the_value(operand)].readers++;
             }
+            if x.op == IR_CONVERT && x.bits == 64 { ctx.ir_values[the_value(x.a)].wide = true; }
+            if (x.op == IR_CONVERT && x.bits > ctx.ir_values[the_value(x.a)].bits) || (x.op == IR_SHR && x.bits < 32) { ctx.ir_values[the_value(x.a)].extensions++; }
         }
         i--;
     }
@@ -720,20 +747,21 @@ fn assemble_program(directory: const u8[:]) {
         if returned.past == 0 { continue; }
         let simplified = optimize_function(first, the_value(returned));
         let simple_first = now.opt_first;
-        // The orders of operands and the operand that takes its value's
-        // register, each tried in a dry run that counts the instructions:
-        // the fewest wins, the first of those alike.
+        // The orders of operands, the operand that takes its value's
+        // register and whether a value several readers extend is extended
+        // once, each tried in a dry run that counts the instructions: the
+        // fewest wins, the first of those alike.
         var best = -1; var fewest = 0;
-        for strategy in 6 {
+        for strategy in 12 {
             let ret = scheduled(simple_first, simplified, strategy & 1 != 0);
-            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = strategy >> 1;
+            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy >> 1) % 3; now.asm_extend_once = strategy >= 6;
             let fits = assemble_function(id, now.opt_first, ret);
             now.asm_dry = false;
             if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
         }
         if best < 0 { continue; }
         let ret = scheduled(simple_first, simplified, best & 1 != 0);
-        now.asm_hint_rule = best >> 1;
+        now.asm_hint_rule = (best >> 1) % 3; now.asm_extend_once = best >= 6;
         let start = ctx.asm_text.len;
         let fits = assemble_function(id, now.opt_first, ret);
         if !fits { continue; }

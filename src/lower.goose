@@ -31,7 +31,10 @@ const IR_ROTR = 16;
 // last that does, the value that replaces it, and how many cycles after the
 // arguments it is ready at the soonest.
 // The rest is the backend's: whether the result reads it, how many
-// values read it, whether its reader's lea computes it, the last
+// values read it, and how many of them may extend it (a right shift of 8
+// or 16 bits, a conversion to a wider type), whether a conversion to 64
+// bits reads it, whether its
+// reader's lea computes it, the last
 // instruction that reads it, the register it would best be computed in,
 // and its register.
 struct IrValue {
@@ -48,6 +51,8 @@ struct IrValue {
     depth: i64 = 0,
     read: bool = false,
     readers: i64 = 0,
+    extensions: i64 = 0,
+    wide: bool = false,
     fused: bool = false,
     last_use: i64 = -1,
     hint: i64 = -1,
