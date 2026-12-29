@@ -211,6 +211,17 @@ fn register_declarations() {
     }
 }
 
+// A constant expression's names are globals: a local of that name where
+// the expression is written means the local, which is no constant.
+recursive fn constant_names(n: NodeId, scope: ScopeId, what: const u8[:]) {
+    let x = ctx.nodes[n];
+    if x.tag == N_NAME && x.flags & 1 == 0 {
+        let found = lookup(n, scope, 2).past;
+        if found > 0 && ctx.symbols[found - 1].scope != 0 { error_at(x.token, str(what, " ", ctx.tokens[x.token].text, " names a local variable, not a constant")); }
+    }
+    if x.a.past > 0 { constant_names(the_node(x.a), scope, what); }
+    if x.b.past > 0 { constant_names(the_node(x.b), scope, what); }
+}
 recursive fn constant_integer(n: NodeId) -> u64 {
     let x = ctx.nodes[n];
     if x.tag == N_INT { return ctx.tokens[x.token].integer; }
@@ -308,6 +319,7 @@ recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) 
         let element = resolve_type(the_node(syntax.a), scope);
         var count = -1;
         if syntax.b.past > 0 && ctx.nodes[the_node(syntax.b)].tag != N_TYPE {
+            constant_names(the_node(syntax.b), scope, "array size");
             let value = constant_integer(the_node(syntax.b));
             if value > 281474976710656 { error_at(syntax.token, "array size is negative or exceeds the 48-bit limit"); }
             count = value as i64;

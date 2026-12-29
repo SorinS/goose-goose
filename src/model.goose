@@ -128,6 +128,9 @@ const CONSTRUCT_REST = 1;
 // a zeroed default<T>() of its type: neither names it.
 const CONSTRUCT_TYPED = 2;
 const CALL_TYPED_DEFAULT = 1024;
+// Flags of a field besides 1 (let) and 2 (const): its declared default is
+// being checked in a construction.
+const FIELD_EXPANDING = 4;
 const FOR_PARALLEL = 2;
 const FOR_TYPED = 4;
 const GENERIC_LITERAL = 1;

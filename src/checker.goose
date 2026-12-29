@@ -481,6 +481,7 @@ recursive fn check_array(n: NodeId, scope: ScopeId, expected: MaybeType) -> Valu
     if x.tag == N_FILL {
         let a = decay(check_expression(the_node(x.a), scope, element));
         if element.past == 0 { element = some_type(a.ty); } else { require_fit(the_node(x.a), a, the_type(element)); }
+        constant_names(the_node(x.b), scope, "fill count");
         count = constant_integer(the_node(x.b)) as i64; root = a.root;
     } else {
         var e = x.first.past;
@@ -590,10 +591,12 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
             if ctx.nodes[written].flags == 0 || same_name(ctx.nodes[written].token, field.token) { init = ctx.nodes[written].a; ctx.nodes[written].field.past = f; e = ctx.edges[e - 1].next.past; }
         }
         var init_scope = scope;
+        var defaulted = false;
         if init.past == 0 {
             if field.initializer.past > 0 {
                 init = clone_part(field.initializer);
                 init_scope = ctx.types[ty].scope;
+                defaulted = true;
             } else if rest {
                 // `..`: the field's type's default value (spec 4.2).
                 if !has_default_value(field.ty) { error_at(ctx.nodes[n].token, str("field '", ctx.tokens[field.token].text, "' has no default value: its type holds a reference")); }
@@ -602,7 +605,12 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
         }
         let added = node(N_INIT, field.token); ctx.nodes[added].a = init; ctx.nodes[added].field.past = f; child(n, added);
         let value = the_node(init);
+        // A declared default may not lead to a construction that takes it
+        // again (spec 3.2).
+        if defaulted && ctx.fielddefs[f - 1].flags & FIELD_EXPANDING != 0 { error_at(ctx.nodes[n].token, str("the default of field ", ctx.tokens[field.token].text, " leads to this construction, which takes it again")); }
+        if defaulted { ctx.fielddefs[f - 1].flags |= FIELD_EXPANDING; }
         let v = check_expression(value, init_scope, some_type(field.ty)); require_fit(value, v, field.ty);
+        if defaulted { ctx.fielddefs[f - 1].flags &= ~FIELD_EXPANDING; }
         let stored = received(v, field.ty);
         check_stored_view(stored, ctx.nodes[value].token);
         if contains_view(stored.ty) { root = innermost(root, content_root(stored)); }
