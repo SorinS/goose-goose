@@ -654,13 +654,16 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err := build(*cc, append(timingCflags(), "-c", "-o", hObj, hSrc)...); err != nil {
 		return nil, err
 	}
-	cObjects = append(cObjects, hObj)
 	timingC := filepath.Join(dir, "timing.c")
 	if err := os.WriteFile(timingC, []byte(timingProgram(sigs)), 0o644); err != nil {
 		return nil, err
 	}
 	pb.timingExe = filepath.Join(dir, "timing")
-	link := append(append(append(timingCflags(), "-o", pb.timingExe, timingC), cObjects...), alignedObjects...)
+	// The program's own C, which nothing times, goes last, after the
+	// assembly: the timed code lies as it did before the program's C was
+	// linked, which moved the assembly's addresses (identical code timed 16%
+	// apart at two: shapes' sums_live, 1.92 and 2.23 ns a call).
+	link := append(append(append(append(timingCflags(), "-o", pb.timingExe, timingC), cObjects...), alignedObjects...), hObj)
 	if err := build(*cc, append(linkFlags(link), libraries()...)...); err != nil {
 		return nil, err
 	}
