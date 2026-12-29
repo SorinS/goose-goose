@@ -291,7 +291,7 @@ var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 // What an assembly function may call (B2.2): another goose function, or
 // one of the runtime's helpers the C defines with external linkage. The
 // panic of a zero divisor does not return, and may end the file.
-var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds)$`)
+var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_island_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds)$`)
 
 // The panic paths' calls, which do not return: of a zero divisor, and
 // (B2.3) of an index and a slice's bounds.
@@ -1016,6 +1016,26 @@ func externs(hFile string) ([]signature, error) {
 	return out, nil
 }
 
+// The functions (d) calls on random arguments: not main (B2.5), whose run
+// is the program's, nor a function that runs a statement in C (an island,
+// a print), whose output the program's run compares.
+func callable(sigs []signature, sDir string) []signature {
+	var out []signature
+	for _, sig := range sigs {
+		data, err := os.ReadFile(filepath.Join(sDir, sig.sym+".asm"))
+		if err != nil {
+			out = append(out, sig)
+			continue
+		}
+		text := string(data)
+		if strings.HasPrefix(text, "; goose-goose: main(") || strings.Contains(text, "\nextern gg_island_") {
+			continue
+		}
+		out = append(out, sig)
+	}
+	return out
+}
+
 // The parameters' Goose types an .asm file's header names: `; goose-goose:
 // name(u8, bool) -> u32, ...`.
 func gooseParams(asmFile string) []string {
@@ -1417,6 +1437,10 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 		asmFile := filepath.Join(filepath.Dir(objects[0]), sigs[k].sym+".asm")
 		sigs[k].goose = gooseParams(asmFile)
 		sigs[k].gooseResult = gooseResult(asmFile)
+	}
+	sigs = callable(sigs, filepath.Dir(objects[0]))
+	if len(sigs) == 0 {
+		return nil
 	}
 	cText, err := os.ReadFile(cFile)
 	if err != nil {

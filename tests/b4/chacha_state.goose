@@ -7,7 +7,7 @@
 // loops, and its call of double_round with a reference, which the backend
 // does not pass yet (B2.4). main checks section 2.3.2's block and prints a
 // checksum of more blocks.
-// asm: quarter column_qr double_round mix
+// asm: quarter column_qr double_round mix main
 
 fn quarter(x: u32[16]&, ia: i64, ib: i64, ic: i64, id: i64) {
     var a = x[ia]; var b = x[ib]; var c = x[ic]; var d = x[id];

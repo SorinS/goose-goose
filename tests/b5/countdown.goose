@@ -8,7 +8,7 @@
 // contrast (counted up). main prints a checksum; difftest's (d) calls each
 // with random arguments.
 // asm: repeat_u8 range_i16 range_u32 range_i64 repeat_u64 until skip first_hit
-// asm: nested spin calls big_const walk_oob reads mix
+// asm: nested spin calls big_const walk_oob reads mix main
 
 fn repeat_u8(n: u8, x: u32) -> u32 { var h = x; for i in 0..n { h = h * 31 + 7; } return h; }
 fn range_i16(lo: i16, hi: i16, x: u32) -> u32 {

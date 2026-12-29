@@ -1546,7 +1546,7 @@ fn assemble_program(directory: const u8[:]) {
         // tests has more than three; pressure_if's three time 3% to 53%
         // faster than its C.) --all lifts it.
         if now.asm_products >= 4 && !now.flow_all { continue; }
-        ctx.flow_callees.resize(0);
+        ctx.flow_callees.resize(0); ctx.flow_islands.resize(0);
         asm_candidate(id, save_text(str(directory, separator, function_symbol(id), ".asm")), start, 0);
     }
     asm_ship();
@@ -1554,11 +1554,13 @@ fn assemble_program(directory: const u8[:]) {
 // B2.4: each function the backend takes is a candidate first, its text in
 // ctx.asm_text from `start`, the callees it calls (ctx.flow_callees) and the
 // runtime's helpers kept with it.
-struct AsmCandidate { spec: SpecId, path: const u8[:], start: i64, end: i64, callees: i64, callees_end: i64, helpers: i64, shipped: bool = true }
+struct AsmCandidate { spec: SpecId, path: const u8[:], start: i64, end: i64, callees: i64, callees_end: i64, helpers: i64, shipped: bool = true, islands: i64 = 0, islands_end: i64 = 0 }
 fn asm_candidate(id: SpecId, path: const u8[:], start: i64, helpers: i64) {
     let c0 = ctx.asm_callees.len;
     for c in ctx.flow_callees { ctx.asm_callees.push(c); }
-    ctx.asm_candidates.push(AsmCandidate { spec: id, path: path, start: start, end: ctx.asm_text.len, callees: c0, callees_end: ctx.asm_callees.len, helpers: helpers });
+    let i0 = ctx.asm_islands.len;
+    for k in ctx.flow_islands { ctx.asm_islands.push(k); }
+    ctx.asm_candidates.push(AsmCandidate { spec: id, path: path, start: start, end: ctx.asm_text.len, callees: c0, callees_end: ctx.asm_callees.len, helpers: helpers, islands: i0, islands_end: ctx.asm_islands.len });
 }
 // The candidates that ship: a function whose caller stays in C, where the C
 // would inline it (inline.goose's c_inlines), stays in C too, since the
@@ -1601,6 +1603,7 @@ fn asm_ship() {
         if !write_file(a.path, ctx.asm_text[a.start..a.end]) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[a.spec].assembly = true;
         for j in a.callees..a.callees_end { ctx.specializations[ctx.asm_callees[j]].called_from_assembly = true; }
+        for j in a.islands..a.islands_end { ctx.islands[ctx.asm_islands[j]].used = true; }
         now.asm_helpers |= a.helpers;
     }
 }
@@ -1911,6 +1914,20 @@ fn vacate_div(a: ValueId, b: ValueId, i: i64) {
             ctx.ir_values[j].home = d;
         }
         j++;
+    }
+    // A constant loaded first for all its readers (asm_hoist) holds its
+    // register from the block's start to its last reader, wherever its value
+    // is in the block's order: moved too (B2.5: tests/b5/inline's main, mix's
+    // 64-bit constant in rdx, which the div of an inlined division zeroed
+    // before the product read it).
+    let c = now.asm_hoist_until;
+    let h = now.asm_hoist_register;
+    if (h == RAX || h == RDX) && c >= now.asm_first && ctx.ir_values[c].home == h && (c > i || ctx.ir_values[c].last_use > i) {
+        let d = free_register(i);
+        x86("mov", str(x86_register(d, 64), ", ", x86_register(h, 64)));
+        copied(d, h, 64);
+        ctx.ir_values[c].home = d;
+        now.asm_hoist_register = d;
     }
 }
 // A conditional jump to the panic path: no branch the eligibility rule
@@ -2465,7 +2482,7 @@ fn call_exit(b: i64, first: i64, last: i64) {
         x86("jmp", function_symbol(callee as SpecId));
         return;
     }
-    x86("call", if callee >= 0 { function_symbol(callee as SpecId) } else { helper_name(-1 - callee) });
+    x86("call", callee_symbol(callee));
     for r in 16 { if r != RBX && r < R12 { ctx.asm_bits[r] = RegisterBits {}; } }
     emit_jump(b, blk.target);
 }
@@ -3373,7 +3390,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         if !seen { called.push(t.index); }
     }
     for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] { if kinds & (1 << k) != 0 { called.push(-1 - k); } }
-    for c in called { format(ctx.asm_text, "extern ", if c >= 0 { function_symbol(c as SpecId) } else { helper_name(-1 - c) }, "\n"); }
+    for c in called { format(ctx.asm_text, "extern ", callee_symbol(c), "\n"); }
     format(ctx.asm_text, name, ":\n");
     uop_cache_reset();
     now.asm_pos_written = -1; now.asm_pos = src_pos(ctx.symbols[spec.symbol].token);

@@ -62,6 +62,13 @@ root struct Compiler {
     asm_callees: SpecId[>..<] = [],
     slot_held: i64[>..<] = [],
     asm_buffer_p: i64[>..<] = [],
+    // B2.5: statements run in C for assembly (flow.goose's islands), the
+    // locals each reads, and those of the function being lowered and of
+    // each candidate.
+    islands: Island[>..<] = [],
+    island_reads: SymbolId[>..<] = [],
+    flow_islands: i64[>..<] = [],
+    asm_islands: i64[>..<] = [],
 }
 var ctx = Compiler {};
 

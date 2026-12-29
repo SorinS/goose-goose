@@ -2,7 +2,7 @@
 // step is the smallest kind of function the backend takes, a leaf of two
 // instructions that C inlines into its loop; here the loop stays in C and
 // calls it.
-// asm: fnv_step next_byte
+// asm: fnv_step next_byte main
 
 fn fnv_step(h: u64, b: u64) -> u64 { return (h ^ b) * 0x100000001b3; }
 fn next_byte(i: u64) -> u64 { return (i * 2654435761) >> 24 & 255; }

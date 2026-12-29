@@ -8,7 +8,7 @@
 // the edges among them, and random indices.
 // asm: at8 at_i8 at16 at_i16 at32 at_i32 at64 at_i64 at_bool set8 set_i16 set32
 // asm: set64 inc8 count pair_sum tail_first window narrowed from_array
-// asm: rebound last_byte last_two two_slices fifth sixth mix
+// asm: rebound last_byte last_two two_slices fifth sixth mix main
 
 fn at8(s: const u8[:], i: i64) -> u8 { return s[i]; }
 fn at_i8(s: const i8[:], i: u32) -> i8 { return s[i]; }

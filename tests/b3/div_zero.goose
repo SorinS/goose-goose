@@ -1,7 +1,7 @@
 // B2.2 corpus: a zero divisor in assembly panics as goose-goose's C does:
 // "goose runtime error: division by zero" on stderr, exit status 1, after
 // what was printed before it.
-// asm: quotient remainder mix
+// asm: quotient remainder mix main
 // exit: 1
 
 fn quotient(a: u64, b: u64) -> u64 { return a / b; }

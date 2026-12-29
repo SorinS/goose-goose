@@ -11,7 +11,7 @@
 // The eligibility rule keeps it in C without --all (a loop: 4% slower than
 // clang's code, 3% faster than GCC's), and with it the steps the C inlines
 // into it.
-// asm: qr_step qr_b12 qr_d8 qr_b7 add32 quarter_round chacha_block
+// asm: qr_step qr_b12 qr_d8 qr_b7 add32 quarter_round chacha_block main
 
 fn qr_step(a: u32, b: u32, d: u32) -> u32 { let s = a + b; let t = d ^ s; return (t << 16) | (t >> 16); }
 fn qr_b12(b: u32, c: u32, d: u32) -> u32 { let t = b ^ (c + d); return (t << 12) | (t >> 20); }

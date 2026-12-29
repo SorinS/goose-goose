@@ -65,6 +65,23 @@ fn helper_name(k: i64) -> const u8[:] {
     if k == HELPER_SLICE { return "gg_asm_slice_out_of_bounds"; }
     return "gg_asm_division_by_zero";
 }
+// B2.5: a statement the lowering does not take, which reads integer and
+// boolean locals and assigns none (a print), is a call of a C function of
+// its own, an island, which runs it on those locals' values; so main moves
+// to assembly with the loops that call its leaves (fnv's and mix's), its
+// prints called in C. An IR_CALL's `index` for island k is ISLAND_CALLEE - k.
+// The island is defined in the C (emitter.goose's emit_island) only where a
+// function that calls it ships.
+struct Island { node: NodeId, spec: SpecId, first: i64, count: i64, used: bool = false }
+const ISLAND_CALLEE = -100;
+fn island_symbol(k: i64) -> const u8[:] { return save_text(str("gg_island_", k)); }
+// The symbol of a call's callee: a goose function's, an island's or a
+// runtime helper's.
+fn callee_symbol(c: i64) -> const u8[:] {
+    if c >= 0 { return function_symbol(c as SpecId); }
+    if c <= ISLAND_CALLEE { return island_symbol(ISLAND_CALLEE - c); }
+    return helper_name(-1 - c);
+}
 // The local label of a helper's panic path.
 fn panic_label(k: i64) -> const u8[:] {
     if k == HELPER_INDEX { return ".Lbounds"; }
@@ -863,6 +880,56 @@ recursive fn flow_operand(n: NodeId) -> MaybeValue {
     return some_value(ir_convert(the_value(v), ty));
 }
 
+// ---- Islands (B2.5) ------------------------------------------------------------
+
+// The locals an island's statement reads, pushed on ctx.island_reads once
+// each in order: integer and boolean variables of the function being
+// lowered; false where it reads another of its locals (an array, a slice,
+// a struct), assigns anything, or holds a function.
+recursive fn island_reads_of(part: MaybeNode, mark: i64) -> bool {
+    if part.past == 0 { return true; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_ASSIGN || x.tag == N_FUNCTION || x.tag == N_FUNVAL || x.tag == N_BIND { return false; }
+    if x.tag == N_NAME && x.symbol.past > 0 {
+        let s = the_symbol(x.symbol);
+        let sym = ctx.symbols[s];
+        if sym.scope != 0 && ctx.scopes[sym.scope].function == now.flow_spec {
+            let v = flow_variable_of(s);
+            if v < 0 || flow_bits(symbol_type(s)) == 0 { return false; }
+            var seen = false;
+            for k in mark..ctx.island_reads.len { if ctx.island_reads[k] == s { seen = true; } }
+            if !seen { ctx.island_reads.push(s); }
+        } else if sym.scope != 0 { return false; }
+    }
+    if !island_reads_of(x.a, mark) || !island_reads_of(x.b, mark) || !island_reads_of(x.c, mark) { return false; }
+    var e = x.first.past;
+    while e > 0 { if !island_reads_of(some_node(ctx.edges[e - 1].value), mark) { return false; } e = ctx.edges[e - 1].next.past; }
+    return true;
+}
+// Statement n as a call of its island, on the current values of the
+// locals it reads, the stack base after them. A statement inside an
+// inlined callee is not taken.
+fn flow_island(n: NodeId) {
+    if ctx.flow_inlines.len > 0 { flow_fail_why("a print in an inlined callee"); return; }
+    let mark = ctx.island_reads.len;
+    if !island_reads_of(some_node(n), mark) { ctx.island_reads.resize(mark); flow_fail_why("a print of something but integer and boolean locals"); return; }
+    // The lowering runs again on retries: one island for each statement.
+    var k = -1;
+    for j in 0..ctx.islands.len { if ctx.islands[j].node == n { k = j; } }
+    if k < 0 { ctx.islands.push(Island { node: n, spec: the_spec(now.flow_spec), first: mark, count: ctx.island_reads.len - mark }); k = ctx.islands.len - 1; }
+    else { ctx.island_reads.resize(mark); }
+    let isl = ctx.islands[k];
+    let args = ctx.flow_call_args.len; let slots = ctx.flow_call_slots.len;
+    for j in 0..isl.count {
+        let v = flow_variable_of(ctx.island_reads[isl.first + j]);
+        ctx.flow_call_args.push(flow_read(v));
+        ctx.flow_call_slots.push(j);
+    }
+    ctx.flow_islands.push(k);
+    flow_emit_call(ISLAND_CALLEE - k, args, 0, false, false, isl.count);
+    ctx.flow_call_args.resize(args); ctx.flow_call_slots.resize(slots);
+}
+
 // ---- Conditions -------------------------------------------------------------
 
 // Ends the open block with branches to t where the boolean node n holds and
@@ -1386,6 +1453,7 @@ recursive fn flow_statement_at(n: NodeId) {
         // statements that is inlined, so that each inlined body's values
         // are in a block of their own and its results in variables
         // (ChaCha20's block: a quarter round a block).
+        if t == N_CALL && ctx.nodes[inner].builtin == 20 { flow_island(n); return; }
         if t == N_CALL {
             let before = now.flow_block;
             flow_call(inner, true);
@@ -1811,7 +1879,7 @@ fn flow_function(id: SpecId) -> bool {
     now.flow_blocks = ctx.ir_blocks.len; now.flow_vars = ctx.ir_vars.len; now.flow_names = ctx.flow_names.len;
     now.flow_controls = ctx.flow_controls.len; now.flow_failed = false; now.flow_block = -1; now.flow_assigned = ctx.flow_assigned.len;
     ctx.flow_hoists.resize(0); ctx.flow_variant.resize(0);
-    ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0); ctx.flow_call_slots.resize(0);
+    ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0); ctx.flow_call_slots.resize(0); ctx.flow_islands.resize(0);
     now.flow_base_var = -1; now.flow_calls = 0; now.flow_divides = false; now.flow_helpers = 0; now.flow_max_args = 0;
     now.flow_fields = ctx.flow_fields.len; ctx.flow_struct_values.resize(0);
     now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false; now.flow_rodata = false; now.flow_unrolled = false; now.flow_narrow_inline = false;

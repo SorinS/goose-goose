@@ -10,7 +10,7 @@
 // parity, via, flag_of, wide32 and ten in C without --all (the gate timed
 // them 1.07 to 2.06 times the C's code). main prints a checksum.
 // asm: gcd count_bits walk is_even is_odd parity via deep flag_of flag
-// asm: wide32 half ten tenth mix
+// asm: wide32 half ten tenth mix main
 
 recursive fn gcd(a: u64, b: u64) -> u64 { if b == 0 { return a; } return gcd(b, a % b); }
 recursive fn count_bits(x: u32, n: u8) -> u8 { if x == 0 { return n; } return count_bits(x & (x - 1), n + 1); }

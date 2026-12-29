@@ -9,7 +9,7 @@
 // each with random arguments and buffers.
 // asm: rsum rfill sums fills pair_of quad_of wide_of mixed_of use_pair
 // asm: use_quad use_wide use_mixed by_wide by_mixed by_pair pass_wide
-// asm: pass_mixed pass_pair three_slices many_slices relay mix
+// asm: pass_mixed pass_pair three_slices many_slices relay mix main
 
 struct Pair { lo: u32, hi: u32 }
 struct Quad { w: u16, x: u16, y: u32, z: u64 }

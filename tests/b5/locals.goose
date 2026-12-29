@@ -8,7 +8,7 @@
 // calls oob_at with indices in and out of bounds; the program's own run
 // stays in them). main prints a checksum.
 // asm: lit4 lookup oob_at copy_sum assign_all through_inline set_two
-// asm: through_call rmark slice_sum sum_of long_local fill_sum mix
+// asm: through_call rmark slice_sum sum_of long_local fill_sum mix main
 
 fn lit4(a: u32, b: u32) -> u32 {
     var t: u32[4] = [a, b, a ^ b, a + b];

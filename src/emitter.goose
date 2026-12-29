@@ -24,11 +24,11 @@ fn c_name(symbol: SymbolId) -> const u8[:] { return save_text(str("v", symbol));
 // identifier, which NASM, ELF, Mach-O (behind --gprefix's `_`) and Graken's
 // reader take as a label. The specialization makes it unique, and keeps it
 // apart from the C's own families of that shape (gg_eq_N, gg_render_N,
-// gg_equal_elements_N, gg_type_N, struct gg_frame_N): a function named after
-// one of those is that name and _fn.
+// gg_equal_elements_N, gg_type_N, struct gg_frame_N; B2.5's islands,
+// gg_island_N): a function named after one of those is that name and _fn.
 fn function_symbol(id: SpecId) -> const u8[:] {
     let name = ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text;
-    let clash = name == "eq" || name == "render" || name == "equal_elements" || name == "type" || name == "frame";
+    let clash = name == "eq" || name == "render" || name == "equal_elements" || name == "type" || name == "frame" || name == "island";
     return save_text(str("gg_", name, if clash { "_fn_" } else { "_" }, id));
 }
 // The specialization whose activation holds a symbol, or a function's own.
@@ -653,6 +653,34 @@ fn emit_function(id: SpecId) {
     emit("}\n");
     ctx.c_final.append(ctx.c_declarations[declaration_start..]); ctx.c_final.append(ctx.c_output[body_start..]);
 }
+// B2.5: island k (flow.goose), a statement of a function in assembly run in
+// C: a function of the locals the statement reads, then the stack base,
+// with external linkage for the assembly's call. It puts them in a frame
+// of its function's type, runs the statement as the function's C would,
+// and clears the stacks the function's frame uses, as the function's end
+// does (the assembly uses none of them).
+fn emit_island(k: i64) {
+    let isl = ctx.islands[k];
+    let spec = ctx.specializations[isl.spec];
+    now.c_function = some_spec(isl.spec); now.c_slots = spec.c_slots;
+    let declaration_start = ctx.c_declarations.len;
+    let signature_start = ctx.c_output.len;
+    emit(str("void ", island_symbol(k), "("));
+    for j in 0..isl.count { emit(str(c_type(symbol_type(ctx.island_reads[isl.first + j])), " a", j, ", ")); }
+    emit("int64_t base) {\n");
+    ctx.c_final.append(ctx.c_output[signature_start..]);
+    format(ctx.c_final, "  struct gg_frame_", isl.spec, " frame;\n");
+    let body_start = ctx.c_output.len;
+    emit("  frame.base = base;\n");
+    for j in 0..isl.count { emit(str("  ", c_symbol(ctx.island_reads[isl.first + j]), " = a", j, ";\n")); }
+    c_statement(isl.node);
+    if now.c_slots > 0 {
+        let t = raw_temporary("int64_t"); emit(str("  for (", t, " = 0; ", t, " < ", now.c_slots, "; ", t, "++) gg_stacks[base + ", t, "].top = 0;\n"));
+    }
+    emit("}\n");
+    ctx.c_final.append(ctx.c_declarations[declaration_start..]); ctx.c_final.append(ctx.c_output[body_start..]);
+    now.c_function = MaybeSpec {}; now.c_slots = 0;
+}
 fn generate_c() {
     prepare_emission();
     ctx.c_final.append(runtime_source()); ctx.c_final.push('\n');
@@ -667,6 +695,7 @@ fn generate_c() {
     for t, i in ctx.types { emit_type(i as TypeId); }
     c_format_helpers(); c_frames(); ctx.c_final.append(ctx.c_output[type_start..]);
     for spec, i in ctx.specializations { emit_function(i as SpecId); }
+    for k in 0..ctx.islands.len { if ctx.islands[k].used { emit_island(k); } }
     now.c_function = MaybeSpec {}; now.c_slots = 0;
     let declaration_start = ctx.c_declarations.len; let body_start = ctx.c_output.len;
     emit(str("  struct { int64_t base; } frame;\n  frame.base = ", now.c_global_slots, ";\n  gg_argc = argc; gg_argv = argv;\n"));

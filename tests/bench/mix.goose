@@ -2,7 +2,7 @@
 // generators, called from a C loop 20 million times each: murmur3's
 // finalizers (fmix32, fmix64) and SplitMix64's output function. They are
 // leaves that C would inline into the loop, and the backend takes them.
-// asm: fmix32 fmix64 splitmix
+// asm: fmix32 fmix64 splitmix main
 
 fn fmix32(h: u32) -> u32 { let a = h ^ (h >> 16); let b = a * 0x85ebca6b; let c = b ^ (b >> 13); let d = c * 0xc2b2ae35; return d ^ (d >> 16); }
 fn fmix64(k: u64) -> u64 { let a = k ^ (k >> 33); let b = a * 0xff51afd7ed558ccd; let c = b ^ (b >> 33); let d = c * 0xc4ceb9fe1a85ec53; return d ^ (d >> 33); }

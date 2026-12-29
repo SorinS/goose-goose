@@ -8,7 +8,7 @@
 // difftest's (d) calls each with random arguments and edge values (0, 1,
 // all ones, the sign bit), some of which make the sums 0.
 // asm: sum_zero diff_nonzero dec_zero signed_sum narrow_sum wide16 shifted
-// asm: sar_nz tripled lea_sum sum_neg sum_select mix bit
+// asm: sar_nz tripled lea_sum sum_neg sum_select mix bit main
 
 fn sum_zero(a: u32, b: u32) -> u32 { let s = a + b; if s == 0 { return 7; } return s; }
 fn diff_nonzero(a: u64, b: u64) -> bool { return a - b != 0; }

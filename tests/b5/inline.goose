@@ -11,7 +11,7 @@
 // calls each with random arguments.
 // asm: add3 twice rot clamp pick sum_to early nested uses_nested with_clamp
 // asm: loopy earlies picks fib fibs bump bumps get2 gets at ats divi order
-// asm: consts mix
+// asm: consts mix main
 
 fn add3(a: u32, b: u32, c: u32) -> u32 { return a + b + c; }
 fn twice(x: u64) -> u64 { return x * 2; }

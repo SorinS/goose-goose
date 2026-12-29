@@ -1,7 +1,7 @@
 // B2.2 corpus: the most negative 64-bit value divided by -1 in assembly
 // panics through the runtime's gg_div as goose-goose's C does: "goose
 // runtime error: division overflow" on stderr, exit status 1.
-// asm: quotient mix
+// asm: quotient mix main
 // exit: 1
 
 fn quotient(a: i64, b: i64) -> i64 { return a / b; }

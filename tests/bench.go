@@ -942,6 +942,18 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		sigs[k].gooseResult = gooseResult(filepath.Join(sDir, sigs[k].sym+".asm"))
 		sigs[k].panics = asmPanics(filepath.Join(sDir, sigs[k].sym+".asm"))
 	}
+	// Not timed one by one (B2.5): main, whose time is the program's (the
+	// whole-program gate's), and a function that runs a statement in C (an
+	// island: a print).
+	var timed []signature
+	for _, sig := range sigs {
+		text, err := os.ReadFile(filepath.Join(sDir, sig.sym+".asm"))
+		if err == nil && (strings.HasPrefix(string(text), "; goose-goose: main(") || strings.Contains(string(text), "\nextern gg_island_")) {
+			continue
+		}
+		timed = append(timed, sig)
+	}
+	sigs = timed
 	// A program with functions of memory has its C's panics return to the
 	// timing program while it picks arguments that do not panic.
 	memory := false
