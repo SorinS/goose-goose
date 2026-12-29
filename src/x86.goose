@@ -761,11 +761,13 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     hints(first, last, parameters);
     // Each argument where it arrives: an 8- or 16-bit one extended to 32
     // bits as its type is, as C callers pass it, and nothing known above bit
-    // 31 of any narrower than 64 bits; the
-    // fourth, in rcx, moves to a free register where a shift needs cl, and
-    // cl still holds it as a count. (Kept in rcx until cl had to change, it
-    // saved a move in tests/b1/counts.goose's arrives, and timed 25% slower
-    // in its types, on the i7-8700, where it was masked in place first.)
+    // 31 of any narrower than 64 bits. The fourth, in rcx where a shift needs
+    // cl, is a count cl already holds; it stays there, and moves to a free
+    // register only where cl is about to change and something reads it
+    // later as a value (vacate_rcx). Moved at once, the copy was dead where
+    // the fourth is only a count (arrives, rcx_negated, types: 7.6% and 12.5%
+    // slower than clang's code), and took the register the result could be
+    // computed in.
     i = first;
     while i < first + parameters {
         let x = ctx.ir_values[i];
@@ -779,15 +781,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     i = first;
     while i < first + parameters {
         let x = ctx.ir_values[i];
-        if x.home == RCX && now.asm_cl {
-            now.asm_cl_value = i;
-            if x.last_use >= 0 {
-                let d = free_register(first + parameters);
-                x86("mov", str(x86_register(d, 64), ", rcx"));
-                copied(d, RCX, 64);
-                ctx.ir_values[i].home = d;
-            }
-        }
+        if x.home == RCX && now.asm_cl { now.asm_cl_value = i; }
         i++;
     }
     // The first constant that no immediate holds (a 64-bit one, for a
