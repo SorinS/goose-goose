@@ -73,6 +73,7 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     if mnemonic[0] == 'j' && mnemonic != "jmp" { now.flow_branches++; }
+    if mnemonic.len > 4 && mnemonic[..4] == "cmov" { now.flow_cmovs++; }
     if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
@@ -1601,7 +1602,7 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
-    now.flow_setcc = 0; now.flow_branches = 0;
+    now.flow_setcc = 0; now.flow_branches = 0; now.flow_cmovs = 0;
     let measured = flow_dry_run(entry);
     if !measured { now.flow_mode = false; return false; }
     // The eligibility rule's second part: a function that keeps two or more
@@ -1616,6 +1617,13 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // backend's do not match yet: three of tests/b2's five such functions
     // timed slower than clang's or GCC's code (README).
     if now.flow_branches > 0 && !now.flow_all { now.flow_mode = false; return false; }
+    // And the fourth: a function whose code has three or more cmov stays in
+    // C. A long chain of selects pays every arm and every cmov on each call,
+    // where the C compilers keep some of the tests as branches, which the
+    // gate's inputs let the processor predict: five of tests/b2's seven such
+    // functions timed slower than clang's or GCC's code, and none of the
+    // 202 with one cmov or none (README).
+    if now.flow_cmovs >= 3 && !now.flow_all { now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The file.
     let start = ctx.asm_text.len;
