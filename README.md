@@ -32,7 +32,8 @@ build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir]] input.goos
 ```
 
 With `-s asmdir` (a directory that exists), each function the x86-64
-backend takes (src/lower.goose, src/x86.goose) is written as
+backend takes (src/lower.goose lowers it, src/optimize.goose simplifies
+it, src/x86.goose selects its instructions) is written as
 `asmdir/gg_function_<id>.asm`, NASM text in the form Graken's
 `asm_text_nasm` reads (`section .text`, `global`, the label, the
 instructions and `ret`), and the C declares it `extern` instead of defining

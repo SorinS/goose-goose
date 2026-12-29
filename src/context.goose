@@ -26,6 +26,7 @@ root struct Compiler {
     c_arguments: (const u8[:])[>..<] = [],
     ir_values: IrValue[>..] = [],
     ir_names: IrName[>..] = [],
+    ir_terms: IrTerm[>..<] = [],
     asm_text: u8[>..] = [],
 }
 var ctx = Compiler {};
@@ -119,6 +120,7 @@ struct Progress {
     c_global_slots: i64 = 0,
     c_label: i64 = 0,
     lower_names: i64 = 0,
+    opt_first: i64 = 0,
     asm_first: i64 = 0,
     asm_scratch: i64 = 0,
     asm_cl: bool = false,

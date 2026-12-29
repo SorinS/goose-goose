@@ -384,8 +384,9 @@ fn assemble_program(directory: const u8[:]) {
         let first = ctx.ir_values.len;
         let returned = lower_function(id);
         if returned.past == 0 { continue; }
+        let optimized = optimize_function(first, the_value(returned));
         let start = ctx.asm_text.len;
-        if !assemble_function(id, first, the_value(returned)) { continue; }
+        if !assemble_function(id, now.opt_first, optimized) { continue; }
         if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[id].assembly = true;
     }

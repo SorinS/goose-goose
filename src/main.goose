@@ -12,6 +12,7 @@ import .runtime;
 import .emitter;
 import .render;
 import .lower;
+import .optimize;
 import .x86;
 
 fn compile_command(mode: i64, path: const u8[:], output: const u8[:], assembly: const u8[:]) {

@@ -1,0 +1,355 @@
+// The IR's simplification, between lowering and the x86 backend. A lowered
+// function is rebuilt after its values in ctx.ir_values, computing only what
+// the result reads: an operation on constants is a constant, an identity
+// gives an operand or a constant (x + 0, x * 1, x - x, x ^ x, a shift by a
+// multiple of the width, a product by a power of two as a shift), the same
+// operation on the same operands is computed once, and each chain of + and
+// -, of ^, of & or of | is gathered into its terms, which cancel or combine
+// (x ^ y ^ x is y, x + y + x is 2 * x + y), and combined again with the two
+// ready soonest first, so that what is computed last waits least. Then the
+// values are put in the order the result reads them, each operand just
+// before its first reader, so that an operand's register is free after its
+// last reader has run. Every rewrite computes what the C computes: in 64
+// bits, wrapped to the type, a shift's count taken modulo the width.
+
+// A term of a chain being gathered: a value, and how many times it counts
+// (a coefficient for + and -, a parity for ^, presence for & and |).
+struct IrTerm { value: ValueId, count: u64 }
+
+// A value of the function being rebuilt, or the same value computed earlier
+// in it: the same operation, type and operands, in either order where the
+// operation commutes. A new value's depth is the cycles after the arguments
+// it is ready at the soonest: a product takes three, a conversion that may
+// leave the register as it is none, anything else one.
+fn numbered(v: IrValue) -> ValueId {
+    let commutes = v.op == IR_ADD || v.op == IR_MUL || v.op == IR_AND || v.op == IR_OR || v.op == IR_XOR;
+    var i = ctx.ir_values.len;
+    while i > now.opt_first {
+        i--;
+        let x = ctx.ir_values[i];
+        if x.op != v.op || x.bits != v.bits || x.signed != v.signed || x.constant != v.constant || x.index != v.index { continue; }
+        if x.a.past == v.a.past && x.b.past == v.b.past { return i as ValueId; }
+        if commutes && x.a.past == v.b.past && x.b.past == v.a.past { return i as ValueId; }
+    }
+    var depth = 0;
+    if v.a.past > 0 { depth = ctx.ir_values[the_value(v.a)].depth; }
+    if v.b.past > 0 && ctx.ir_values[the_value(v.b)].depth > depth { depth = ctx.ir_values[the_value(v.b)].depth; }
+    var cost = if v.op == IR_MUL { 3 } else { 1 };
+    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN { cost = 0; }
+    if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
+    var w = v;
+    w.depth = depth + cost;
+    return ir_value(w);
+}
+fn constant(bits: i64, signed: bool, c: u64) -> ValueId { return numbered(IrValue { op: IR_CONST, bits: bits, signed: signed, constant: wrapped(c, bits, signed) }); }
+// A constant shift count: every one has the same type, so that the same
+// shift is numbered alike whatever its count's type was.
+fn count_constant(n: u64) -> ValueId { return constant(64, true, n); }
+fn log2(m: u64) -> u64 {
+    var k = 0 as u64; var v = m;
+    while v > 1 { v = v >> 1; k++; }
+    return k;
+}
+
+// An operation on constants as the C computes it: in 64 bits, wrapped to
+// the type; a shift's count modulo the width, >> arithmetic where signed.
+fn folded(op: i64, bits: i64, signed: bool, x: u64, y: u64) -> u64 {
+    if op == IR_ADD { return wrapped(x + y, bits, signed); }
+    if op == IR_SUB { return wrapped(x - y, bits, signed); }
+    if op == IR_MUL { return wrapped(x * y, bits, signed); }
+    if op == IR_AND { return x & y; }
+    if op == IR_OR { return x | y; }
+    if op == IR_XOR { return x ^ y; }
+    if op == IR_NEG { return wrapped(0 - x, bits, signed); }
+    if op == IR_NOT { return wrapped(~x, bits, signed); }
+    let n = y & ((bits - 1) as u64);
+    if op == IR_SHL { return wrapped(x << n, bits, signed); }
+    if signed { return wrapped(((x as! i64) >> n) as! u64, bits, signed); }
+    return x >> n;
+}
+
+// An operation's value, simplified as the top of the file says. `second` is
+// none for unary - and ~, and a shift's count, of any integer type, for <<
+// and >>.
+recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second: MaybeValue) -> ValueId {
+    let x = ctx.ir_values[first];
+    if op == IR_NEG || op == IR_NOT {
+        if x.op == IR_CONST { return constant(bits, signed, folded(op, bits, signed, x.constant, 0)); }
+        if x.op == op && x.bits == bits && x.signed == signed { return the_value(x.a); }
+        return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first) });
+    }
+    if op == IR_SHL || op == IR_SHR {
+        let count = ctx.ir_values[the_value(second)];
+        if count.op != IR_CONST {
+            if x.op == IR_CONST && x.constant == 0 { return first; }
+            return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: second });
+        }
+        let n = count.constant & ((bits - 1) as u64);
+        if n == 0 { return first; }
+        if x.op == IR_CONST { return constant(bits, signed, folded(op, bits, signed, x.constant, n)); }
+        // A shift by a constant of the same shift by a constant: one shift,
+        // or for a total of the width or more, what shifting each bit out
+        // leaves.
+        if x.op == op && x.bits == bits && x.signed == signed && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+            let total = n + (ctx.ir_values[the_value(x.b)].constant & ((bits - 1) as u64));
+            if total < bits as u64 { return operation(op, bits, signed, the_value(x.a), some_value(count_constant(total))); }
+            if op == IR_SHL || !signed { return constant(bits, signed, 0); }
+            return operation(op, bits, signed, the_value(x.a), some_value(count_constant((bits - 1) as u64)));
+        }
+        return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: some_value(count_constant(n)) });
+    }
+    // + - * & | ^, with a constant second where the operation commutes.
+    var a = first; var b = the_value(second);
+    let commutes = op != IR_SUB;
+    if commutes && ctx.ir_values[a].op == IR_CONST { let t = a; a = b; b = t; }
+    let p = ctx.ir_values[a]; let q = ctx.ir_values[b];
+    if p.op == IR_CONST && q.op == IR_CONST { return constant(bits, signed, folded(op, bits, signed, p.constant, q.constant)); }
+    let ones = all_ones(bits, signed);
+    if q.op == IR_CONST {
+        let c = q.constant;
+        if c == 0 && (op == IR_ADD || op == IR_SUB || op == IR_OR || op == IR_XOR) { return a; }
+        if c == 0 && (op == IR_MUL || op == IR_AND) { return b; }
+        // x - c as x + -c, which an immediate holds more often.
+        if op == IR_SUB { return operation(IR_ADD, bits, signed, a, some_value(constant(bits, signed, 0 - c))); }
+        if c == ones && op == IR_AND { return a; }
+        if c == ones && op == IR_OR { return b; }
+        if c == ones && op == IR_XOR { return operation(IR_NOT, bits, signed, a, MaybeValue {}); }
+        if c == ones && op == IR_MUL { return operation(IR_NEG, bits, signed, a, MaybeValue {}); }
+        let m = c & width_mask(bits);
+        if op == IR_MUL && m & (m - 1) == 0 { return operation(IR_SHL, bits, signed, a, some_value(count_constant(log2(m)))); }
+    }
+    if p.op == IR_CONST && op == IR_SUB {
+        if p.constant == 0 { return operation(IR_NEG, bits, signed, b, MaybeValue {}); }
+        if p.constant == ones { return operation(IR_NOT, bits, signed, b, MaybeValue {}); }
+    }
+    if a == b {
+        if op == IR_SUB || op == IR_XOR { return constant(bits, signed, 0); }
+        if op == IR_AND || op == IR_OR { return a; }
+    }
+    return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(a), b: some_value(b) });
+}
+
+// A value converted to a type as ir_convert converts it, and a conversion
+// of a conversion as one conversion where it is one: narrowed to no more
+// than the middle type's width, or widened twice with no sign extended in
+// between.
+recursive fn converted_to(v: ValueId, bits: i64, signed: bool) -> ValueId {
+    let x = ctx.ir_values[v];
+    if x.bits == bits && x.signed == signed { return v; }
+    if x.op == IR_CONST { return constant(bits, signed, x.constant); }
+    if x.op == IR_CONVERT {
+        let inner = ctx.ir_values[the_value(x.a)];
+        if bits <= x.bits || (x.bits > inner.bits && (x.signed == inner.signed || !inner.signed)) { return converted_to(the_value(x.a), bits, signed); }
+    }
+    return numbered(IrValue { op: IR_CONVERT, bits: bits, signed: signed, a: some_value(v) });
+}
+
+// The chain an operation is part of: + and - and unary - make one, and ^,
+// & and | one each; 0 for none.
+fn family(op: i64) -> i64 {
+    if op == IR_ADD || op == IR_SUB || op == IR_NEG { return IR_ADD; }
+    if op == IR_XOR || op == IR_AND || op == IR_OR { return op; }
+    return 0;
+}
+// Whether old value v is gathered into the chain of the one value that
+// reads it, being of its family and type, rather than computed.
+fn inside_chain(v: ValueId) -> bool {
+    let x = ctx.ir_values[v];
+    if x.uses != 1 || x.user.past == 0 || family(x.op) == 0 { return false; }
+    let u = ctx.ir_values[the_value(x.user)];
+    return family(u.op) == family(x.op) && u.bits == x.bits && u.signed == x.signed;
+}
+// Gathers old value v's chain into ctx.ir_terms after `mark`, v counting
+// `count` times: through each operation of the family inside it, and each
+// other value rebuilt as a term, the same value counting again.
+recursive fn gather(v: ValueId, count: u64, fam: i64, root: bool, mark: i64) {
+    let x = ctx.ir_values[v];
+    if (root || inside_chain(v)) && family(x.op) == fam {
+        if x.op == IR_NEG { gather(the_value(x.a), 0 - count, fam, false, mark); return; }
+        gather(the_value(x.a), count, fam, false, mark);
+        gather(the_value(x.b), if x.op == IR_SUB { 0 - count } else { count }, fam, false, mark);
+        return;
+    }
+    var n = rebuilt(v);
+    var k = count;
+    // In a sum, a multiple of a value is that value counted more times.
+    while fam == IR_ADD {
+        let y = ctx.ir_values[n];
+        if y.bits != x.bits || y.signed != x.signed { break; }
+        if y.op == IR_NEG { k = 0 - k; }
+        else if y.op == IR_MUL && ctx.ir_values[the_value(y.b)].op == IR_CONST { k = k * ctx.ir_values[the_value(y.b)].constant; }
+        else if y.op == IR_SHL && ctx.ir_values[the_value(y.b)].op == IR_CONST { k = k << ctx.ir_values[the_value(y.b)].constant; }
+        else { break; }
+        n = the_value(y.a);
+    }
+    var i = mark;
+    while i < ctx.ir_terms.len {
+        if ctx.ir_terms[i].value == n { ctx.ir_terms[i].count = ctx.ir_terms[i].count + k; return; }
+        i++;
+    }
+    ctx.ir_terms.push(IrTerm { value: n, count: k });
+}
+// The term after `mark` still to combine, of the kind (1 added, 2
+// subtracted) that is ready soonest, the first of those ready alike; -1 for
+// none.
+fn soonest(mark: i64, kind: u64) -> i64 {
+    var best = -1;
+    var i = mark;
+    while i < ctx.ir_terms.len {
+        if ctx.ir_terms[i].count == kind && (best < 0 || ctx.ir_values[ctx.ir_terms[i].value].depth < ctx.ir_values[ctx.ir_terms[best].value].depth) { best = i; }
+        i++;
+    }
+    return best;
+}
+// The terms of a kind after `mark` combined by `op`, the two ready soonest
+// first each time; none where there are none.
+fn combined(op: i64, bits: i64, signed: bool, mark: i64, kind: u64) -> MaybeValue {
+    while true {
+        let i = soonest(mark, kind);
+        if i < 0 { return MaybeValue {}; }
+        ctx.ir_terms[i].count = 0;
+        let j = soonest(mark, kind);
+        if j < 0 { return some_value(ctx.ir_terms[i].value); }
+        ctx.ir_terms[j].value = operation(op, bits, signed, ctx.ir_terms[i].value, some_value(ctx.ir_terms[j].value));
+    }
+    return MaybeValue {};
+}
+// A chain's value: its terms gathered, the constants among them folded into
+// one, the terms that cancel left out, a term counted more than once
+// multiplied, and the rest combined ready soonest first: for + and -, those
+// added, then those subtracted; the constant comes last.
+recursive fn chain(v: ValueId) -> ValueId {
+    let x = ctx.ir_values[v];
+    let fam = family(x.op); let bits = x.bits; let signed = x.signed;
+    let mark = ctx.ir_terms.len;
+    gather(v, 1, fam, true, mark);
+    var total = if fam == IR_AND { all_ones(bits, signed) } else { 0 as u64 };
+    var added = 0;
+    var i = mark;
+    while i < ctx.ir_terms.len {
+        let t = ctx.ir_terms[i];
+        let c = ctx.ir_values[t.value];
+        if c.op == IR_CONST {
+            if fam == IR_ADD { total = wrapped(total + t.count * c.constant, bits, signed); }
+            if fam == IR_XOR && t.count & 1 == 1 { total = total ^ c.constant; }
+            if fam == IR_OR { total = total | c.constant; }
+            if fam == IR_AND { total = total & c.constant; }
+            ctx.ir_terms[i].count = 0;
+        } else if fam == IR_XOR { ctx.ir_terms[i].count = t.count & 1; }
+        else if fam == IR_ADD {
+            // A coefficient, reduced to the width: 0 drops the term.
+            ctx.ir_terms[i].count = wrapped(t.count, bits, false);
+            if ctx.ir_terms[i].count != 0 && wrapped(0 - ctx.ir_terms[i].count, bits, false) >= ctx.ir_terms[i].count { added++; }
+        } else { ctx.ir_terms[i].count = 1; }
+        i++;
+    }
+    // A coefficient whose negation is the smaller is subtracted, as the
+    // product by its negation; but with nothing to subtract it from, the
+    // first that is not 1 or -1 is added, a product by itself.
+    if fam == IR_ADD {
+        i = mark;
+        while i < ctx.ir_terms.len {
+            let k = ctx.ir_terms[i].count;
+            if k != 0 {
+                var negative = wrapped(0 - k, bits, false) < k;
+                if negative && added == 0 && total == 0 && wrapped(0 - k, bits, false) != 1 { negative = false; added++; }
+                let magnitude = if negative { wrapped(0 - k, bits, false) } else { k };
+                if magnitude != 1 { ctx.ir_terms[i].value = operation(IR_MUL, bits, signed, ctx.ir_terms[i].value, some_value(constant(bits, signed, magnitude))); }
+                if negative { ctx.ir_terms[i].count = 2; } else { ctx.ir_terms[i].count = 1; }
+            }
+            i++;
+        }
+    }
+    let op = if fam == IR_ADD { IR_ADD } else { fam };
+    var result = combined(op, bits, signed, mark, 1);
+    if fam == IR_ADD {
+        while true {
+            let j = soonest(mark, 2);
+            if j < 0 { break; }
+            ctx.ir_terms[j].count = 0;
+            let t = ctx.ir_terms[j].value;
+            if result.past > 0 { result = some_value(operation(IR_SUB, bits, signed, the_value(result), some_value(t))); }
+            else if total != 0 { result = some_value(operation(IR_SUB, bits, signed, constant(bits, signed, total), some_value(t))); total = 0; }
+            else { result = some_value(operation(IR_NEG, bits, signed, t, MaybeValue {})); }
+        }
+    }
+    ctx.ir_terms.resize(mark);
+    if result.past == 0 { return constant(bits, signed, total); }
+    return operation(op, bits, signed, the_value(result), some_value(constant(bits, signed, total)));
+}
+
+// Old value v's new value, rebuilt once.
+recursive fn rebuilt(v: ValueId) -> ValueId {
+    let x = ctx.ir_values[v];
+    if x.map.past > 0 { return the_value(x.map); }
+    var n = v;
+    if x.op == IR_CONST { n = constant(x.bits, x.signed, x.constant); }
+    else if x.op == IR_CONVERT { n = converted_to(rebuilt(the_value(x.a)), x.bits, x.signed); }
+    else if family(x.op) != 0 { n = chain(v); }
+    else if x.b.past == 0 { n = operation(x.op, x.bits, x.signed, rebuilt(the_value(x.a)), MaybeValue {}); }
+    else {
+        let a = rebuilt(the_value(x.a));
+        n = operation(x.op, x.bits, x.signed, a, some_value(rebuilt(the_value(x.b))));
+    }
+    ctx.ir_values[v].map = some_value(n);
+    return n;
+}
+
+// The parameters of values first..last copied after them, in order, each
+// the new value of its old one.
+fn copied_parameters(first: i64, last: ValueId) {
+    var i = first;
+    while i <= last {
+        let x = ctx.ir_values[i];
+        ctx.ir_values[i].map = MaybeValue {};
+        if x.op == IR_PARAM { ctx.ir_values[i].map = some_value(ir_value(IrValue { op: IR_PARAM, bits: x.bits, signed: x.signed, index: x.index })); }
+        i++;
+    }
+}
+// Old value v copied after the values being scheduled, its operands first,
+// the first operand's before the second's: each value lands just before
+// the first that reads it.
+recursive fn placed(v: ValueId) -> ValueId {
+    let x = ctx.ir_values[v];
+    if x.map.past > 0 { return the_value(x.map); }
+    var y = x;
+    if x.a.past > 0 { y.a = some_value(placed(the_value(x.a))); }
+    if x.b.past > 0 { y.b = some_value(placed(the_value(x.b))); }
+    y.map = MaybeValue {}; y.uses = 0; y.user = MaybeValue {};
+    let n = ir_value(y);
+    ctx.ir_values[v].map = some_value(n);
+    return n;
+}
+
+// Rebuilds a lowered function, values first..last with its IR_RETURN last,
+// as the top of the file says, after them in ctx.ir_values: the parameters
+// first, all of them, then what the result reads, the new IR_RETURN last.
+// Returns the new IR_RETURN; now.opt_first is the new first value.
+fn optimize_function(first: i64, last: ValueId) -> ValueId {
+    // How many values the result reads read each, and the last to.
+    var i = first;
+    while i <= last { ctx.ir_values[i].uses = 0; ctx.ir_values[i].user = MaybeValue {}; i++; }
+    ctx.ir_values[last].uses = 1;
+    i = last;
+    while i >= first {
+        let x = ctx.ir_values[i];
+        if x.uses > 0 {
+            for operand in [x.a, x.b] {
+                if operand.past == 0 { continue; }
+                ctx.ir_values[the_value(operand)].uses++;
+                ctx.ir_values[the_value(operand)].user = some_value(i as ValueId);
+            }
+        }
+        i--;
+    }
+    now.opt_first = ctx.ir_values.len;
+    copied_parameters(first, last);
+    let ret = ctx.ir_values[last];
+    let simplified = ir_value(IrValue { op: IR_RETURN, bits: ret.bits, signed: ret.signed, a: some_value(rebuilt(the_value(ret.a))) });
+    // Then in the order the result reads them.
+    let start = now.opt_first;
+    now.opt_first = ctx.ir_values.len;
+    copied_parameters(start, simplified);
+    let result = ctx.ir_values[simplified];
+    return ir_value(IrValue { op: IR_RETURN, bits: result.bits, signed: result.signed, a: some_value(placed(the_value(result.a))) });
+}

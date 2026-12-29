@@ -4,7 +4,7 @@
 // var bindings, grouping, an operand used twice, many values live at once,
 // and both instances of a generic function. Left in C: everything else.
 // asm: zero seven big_const neg_const imm_const u32_const ident second
-// asm: none_used five tail vars parens twice sum_sq live8 gadd dead
+// asm: none_used five tail vars parens twice sum_sq live8 gadd dead sums_live
 // Not in asm: too_many_live calls divides chooses compares reads_global
 // Not in asm: assigns nested six_params takes_bool from_slot
 
@@ -36,11 +36,19 @@ fn gadd<T>(a: T, b: T) -> T { return a + b; }
 // Bindings nothing reads.
 fn dead(a: u32, b: u32) -> u32 { let unused = a * b; let k = b << a; return a + 1; }
 
-// Twelve values live at once: more than the registers hold.
-fn too_many_live(a: u64, b: u64) -> u64 {
+// Twelve values live at once as written, which fit in the registers once
+// each sum is computed just before its product reads it.
+fn sums_live(a: u64, b: u64) -> u64 {
     let c1 = a + 1; let c2 = a + 2; let c3 = a + 3; let c4 = a + 4; let c5 = a + 5; let c6 = a + 6;
     let c7 = b + 7; let c8 = b + 8; let c9 = b + 9; let c10 = b + 10;
     return c1 + c2 * c3 + c4 * c5 + c6 * c7 + c8 * c9 + c10 * a * b;
+}
+// Twelve values each read twice, by a chain of ^ and by one of +: live at
+// once in any order, more than the registers hold.
+fn too_many_live(a: u64, b: u64) -> u64 {
+    let c1 = a ^ 3; let c2 = a ^ 5; let c3 = a ^ 7; let c4 = a ^ 11; let c5 = a ^ 13; let c6 = a ^ 17;
+    let c7 = b ^ 3; let c8 = b ^ 5; let c9 = b ^ 7; let c10 = b ^ 11; let c11 = b ^ 13; let c12 = b ^ 17;
+    return (c1 ^ c2 ^ c3 ^ c4 ^ c5 ^ c6 ^ c7 ^ c8 ^ c9 ^ c10 ^ c11 ^ c12) * (c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12);
 }
 fn calls(a: u32) -> u32 { return zero() + a * 2; }
 fn divides(a: u32, b: u32) -> u32 { return a / (b | 1); }
@@ -71,12 +79,12 @@ fn main() {
     let e: i64[9] = [-9223372036854775808, -2147483649, -65536, -129, -1, 0, 1, 255, 9223372036854775807];
     for a in e {
         for b in e {
-            print("pair ", a, " ", b, ": ", ident(a as! i16), " ", second(a as! u64, b as! u64), " ", none_used(a as! u32, b as! u32), " ", tail(a as! u32, b as! u32), " ", vars(a as! i32), " ", parens(a as! u8, b as! u8), " ", twice(a), " ", sum_sq(a, b), " ", live8(a as! u64, b as! u64), " ", too_many_live(a as! u64, b as! u64), " ", gadd(a as! u8, b as! u8), " ", gadd(a, b));
+            print("pair ", a, " ", b, ": ", ident(a as! i16), " ", second(a as! u64, b as! u64), " ", none_used(a as! u32, b as! u32), " ", tail(a as! u32, b as! u32), " ", vars(a as! i32), " ", parens(a as! u8, b as! u8), " ", twice(a), " ", sum_sq(a, b), " ", live8(a as! u64, b as! u64), " ", sums_live(a as! u64, b as! u64), " ", too_many_live(a as! u64, b as! u64), " ", gadd(a as! u8, b as! u8), " ", gadd(a, b));
             print("five ", five(a as! i8, b as! u16, a as! i32, b as! u64, a), " ", five(b as! i8, a as! u16, b as! i32, a as! u64, b), " ", dead(a as! u32, b as! u32));
         }
     }
     for i in 0..300 {
         let r = next_random(); let s = next_random();
-        print("r ", ident(r as! i16), " ", second(r, s), " ", tail(r as! u32, s as! u32), " ", vars(r as! i32), " ", parens(r as! u8, s as! u8), " ", twice(r as! i64), " ", sum_sq(r as! i64, s as! i64), " ", live8(r, s), " ", too_many_live(r, s), " ", five(r as! i8, s as! u16, (r >> 8) as! i32, s, (s >> 3) as! i64), " ", gadd(r as! u8, s as! u8), " ", gadd(r as! i64, s as! i64));
+        print("r ", ident(r as! i16), " ", second(r, s), " ", tail(r as! u32, s as! u32), " ", vars(r as! i32), " ", parens(r as! u8, s as! u8), " ", twice(r as! i64), " ", sum_sq(r as! i64, s as! i64), " ", live8(r, s), " ", sums_live(r, s), " ", too_many_live(r, s), " ", five(r as! i8, s as! u16, (r >> 8) as! i32, s, (s >> 3) as! i64), " ", gadd(r as! u8, s as! u8), " ", gadd(r as! i64, s as! i64));
     }
 }

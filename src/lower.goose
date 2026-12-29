@@ -23,6 +23,9 @@ const IR_RETURN = 14;
 // its register holds it, sign- or zero-extended from the width. A shift's
 // count, b, is of any integer type and is taken modulo the width; >> is
 // arithmetic for a signed value. A conversion wraps a to its type.
+// optimize.goose's: how many values the result reads read this one, the
+// last that does, the value that replaces it, and how many cycles after the
+// arguments it is ready at the soonest.
 // The rest is the backend's: the value whose register holds this one,
 // what that register holds above a value of fewer than 64 bits (x86.goose's
 // EXT_*), whether the result reads it, the last instruction that reads that
@@ -35,6 +38,10 @@ struct IrValue {
     b: MaybeValue = MaybeValue {},
     constant: u64 = 0,
     index: i64 = 0,
+    uses: i64 = 0,
+    user: MaybeValue = MaybeValue {},
+    map: MaybeValue = MaybeValue {},
+    depth: i64 = 0,
     same: MaybeValue = MaybeValue {},
     ext: i64 = 0,
     read: bool = false,
@@ -78,6 +85,10 @@ fn ir_convert(v: ValueId, ty: TypeId) -> ValueId {
     if x.op == IR_CONST { return ir_value(IrValue { op: IR_CONST, bits: bits, signed: signed, constant: wrapped(x.constant, bits, signed) }); }
     return ir_value(IrValue { op: IR_CONVERT, bits: bits, signed: signed, a: some_value(v) });
 }
+// The values of `bits` bits whose bits are all one, and the mask of a
+// width.
+fn width_mask(bits: i64) -> u64 { return if bits >= 64 { 18446744073709551615 } else { ((1 as u64) << bits) - 1 }; }
+fn all_ones(bits: i64, signed: bool) -> u64 { return wrapped(18446744073709551615, bits, signed); }
 fn bound_value(symbol: SymbolId) -> MaybeValue {
     for name in ctx.ir_names[now.lower_names..] { if name.symbol == symbol { return some_value(name.value); } }
     return MaybeValue {};
