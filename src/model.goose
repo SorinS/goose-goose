@@ -7,14 +7,17 @@ struct Source {
     first: TokenEnd = 0 as TokenEnd,
     limit: TokenEnd = 0 as TokenEnd,
     visited: bool = false,
-    // The package the file belongs to, in ctx.packages: 0 is the program's
-    // own, 1 the standard library, and the others those the root declares.
-    package: i64 = 0,
+    // The package the file belongs to.
+    package: PackageId,
 }
 // A package: its name, the directory its modules are under (with a
-// trailing separator, or empty for the current directory), and for one the
-// root declares, the source it gave.
-struct Package { name: const u8[:], root: const u8[:], source: const u8[:] = "" }
+// trailing separator, or empty for the current directory), what it is, and
+// for one the root declares, the source it gave; for the program, its root
+// file.
+struct Package { name: const u8[:], root: const u8[:], kind: i64, source: const u8[:] = "" }
+const PACKAGE_PROGRAM = 0;
+const PACKAGE_STD = 1;
+const PACKAGE_DECLARED = 2;
 
 struct Import { from: SourceId, to: SourceId }
 

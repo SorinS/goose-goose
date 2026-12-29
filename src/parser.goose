@@ -368,9 +368,9 @@ recursive fn function_value() -> NodeId {
 // only where a function's name follows it (`return from.bits` is not).
 fn long_distance() -> bool {
     if !at("from") { return false; }
-    let next = now.cursor as i64 + 1;
-    if next >= now.parse_limit { return false; }
-    let t = ctx.tokens[next];
+    now.cursor++;
+    let t = ctx.tokens[here()];
+    now.cursor--;
     return t.text == "::" || (t.kind == TK_NAME && !reserved(t.text));
 }
 fn assignment_op(s: const u8[:]) -> bool {
@@ -579,8 +579,9 @@ fn parse(file: SourceId) {
             if take(".") { ctx.nodes[n].flags = 1; }
             loop { child(n, node(N_NAME, identifier())); if !take(".") { break; } }
             // `import name from "source";` declares a package (one name).
-            if ctx.nodes[n].flags == 0 && child_count(n) == 1 && at("from") && ctx.tokens[(now.cursor + 1) as TokenId].kind == TK_STRING {
+            if ctx.nodes[n].flags == 0 && child_count(n) == 1 && at("from") {
                 now.cursor++;
+                if ctx.tokens[here()].kind != TK_STRING { error_at(here(), "expected the package's source, a string, after `from`"); }
                 ctx.nodes[n].flags = IMPORT_SOURCED; ctx.nodes[n].foreign_name = some_token(here()); now.cursor++;
             }
             expect(";"); ctx.declarations.push(n); continue;

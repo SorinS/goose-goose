@@ -91,6 +91,7 @@ type ScopeId = u32 in ctx.scopes;
 type SymbolId = u32 in ctx.symbols;
 type SpecId = u32 in ctx.specializations;
 type ValueId = u32 in ctx.ir_values;
+type PackageId = u32 in ctx.packages;
 
 // An id that may be absent. No value of an index type can say so, as each
 // is an element's, and an element cannot hold an id of its own table before
