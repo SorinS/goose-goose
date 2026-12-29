@@ -2,11 +2,13 @@
 // leaves in C. Taken: no parameters to five, unused parameters, constants
 // that need each way of loading one, a tail value instead of a return, var
 // bindings, grouping, an operand used twice, many values live at once, both
-// instances of a generic function, and (B2.1) an if, booleans, assignments.
+// instances of a generic function, (B2.1) an if, booleans, assignments,
+// and (B2.2) a call, a division, six parameters (the stack base on the
+// stack), and more values live at once than the registers hold (spilled).
 // asm: zero seven big_const neg_const imm_const u32_const ident second
 // asm: none_used five tail vars parens twice sum_sq live8 gadd dead sums_live
-// asm: chooses compares assigns takes_bool
-// Not in asm: too_many_live calls divides reads_global nested six_params from_slot
+// asm: chooses compares assigns takes_bool calls divides six_params too_many_live
+// Not in asm: reads_global nested from_slot
 
 fn zero() -> u32 { return 0; }
 fn seven() -> i8 { return -7; }
