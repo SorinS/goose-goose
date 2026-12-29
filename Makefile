@@ -12,19 +12,29 @@
 # fails if one is slower beyond the noise; it also times the whole programs
 # both ways (tests/bench.go; BENCH_FLAGS, e.g. -cpu 3 or -report-only).
 #
-# The backend writes NASM text, which ASM assembles: nasm (NASM, the
-# default) or goose-asm (GOOSE_ASM, its binary), as ELF on Linux and as
+# The backend writes NASM text, which ASM assembles: goose-asm (the default
+# on Linux; GOOSE_ASM, its binary, by default build/goose-asm, which make
+# builds from goose-asm's GOOSE_ASM_VERSION, v0.4.0, cloned from
+# GOOSE_ASM_GIT) or nasm (NASM, its binary; the default on macOS, since
+# goose-asm writes no Mach-O), as ELF on Linux, with DWARF line tables
+# (-g -F dwarf) and, from goose-asm, unwind information (--cfi), and as
 # Mach-O on macOS, where the C links it for x86-64 to run under Rosetta and
-# global symbols take a leading underscore. ASM_FLAGS overrides the format.
+# global symbols take a leading underscore. ASM_FLAGS overrides the flags.
+# The tests' and the bench's builds pass goose-goose GG_LINES (default
+# --lines: nasm's %line before each Goose line's instructions, the source
+# named as make names it, relative to this directory), so that the line
+# tables point at the Goose source.
 
 GOOSE ?= goose
 CC    ?= cc
 GO    ?= go
 COPT  ?= -O2
 GOOSE_TESTS ?= ../goose.git/test
-ASM   ?= nasm
 NASM  ?= nasm
-GOOSE_ASM ?= goose-asm
+GOOSE_ASM_VERSION ?= v0.4.0
+GOOSE_ASM_GIT ?= https://github.com/SorinS/goose-asm.git
+GOOSE_ASM ?= $(BUILD)/goose-asm
+GG_LINES ?= --lines
 BENCH_PROGRAMS ?= $(wildcard tests/b1/*.goose) $(wildcard tests/bench/*.goose) $(wildcard tests/b2/*.goose) $(wildcard tests/b3/*.goose) $(wildcard tests/b4/*.goose) $(wildcard tests/b5/*.goose)
 BENCH_FLAGS ?=
 BUILD := build
@@ -41,21 +51,30 @@ LDLIBS        := -lm
 RUN           := ulimit -S -s 65536 2>/dev/null;
 endif
 
+ifeq ($(shell uname -s),Darwin)
+ASM ?= nasm
+else
+ASM ?= goose-asm
+endif
 ifeq ($(ASM),nasm)
 ASSEMBLER := $(NASM)
+ASM_DEP   :=
 else ifeq ($(ASM),goose-asm)
 ASSEMBLER := $(GOOSE_ASM)
+ASM_DEP   := $(filter $(BUILD)/goose-asm,$(GOOSE_ASM))
 else
 $(error ASM=$(ASM): use nasm or goose-asm)
 endif
 ifeq ($(shell uname -s),Darwin)
-ASM_FLAGS ?= -f macho64 --gprefix _
+ASM_FLAGS ?= -f macho64 --gprefix _ -g -F dwarf
+else ifeq ($(ASM),goose-asm)
+ASM_FLAGS ?= -f elf64 -g -F dwarf --cfi
 else
-ASM_FLAGS ?= -f elf64
+ASM_FLAGS ?= -f elf64 -g -F dwarf
 endif
 ASM_ARGS := -as "$(ASSEMBLER)" -asflags "$(ASM_FLAGS)"
 
-.PHONY: all stage1 bootstrap difftest goosetests bench clean
+.PHONY: all stage1 goose-asm bootstrap difftest goosetests bench clean
 
 all: stage1
 
@@ -64,6 +83,17 @@ stage1: $(BUILD)/stage1
 $(BUILD)/stage1: $(SRCS)
 	@mkdir -p $(BUILD)
 	$(GOOSE) build -O2 -o $@ $(MAIN)
+
+# goose-asm, from its release tag (the default ASM on Linux).
+goose-asm: $(BUILD)/goose-asm
+
+$(BUILD)/goose-asm:
+	@mkdir -p $(BUILD)
+	rm -rf $(BUILD)/goose-asm-src
+	git -c advice.detachedHead=false clone -q --depth 1 --branch $(GOOSE_ASM_VERSION) $(GOOSE_ASM_GIT) $(BUILD)/goose-asm-src
+	$(GOOSE) build -O2 -o $@ $(BUILD)/goose-asm-src/tools/goose-asm.goose
+	rm -rf $(BUILD)/goose-asm-src
+	$@ -v
 
 $(BUILD)/stage2.c: $(BUILD)/stage1 $(SRCS)
 	$(RUN) $(BUILD)/stage1 -o $@ $(MAIN)
@@ -78,14 +108,14 @@ bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 	@cmp -s $(BUILD)/stage2.c $(BUILD)/stage3.c && echo "stage 2 and stage 3 emit the same C ($$(wc -c < $(BUILD)/stage3.c | tr -d ' ') bytes)" || { echo "stage 2 and stage 3 C differ"; exit 1; }
 	@out=$$($(RUN) $(BUILD)/stage2 --check $(MAIN)); echo "self-check: $$out"; echo "$$out" | grep -Eq '^checked [0-9]+ specializations, [0-9]+ types$$'
 
-difftest: $(BUILD)/stage1
-	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags --all tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose tests/b3/*.goose tests/b4/*.goose tests/b5/*.goose
+difftest: $(BUILD)/stage1 $(ASM_DEP)
+	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)" tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose tests/b3/*.goose tests/b4/*.goose tests/b5/*.goose
 
-goosetests: $(BUILD)/stage1
-	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags --all
+goosetests: $(BUILD)/stage1 $(ASM_DEP)
+	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)"
 
-bench: $(BUILD)/stage1
-	$(GO) run tests/bench.go -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) $(BENCH_FLAGS) $(BENCH_PROGRAMS)
+bench: $(BUILD)/stage1 $(ASM_DEP)
+	$(GO) run tests/bench.go -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "$(GG_LINES)" $(BENCH_FLAGS) $(BENCH_PROGRAMS)
 
 clean:
 	rm -rf $(BUILD)
