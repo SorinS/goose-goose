@@ -191,16 +191,36 @@ library (222), references (83) and variable-size arrays (77).
 
 ## Plan
 
-1. Straight-line integer functions (`sum_sq`, ChaCha20's quarter round and
-   block) through a new backend: a small IR, instruction selection for
-   x86-64 SysV and AArch64, stack-slot registers, NASM output assembled by
-   nasm or goose-asm and linked by the system tools. Differential tests
-   against the C backend, and the output proved over Kraken in Lean against
-   hiss's translation of the source.
-2. Control flow, calls, the full ABI, slices and structs.
-3. goose-goose compiles its own tests, then itself, through the assembly
-   backend.
-4. A real register allocator and IR optimizations, measured against clang.
+1. **B1, straight-line integer functions** (done): the IR, the optimizer,
+   x86-64 selection, NASM output, difftest and the gate; qr_step proved in
+   goose-lean against hiss's translation of its source. A function moves to
+   assembly only if it is at least as fast as its C version.
+2. **B2, control flow, calls, the full ABI and memory**, in four steps,
+   each with its tests, its gate and a proof pilot:
+   - **B2.1 control flow:** `if`/`else`, comparisons and booleans (`&&`
+     and `||` short-circuit), `while`, `loop`, `for` over integer ranges,
+     `break`, `continue` and early `return`; basic blocks, liveness and a
+     register allocator across them, callee-saved registers pushed and
+     popped; `cmp`/`test` and `jcc`, `setcc`, `cmov`, loops rotated as
+     clang lays them out. Tests: tests/b2. Gate: each function against its
+     C, and a rule that keeps in C the loops the C compiler closes,
+     unrolls or vectorizes. Proof pilot: a loop through X86WP's cut points.
+   - **B2.2 calls:** assembly calling assembly and C (the runtime, the
+     panic path), the full SysV ABI (callee-saved registers, 16-byte
+     alignment, arguments past the sixth, results of more than one word as
+     goose's C passes them), spills. Proof pilot: a call through its
+     callee's contract.
+   - **B2.3 memory:** arrays, slices as pointer and length, struct fields
+     at goose's C offsets, bounds checks that reach the C backend's panic
+     with its output. Proof pilot: a loop over a slice through X86WP's
+     separation logic.
+   - **B2.4 call trees:** goose-goose's own inlining of small assembly
+     callees, so that moving a tree costs no call the C compiler would not
+     make; ChaCha20's block and its quarter rounds wholly in assembly; a
+     whole-program gate, C and assembly at least as fast as C alone.
+3. **B3:** goose-goose compiles its own tests, then itself, through the
+   assembly backend.
+4. **B4:** a real register allocator and IR optimizations, and AArch64.
 
 ## License
 
