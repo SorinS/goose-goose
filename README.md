@@ -69,7 +69,11 @@ something reads them: an 8- or 16-bit value shifted right is zero- or
 sign-extended first, a value converted to a wider type is extended as the
 C extends it, and a 32-bit result leaves rax zero-extended. What each
 register's bits are known to be (a mask, a right shift and an extension
-leave some bits known) saves an extension where they already are.
+leave some bits known) saves an extension where they already are. No
+instruction writes part of a register, but one: an 8- or 16-bit rotate,
+`rol dil, cl` or `rol di, 7`, since 32 bits have no rotate of 8 or 16 and
+a rotate's operand is its destination anyway (rot_u8 and rot_u16 time 5%
+faster than GCC's code with it).
 
 difftest assembles those files with `ASM` and links them, as ELF on Linux
 x86-64 and as Mach-O, run under Rosetta, on macOS. It checks each file's
@@ -144,6 +148,13 @@ Whole programs, the median wall time of 7 runs each:
 | chacha20 | 5 functions | 19.5 ms | 135.2 ms (6.9x; was 7.3x) | 22.4 ms | 157.8 ms (7.1x; was 7.3x) |
 | fnv | 2 | 61.3 ms | 116.6 ms (1.9x; was 2.2x) | 61.3 ms | 121.6 ms (2.0x; was 2.0x) |
 | mix | 3 | 60.7 ms | 77.7 ms (1.28x; was 1.35x) | 60.9 ms | 82.8 ms (1.36x; was 1.29x) |
+
+mix built by GCC is the one program the round made slower, and by one
+change: fmix64 and splitmix load their first constant first, which takes
+them from 12% slower than GCC's code to even in the gate's timing loop,
+and costs the whole program 13 ms (72.8 against 86.0 ms in one run, 68.4
+to 72.4 ms in four runs without it); clang's build does not move. The
+gate is the measure here, and the change stays, but the two disagree.
 
 The C compiler inlines these leaves into the loops that call them, and the
 assembly is a call each time: ChaCha20's block makes eight calls a quarter

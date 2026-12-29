@@ -6,7 +6,7 @@
 // rotate: ^ with a variable count (a count that is a multiple of the width
 // gives 0, not a), and signed values, whose >> brings in copies of the
 // sign. main runs the 8-bit ones over every value and every count from 0
-// to 255, the 16-bit ones over every value and a few counts, the rest over
+// to 255, the 16-bit ones over every value and 24 counts, the rest over
 // random values and counts, and prints a checksum of each group.
 // asm: k0_u8 k1_u8 k2_u8 k3_u8 k4_u8 k5_u8 k6_u8 k7_u8 k8_u8 x1_u8 p1_u8
 // asm: m1_u8 x4_u8 p4_u8 m4_u8 x7_u8 p7_u8 m7_u8 rol_u8_u8 ror_u8_u8
@@ -287,7 +287,7 @@ fn main() {
         }
     }
     print("8-bit ", h8);
-    let counts: i64[12] = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 255, -1];
+    let counts: i64[24] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 255, -1, -16];
     for i in 0..65536 {
         h16 = mix(h16, k0_u16(i as! u16));
         h16 = mix(h16, k1_u16(i as! u16));
