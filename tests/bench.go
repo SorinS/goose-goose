@@ -53,12 +53,19 @@
 //
 // Usage, from the repository's root (`make bench`):
 //
-//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 7] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-work build/bench] [-tag name] programs...
+//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 7] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-work build/bench] [-tag name] programs...
 //
 // On Linux, -cpu N pins every timed run to that CPU with taskset. The
 // results go to the work directory: <tag>-functions.tsv, <tag>-programs.tsv
 // and <tag>-code.txt, each function's assembly beside its C version's
-// disassembly.
+// disassembly. -code-only writes only the listing and <tag>-insns.tsv, each
+// function's instructions in assembly and in C, and links and times
+// nothing: the comparison of the code alone, in seconds, on any machine
+// whose C compiler writes x86-64. On macOS, for example, `-copt
+// "--target=x86_64-linux-gnu -O2 -isystem $(xcrun --show-sdk-path)/usr/include"`
+// has Apple's clang write the code clang writes on Linux, and `-cc
+// x86_64-elf-gcc -macarch= -copt "-O2 -isystem ..."` has a cross GCC
+// write GCC's.
 package main
 
 import (
@@ -94,6 +101,8 @@ var (
 	reportOnly = flag.Bool("report-only", false, "report, and exit 0 whatever the gate says")
 	workFlag   = flag.String("work", "build/bench", "the work directory")
 	tag        = flag.String("tag", "", "the name of this run's result files (default: the C compiler's)")
+	codeOnly   = flag.Bool("code-only", false, "write the code listing and each function's instructions, and time nothing")
+	macArch    = flag.String("macarch", "x86_64", "on macOS, the -arch of the C; empty for a C compiler that writes x86-64 alone (a cross compiler, with -code-only)")
 	timeout    = flag.Duration("timeout", 10*time.Minute, "the limit for each command")
 )
 
@@ -184,8 +193,8 @@ func assemblerFlags() []string {
 // The C compiler's flags: the optimization, and x86-64 on macOS.
 func cflags() []string {
 	f := strings.Fields(*copt)
-	if macho() {
-		f = append([]string{"-arch", "x86_64"}, f...)
+	if macho() && *macArch != "" {
+		f = append([]string{"-arch", *macArch}, f...)
 	}
 	return append(f, "-w")
 }
@@ -303,9 +312,10 @@ func asmInstructions(asmFile string) (int, string) {
 	return n, strings.Join(body, "\n")
 }
 
-// Each C version's instructions up to its first ret, from objdump.
+// Each C version's instructions up to its first ret, from objdump, in Intel
+// syntax as the .asm files are.
 func cInstructions(object string) (map[string]int, map[string]string, error) {
-	r, err := run("", "objdump", "-d", "--no-show-raw-insn", object)
+	r, err := run("", "objdump", "-d", "--no-show-raw-insn", "-M", "intel", object)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -520,9 +530,11 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		if err := build(*assembler, append(append([]string{}, assemblerFlags()...), "-o", o, f)...); err != nil {
 			return nil, err
 		}
-		a, err := alignedObject(o)
-		if err != nil {
-			return nil, err
+		a := o
+		if !*codeOnly {
+			if a, err = alignedObject(o); err != nil {
+				return nil, err
+			}
 		}
 		objects, alignedObjects = append(objects, o), append(alignedObjects, a)
 	}
@@ -537,9 +549,14 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err != nil {
 		return nil, err
 	}
-	// The two copies of the C versions, each its own object.
+	// The two copies of the C versions, each its own object; the first alone
+	// for the listing.
+	prefixes := []string{"c_", "d_"}
+	if *codeOnly {
+		prefixes = prefixes[:1]
+	}
 	var cObjects []string
-	for _, prefix := range []string{"c_", "d_"} {
+	for _, prefix := range prefixes {
 		src := filepath.Join(dir, prefix+"funcs.c")
 		obj := filepath.Join(dir, prefix+"funcs.o")
 		if err := os.WriteFile(src, []byte(renamedC(string(cText), prefix, sigs)), 0o644); err != nil {
@@ -549,6 +566,9 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 			return nil, err
 		}
 		cObjects = append(cObjects, obj)
+	}
+	if *codeOnly {
+		return pb, listCode(pb, sigs, sDir, cObjects[0], code)
 	}
 	timingC := filepath.Join(dir, "timing.c")
 	if err := os.WriteFile(timingC, []byte(timingProgram(sigs)), 0o644); err != nil {
@@ -568,22 +588,46 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err := build(*cc, append(linkFlags(link), libraries()...)...); err != nil {
 		return nil, err
 	}
-	// Instructions, and the listing.
-	cCounts, cText2, err := cInstructions(cObjects[0])
+	return pb, listCode(pb, sigs, sDir, cObjects[0], code)
+}
+
+// Fills in each function's instructions, in assembly and in its C version's
+// object, and appends both to the listing.
+func listCode(pb *programBench, sigs []signature, sDir, cObject string, code *strings.Builder) error {
+	cCounts, cText, err := cInstructions(cObject)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, sig := range sigs {
 		asmFile := filepath.Join(sDir, "gg_function_"+sig.id+".asm")
-		f := &function{program: name, name: gooseName(asmFile), id: sig.id, params: len(sig.params) - 1, cInsns: cCounts[sig.id]}
+		f := &function{program: pb.name, name: gooseName(asmFile), id: sig.id, params: len(sig.params) - 1, cInsns: cCounts[sig.id]}
 		var asmText string
 		f.asmInsns, asmText = asmInstructions(asmFile)
 		pb.functions = append(pb.functions, f)
 		pb.byID[sig.id] = f
 		fmt.Fprintf(code, "== %s %s (gg_function_%s): assembly %d instructions, C %d\n-- assembly\n%s\n-- C (%s %s)\n%s\n\n",
-			name, f.name, sig.id, f.asmInsns, f.cInsns, asmText, *cc, *copt, cText2[sig.id])
+			pb.name, f.name, sig.id, f.asmInsns, f.cInsns, asmText, *cc, *copt, cText[sig.id])
 	}
-	return pb, nil
+	return nil
+}
+
+// The instructions of every function, in assembly and in C: more, fewer and
+// the same in how many functions, and the totals.
+func instructionSummary(all []*function) string {
+	more, fewer, same, asmTotal, cTotal := 0, 0, 0, 0, 0
+	for _, f := range all {
+		asmTotal += f.asmInsns
+		cTotal += f.cInsns
+		switch {
+		case f.asmInsns > f.cInsns:
+			more++
+		case f.asmInsns < f.cInsns:
+			fewer++
+		default:
+			same++
+		}
+	}
+	return fmt.Sprintf("instructions a call: assembly more than C in %d functions, fewer in %d, the same in %d; %d in all against %d", more, fewer, same, asmTotal, cTotal)
 }
 
 // Times the functions (all, or those listed) with `runs` runs each, and
@@ -688,6 +732,29 @@ func quantile(xs []float64, q float64) float64 {
 	return s[k]
 }
 
+// -code-only's report: each function whose assembly has more instructions
+// than its C, the summary, and the listing and a table in the work
+// directory.
+func listOnly(work string, all []*function, code string) {
+	var tsv strings.Builder
+	tsv.WriteString("program\tfunction\tid\tasm_insns\tc_insns\n")
+	fmt.Printf("\nfunctions whose assembly has more instructions than their C (%s %s):\n", *cc, *copt)
+	for _, f := range all {
+		fmt.Fprintf(&tsv, "%s\t%s\t%s\t%d\t%d\n", f.program, f.name, f.id, f.asmInsns, f.cInsns)
+		if f.asmInsns > f.cInsns {
+			fmt.Printf("  %-10s %-14s %3d/%d\n", f.program, f.name, f.asmInsns, f.cInsns)
+		}
+	}
+	fmt.Printf("%s\n", instructionSummary(all))
+	for name, text := range map[string]string{"insns.tsv": tsv.String(), "code.txt": code} {
+		if err := os.WriteFile(filepath.Join(work, *tag+"-"+name), []byte(text), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			os.Exit(2)
+		}
+	}
+	fmt.Printf("results: %s/%s-{insns.tsv,code.txt}\n", work, *tag)
+}
+
 func main() {
 	flag.Parse()
 	programs := flag.Args()
@@ -721,15 +788,19 @@ func main() {
 	if r, err := run("", *cc, "--version"); err == nil {
 		ccVersion = strings.SplitN(string(r.stdout), "\n", 2)[0]
 	}
-	fmt.Printf("bench: %s (%s) %s; assembler %s %s; functions at 64-byte boundaries; %d runs of %v a timing, median; gate %.1f%%; %s/%s",
-		*cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "), *runs, *target, *noise*100, runtime.GOOS, runtime.GOARCH)
-	if *cpu >= 0 {
-		fmt.Printf(", pinned to CPU %d", *cpu)
+	if *codeOnly {
+		fmt.Printf("bench: %s (%s) %s; assembler %s %s; the code alone, nothing timed\n", *cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "))
+	} else {
+		fmt.Printf("bench: %s (%s) %s; assembler %s %s; functions at 64-byte boundaries; %d runs of %v a timing, median; gate %.1f%%; %s/%s",
+			*cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "), *runs, *target, *noise*100, runtime.GOOS, runtime.GOARCH)
+		if *cpu >= 0 {
+			fmt.Printf(", pinned to CPU %d", *cpu)
+		}
+		if macho() {
+			fmt.Printf(" (the assembly under Rosetta: no timing here counts)")
+		}
+		fmt.Println()
 	}
-	if macho() {
-		fmt.Printf(" (the assembly under Rosetta: no timing here counts)")
-	}
-	fmt.Println()
 	var code strings.Builder
 	var all []*function
 	var benches []*programBench
@@ -738,6 +809,10 @@ func main() {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "bench:", err)
 			os.Exit(2)
+		}
+		if *codeOnly {
+			all = append(all, pb.functions...)
+			continue
 		}
 		if err := timeFunctions(pb, *runs, nil); err != nil {
 			fmt.Fprintln(os.Stderr, "bench:", err)
@@ -750,6 +825,10 @@ func main() {
 		benches = append(benches, pb)
 		all = append(all, pb.functions...)
 		fmt.Printf("  %-10s %3d functions timed; whole program %.1f ms in C, %.1f ms with assembly\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs)
+	}
+	if *codeOnly {
+		listOnly(work, all, code.String())
+		return
 	}
 	// The noise: the second C copy against the first.
 	var aa []float64
@@ -831,18 +910,7 @@ func main() {
 			f.median[0][0], f.median[0][1], percent(f.ratio(0, 0)), f.median[1][0], f.median[1][1], percent(f.ratio(1, 0)), verdict)
 	}
 	// The summary by instruction counts, and the whole programs.
-	moreInsns, fewerInsns, sameInsns := 0, 0, 0
-	for _, f := range all {
-		switch {
-		case f.asmInsns > f.cInsns:
-			moreInsns++
-		case f.asmInsns < f.cInsns:
-			fewerInsns++
-		default:
-			sameInsns++
-		}
-	}
-	fmt.Printf("\ninstructions a call: assembly more than C in %d functions, fewer in %d, the same in %d\n", moreInsns, fewerInsns, sameInsns)
+	fmt.Printf("\n%s\n", instructionSummary(all))
 	var ptsv strings.Builder
 	ptsv.WriteString("program\tfunctions\tc_only_ms\tc_and_asm_ms\tratio\n")
 	fmt.Printf("\nwhole programs (not gated): median wall time of %d runs each, alternating\n", *wholeRuns)
