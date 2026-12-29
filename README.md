@@ -109,30 +109,32 @@ shared runner cannot hold a five-cycle call still enough to gate on).
 
 On 2026-12-29, on an i7-8700 with the runs pinned to one CPU and nasm
 2.14.02, the 257 functions of tests/b1 and tests/bench that the backend took
-on 2026-12-28 (before, then, in parentheses):
+on 2026-12-28, with 8- and 16-bit arguments taken as extended to 32 bits
+(before that, and on 2026-12-28, in parentheses):
 
 | | clang 17.0.6 -O2 | GCC 14.1 -O2 |
 |---|---|---|
-| functions within 5% of their C | 255 (191) | 252 (200) |
-| slower by more than 5% | 2 (66) | 3 (57) |
-| faster by more than 5% | 0 (0) | 2 (0) |
-| instructions in all, assembly against C | 923 against 930 (1,501) | 923 against 984 (1,501) |
+| functions within 5% of their C | 256 (255, 191) | 253 (252, 200) |
+| slower by more than 5% | 0 (2, 66) | 1 (3, 57) |
+| faster by more than 5% | 1 (0, 0) | 3 (2, 0) |
+| instructions in all, assembly against C | 915 against 930 (923, 1,501) | 915 against 984 (923, 1,501) |
 
-The gate still fails, on these: shrc_u16 and rot_i16 against clang (16.7%
-and 6.1% in latency) carry a movzx or movsx of an 8- or 16-bit argument on
-their longest path, which clang leaves out, relying on callers having
-extended the argument, and which the backend may not leave out (above);
-shrc_u8, count4_u64 and parens against GCC (11.9% and 5.7% in latency,
-9.0% in throughput) have GCC's instructions in another order, which the
-machine runs faster though neither is shorter, and GCC's own shrc_u8 times
-anywhere from 1.34 to 1.52 ns from one run to the next. Of the 620
-functions of the tests added since (tests/b1's fold, narrow, target, lea,
-rotate, counts, mul, logic and algebra), 8 time slower against clang and 7
-against GCC, mostly for the same two reasons. Against clang the assembly
-is as long as the C in 245 functions, shorter in 8 and longer in 4, each
-of those by an argument's extension; against GCC as long in 223, shorter
-in 32 and longer in 2 (lin_i8 and lin_u8, where GCC writes a lea of three
-parts, which the backend avoids as slow on Intel).
+Against clang none of them times slower: shrc_u16 and rot_i16 carried a
+movzx or movsx of an argument that clang leaves out, and so does the
+backend now. Against GCC, parens (7.4% in latency) has GCC's instructions
+in another order, which the machine runs faster though neither is
+shorter. Of the 621 functions of the tests added since (tests/b1's fold,
+narrow, target, lea, rotate, counts, mul, logic and algebra, and
+sums_live), 5 time slower against clang and 5 against GCC; none of their
+code changed when the arguments did, and they are those nearest the
+threshold from one run to the next. Of the 50 functions whose code the
+argument convention changed, none times slower than before by more than
+the noise: where two runs disagreed (types, imp_u16_i32, neg_masked),
+both versions timed side by side are even. Against clang the assembly is
+as long as the C in 243 of the 257, shorter in 13 and longer in 1
+(wnot_mix); against GCC as long in 215, shorter in 40 and longer in 2
+(lin_i8 and lin_u8, where GCC writes a lea of three parts, which the
+backend avoids as slow on Intel).
 
 How it got there: src/optimize.goose folds constants, applies identities,
 numbers values, reassociates chains of + - ^ & | (terms cancel, combine
@@ -161,6 +163,9 @@ and costs the whole program 13 ms (72.8 against 86.0 ms in one run, 68.4
 to 72.4 ms in four runs without it); clang's build does not move. The
 gate is the measure here, and the change stays, but the two disagree.
 
+The argument convention left these three programs' code as it was (their
+arguments are 32- and 64-bit), and their times after it are these within
+noise: chacha20 7.1x and 7.4x, fnv 1.9x and 2.0x, mix 1.31x and 1.34x.
 The C compiler inlines these leaves into the loops that call them, and the
 assembly is a call each time: ChaCha20's block makes eight calls a quarter
 round. The tests/b1 programs run in 1 to 4 ms, mostly printing, and their
