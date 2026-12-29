@@ -39,6 +39,12 @@ root struct Compiler {
     flow_hoists: FlowHoist[>..<] = [],
     flow_variant: SymbolId[>..<] = [],
     flow_arm: FlowArm[>..<] = [],
+    flow_callees: SpecId[>..<] = [],
+    flow_carries: FlowCarry[>..<] = [],
+    flow_call_args: ValueId[>..<] = [],
+    reach_calls: SpecId[>..<] = [],
+    reach_work: SpecId[>..<] = [],
+    reach_seen: bool[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -171,6 +177,21 @@ struct Progress {
     flow_setcc: i64 = 0,
     flow_branches: i64 = 0,
     flow_cmovs: i64 = 0,
+    flow_base_var: i64 = -1,
+    flow_params: i64 = 0,
+    flow_calls: i64 = 0,
+    flow_divides: bool = false,
+    flow_helpers: i64 = 0,
+    flow_max_args: i64 = 0,
+    flow_slots: i64 = 0,
+    asm_helpers: i64 = 0,
+    flow_frame: i64 = 0,
+    flow_out: i64 = 0,
+    flow_panics: i64 = 0,
+    flow_div_branches: i64 = 0,
+    flow_split: bool = false,
+    flow_pressure: bool = false,
+    flow_budget: i64 = 14,
     opt_apart: bool = false,
 }
 var now = Progress {};

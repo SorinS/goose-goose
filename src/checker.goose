@@ -34,6 +34,8 @@ struct Specialization {
     returned: MaybeSymbol = MaybeSymbol {},
     // In a NASM file of its own (x86.goose), and only declared in the C.
     assembly: bool = false,
+    // Called from such a file: defined with external linkage in the C.
+    called_from_assembly: bool = false,
 }
 struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId }
 // A specialization shrinks an array with such elements in the root's storage.

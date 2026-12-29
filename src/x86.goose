@@ -59,12 +59,16 @@ fn x86_register(r: i64, bits: i64) -> const u8[:] {
     if r < 4 { return save_text(str(word[..1], "l")); }
     return save_text(str(word, "l"));
 }
+// The register of argument `index`: rdi, rsi, rdx, rcx, r8 and r9; -1 for
+// one on the stack.
 fn argument_register(index: i64) -> i64 {
     if index == 0 { return RDI; }
     if index == 1 { return RSI; }
     if index == 2 { return RDX; }
     if index == 3 { return RCX; }
-    return R8;
+    if index == 4 { return R8; }
+    if index == 5 { return R9; }
+    return -1;
 }
 // An instruction, appended to asm_text, or in a dry run counted.
 fn x86(mnemonic: const u8[:], operands: const u8[:]) {
@@ -182,6 +186,7 @@ fn free_register(i: i64) -> i64 {
     // A function with control flow may push and use those the callee saves.
     if now.flow_mode {
         for r in [RBX, R12, R13, R14, R15] { if register_free(r, i) { now.flow_used |= 1 << r; return r; } }
+        now.flow_pressure = true;
     }
     now.asm_failed = true;
     return RAX;
@@ -871,7 +876,16 @@ fn assemble_program(directory: const u8[:]) {
             }
         }
         now.opt_apart = false;
-        if best < 0 { continue; }
+        if best < 0 {
+            // More values live at once than the registers hold: flow.goose
+            // takes it, each binding's value a variable, which a stack slot
+            // holds where no register is free (B2.2).
+            now.flow_split = true;
+            let taken = flow_assemble(id, save_text(str(directory, separator, "gg_function_", id, ".asm")));
+            now.flow_split = false;
+            if taken { ctx.specializations[id].assembly = true; }
+            continue;
+        }
         let ret = scheduled(simple_first, simplified, best % 3);
         now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = (best / 9) % 2 == 1; now.asm_hoist = best < 18;
         let start = ctx.asm_text.len;
@@ -1069,6 +1083,135 @@ fn select_select(i: i64) {
     define(i, d);
 }
 
+// ---- B2.2: memory, division, calls --------------------------------------
+//
+// The frame: the callee-saved registers pushed, then `sub rsp, F` for the
+// stack slots of variables that live in memory and the stack arguments of
+// the calls, F such that rsp is 16-byte aligned at every call; the slots at
+// [rsp + 8 * out + 8 * s], the outgoing arguments at [rsp + 8 * (k - 6)],
+// an argument of this function past the sixth in the caller's frame, above
+// the return address and the pushes.
+
+fn pushed_count() -> i64 {
+    var n = 0;
+    for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { n++; } }
+    return n;
+}
+// Whether the function has an epilogue: registers to pop or a frame.
+fn has_epilogue() -> bool { return now.flow_pushed != 0 || now.flow_frame != 0; }
+// Where variable `index` lives in memory, as NASM writes the address.
+fn variable_address(index: i64) -> const u8[:] {
+    let x = ctx.ir_vars[now.flow_vars + index];
+    var off = 0;
+    if x.slot >= 0 { off = 8 * now.flow_out + 8 * x.slot; }
+    else { off = now.flow_frame + 8 * pushed_count() + 8 + 8 * x.stack_param; }
+    if off == 0 { return "[rsp]"; }
+    return save_text(str("[rsp+", off, "]"));
+}
+fn outgoing_address(k: i64) -> const u8[:] {
+    let off = 8 * (k - 6);
+    if off == 0 { return "[rsp]"; }
+    return save_text(str("[rsp+", off, "]"));
+}
+// A variable that lives in memory, read: `mov` of its slot into the
+// register its value would best be computed in, or a free one; 32 bits for
+// a value of 32 or fewer (which zeroes the register's upper half), else 64.
+fn select_load(i: i64) {
+    let x = ctx.ir_values[i];
+    let width = if x.bits == 64 { 64 } else { 32 };
+    var d = -1;
+    let hint = x.hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
+    if d < 0 { d = free_register(i); }
+    x86("mov", str(x86_register(d, width), ", ", variable_address(x.index)));
+    if width == 32 { set_bits(d, RegisterBits { zero_from: 32 }); } else { set_bits(d, RegisterBits {}); }
+    define(i, d);
+}
+// Before instruction i writes rax and rdx (div): each value in them read
+// later, and the divisor `b` wherever it is in them, moves to a free
+// register. The dividend `a` may stay in rax where it is read last at i.
+fn vacate_div(a: ValueId, b: ValueId, i: i64) {
+    now.asm_scratch |= (1 << RAX) | (1 << RDX);
+    var j = now.asm_first;
+    while j < i {
+        let y = ctx.ir_values[j];
+        let held = y.home == RAX || y.home == RDX;
+        let later = y.last_use > i || (j == b && y.last_use >= i) || (j == a && y.home == RDX && y.last_use >= i && b == a);
+        if held && later && y.op != IR_CONST {
+            let d = free_register(i);
+            x86("mov", str(x86_register(d, 64), ", ", x86_register(y.home, 64)));
+            copied(d, y.home, 64);
+            ctx.ir_values[j].home = d;
+        }
+        j++;
+    }
+}
+// A conditional jump to the panic path: no branch the eligibility rule
+// counts, as the processor predicts it never taken.
+fn panic_jump(cc: const u8[:]) {
+    x86(save_text(str("j", cc)), ".Lpanic");
+    now.flow_branches--;
+    now.flow_panics++;
+}
+// Whether value v, of `bits` bits, is never 0: a constant other than 0, or
+// a value | a constant with a bit within the width (b | 1), as the C
+// compilers know, who leave out the division's test then.
+fn nonzero(v: ValueId, bits: i64) -> bool {
+    let y = ctx.ir_values[v];
+    if y.op == IR_CONST { return y.constant & width_mask(bits) != 0; }
+    if y.op == IR_OR {
+        for o in [y.a, y.b] { let z = ctx.ir_values[the_value(o)]; if z.op == IR_CONST && z.constant & width_mask(bits) != 0 { return true; } }
+    }
+    return false;
+}
+// Unsigned a / b or a % b, as gg_udiv and gg_umod compute it: a zero b
+// panics (gg_asm_division_by_zero, the runtime's message and status), and
+// otherwise `div` of 32 bits (an 8-, 16- or 32-bit type, the operands
+// zero-extended to 32 bits, as clang divides a 32-bit one; GCC divides
+// them in 64) or of 64, the dividend in rax and 0 in rdx: the quotient in
+// rax, the remainder in rdx. The forms are X86WP's wpS_divl_hi0 and
+// wpS_divq_hi0.
+fn select_udiv(i: i64) {
+    let x = ctx.ir_values[i];
+    let a = the_value(x.a); let b = the_value(x.b);
+    let width = if x.bits == 64 { 64 } else { 32 };
+    vacate_div(a, b, i);
+    // The divisor in a register other than rax and rdx, zero-extended to 32
+    // bits for a narrow type; tested against 0 unless it is a constant.
+    let y = ctx.ir_values[b];
+    var rb = -1;
+    if y.op == IR_CONST {
+        rb = free_register(i);
+        load_constant(if width == 64 { y.constant } else { y.constant & 4294967295 }, rb);
+        now.asm_scratch |= 1 << rb;
+    } else {
+        rb = y.home;
+        if x.bits < 32 && !zero_above(rb, x.bits, 32) {
+            let d = if dies(b, i) && extensible(b, i) { rb } else { free_register(i) };
+            extend(i, rb, d, x.bits, false, 32);
+            rb = d;
+        }
+        now.asm_scratch |= 1 << rb;
+    }
+    if !nonzero(b, x.bits) {
+        x86("test", str(x86_register(rb, width), ", ", x86_register(rb, width)));
+        panic_jump("e");
+        now.flow_helpers |= 1 << HELPER_DIVISION_BY_ZERO;
+    }
+    // The dividend in rax.
+    let z = ctx.ir_values[a];
+    if z.op == IR_CONST { load_constant(if width == 64 { z.constant } else { z.constant & 4294967295 }, RAX); }
+    else if x.bits < 32 && !zero_above(z.home, x.bits, 32) { extend(i, z.home, RAX, x.bits, false, 32); }
+    else if z.home != RAX { x86("mov", str(x86_register(RAX, width), ", ", x86_register(z.home, width))); }
+    x86("xor", "edx, edx");
+    x86("div", x86_register(rb, width));
+    now.flow_used |= (1 << RAX) | (1 << RDX);
+    let known = if x.bits < 32 { x.bits } else { width };
+    if width == 32 { set_bits(RAX, RegisterBits { zero_from: known }); set_bits(RDX, RegisterBits { zero_from: known }); }
+    else { set_bits(RAX, RegisterBits {}); set_bits(RDX, RegisterBits {}); }
+    define(i, if x.op == IR_UDIV { RAX } else { RDX });
+}
+
 // The registers each value would best be computed in: a variable's value at
 // the block's end in its variable's register, a returned value in rax, and
 // back from those, as `hints` does from a function's result.
@@ -1080,7 +1223,20 @@ fn block_hints(first: i64, last: i64) {
         let x = ctx.ir_values[i];
         if x.op == IR_KEEP {
             let v = the_value(x.a); let y = ctx.ir_values[v];
-            if y.op != IR_CONST && y.op != IR_GET && y.hint < 0 { ctx.ir_values[v].hint = variable_register(x.index); }
+            if y.op != IR_CONST && y.op != IR_GET && y.hint < 0 && variable_register(x.index) >= 0 { ctx.ir_values[v].hint = variable_register(x.index); }
+        }
+        // An argument's value in its register.
+        if x.op == IR_ARG && x.index < 6 {
+            let v = the_value(x.a); let y = ctx.ir_values[v];
+            if y.op != IR_CONST && y.op != IR_GET && y.op != IR_RESULT && y.hint < 0 { ctx.ir_values[v].hint = argument_register(x.index); }
+        }
+        // A dividend in rax, where div reads it, and a divisor away from rax
+        // and rdx, which div writes.
+        if x.op == IR_UDIV || x.op == IR_UMOD {
+            let p = the_value(x.a); let q = the_value(x.b);
+            let a0 = ctx.ir_values[p]; let b0 = ctx.ir_values[q];
+            if a0.op != IR_CONST && a0.op != IR_GET && a0.op != IR_RESULT && a0.op != IR_LOAD && a0.hint < 0 && a0.last_use == i { ctx.ir_values[p].hint = RAX; }
+            if b0.op != IR_CONST && b0.op != IR_GET && b0.op != IR_RESULT && b0.hint < 0 { ctx.ir_values[q].hint = R11; }
         }
         i++;
     }
@@ -1118,7 +1274,7 @@ fn block_moves(first: i64, last: i64) {
     var i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP {
+        if x.op == IR_KEEP && variable_register(x.index) >= 0 {
             let dst = variable_register(x.index);
             let y = ctx.ir_values[the_value(x.a)];
             let width = if x.bits == 64 { 64 } else { 32 };
@@ -1127,6 +1283,73 @@ fn block_moves(first: i64, last: i64) {
         }
         i++;
     }
+}
+// A value into memory: its register's low 32 bits, or 64, or a constant an
+// immediate holds (sign-extended for 64 bits), else through a register
+// none of `busy` holds.
+fn store_value(address: const u8[:], v: ValueId, width: i64, busy: i64) {
+    let y = ctx.ir_values[v];
+    if y.op == IR_CONST && y.home < 0 {
+        let c = if width == 64 { y.constant } else { y.constant & 4294967295 };
+        if width == 32 { x86("mov", str("dword ", address, ", ", c)); return; }
+        if immediate_fits(c, 64) { x86("mov", str("qword ", address, ", ", c as! i64)); return; }
+        var r = -1;
+        for q in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] { if busy & (1 << q) == 0 && r < 0 { r = q; } }
+        if r < 0 { now.asm_failed = true; return; }
+        load_constant(c, r);
+        x86("mov", str(address, ", ", x86_register(r, 64)));
+        return;
+    }
+    x86("mov", str(address, ", ", x86_register(y.home, width)));
+}
+// The registers a call block's moves and stores read or write: its results'
+// and arguments' values, and the variables' and arguments' registers.
+fn call_busy(first: i64, last: i64) -> i64 {
+    var busy = block_busy(first, last);
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_ARG {
+            let y = ctx.ir_values[the_value(x.a)];
+            if y.home >= 0 { busy |= 1 << y.home; }
+            if x.index < 6 { busy |= 1 << argument_register(x.index); }
+        }
+        i++;
+    }
+    return busy;
+}
+// The end of a block that calls: each variable that lives in memory and
+// each argument past the sixth stored, then the moves of the variables'
+// values and the arguments into their registers, then the call.
+fn call_exit(b: i64, first: i64, last: i64) {
+    let t = ctx.ir_values[last];
+    let blk = ctx.ir_blocks[b];
+    let busy = call_busy(first, last);
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_ARG && x.index >= 6 { store_value(outgoing_address(x.index), the_value(x.a), 64, busy); }
+        i++;
+    }
+    block_moves(first, last);
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_ARG && x.index < 6 {
+            let dst = argument_register(x.index);
+            let y = ctx.ir_values[the_value(x.a)];
+            let width = if x.bits == 64 { 64 } else { 32 };
+            if y.op == IR_CONST && y.home < 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, value: if width == 64 { y.constant } else { y.constant & 4294967295 }, width: width }); }
+            else if y.home != dst { ctx.flow_moves.push(FlowMove { dst: dst, src: y.home, width: width }); }
+        }
+        i++;
+    }
+    emit_moves(busy);
+    block_seen(first, last);
+    let callee = t.index;
+    x86("call", if callee >= 0 { save_text(str("gg_function_", callee)) } else { helper_name(-1 - callee) });
+    for r in 16 { if r != RBX && r < R12 { ctx.asm_bits[r] = RegisterBits {}; } }
+    emit_jump(b, blk.target);
 }
 // Emits the pending moves as a parallel move: a move first where nothing
 // still to move reads its destination, a cycle broken through a register
@@ -1178,7 +1401,8 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     while i <= last {
         ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
         ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0;
-        if ctx.ir_values[i].op == IR_KEEP || i == last { ctx.ir_values[i].read = true; }
+        let rop = ctx.ir_values[i].op;
+        if rop == IR_KEEP || rop == IR_ARG || rop == IR_EFFECT || i == last { ctx.ir_values[i].read = true; }
         i++;
     }
     // Back from the roots: which values are read, by how many readers, and
@@ -1262,7 +1486,10 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     while i >= first {
         let x = ctx.ir_values[i];
         if x.read && !x.fused {
-            let at = if x.op == IR_KEEP { last } else { i };
+            // A root's value is read at the block's end, where it moves; a
+            // division kept for its panic alone lives no longer than itself.
+            if x.op == IR_EFFECT { i--; continue; }
+            let at = if (x.op == IR_KEEP && variable_register(x.index) >= 0) || x.op == IR_ARG { last } else { i };
             for operand in [x.a, x.b, x.c] {
                 if operand.past == 0 { continue; }
                 let o = the_value(operand);
@@ -1276,7 +1503,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
                         for inner in [z.a, z.b] { if ctx.ir_values[the_value(inner)].last_use < 0 { ctx.ir_values[the_value(inner)].last_use = at; } }
                     }
                 }
-                if ctx.ir_values[o].last_use < 0 || (x.op == IR_KEEP && ctx.ir_values[o].last_use < at) { ctx.ir_values[o].last_use = at; }
+                if ctx.ir_values[o].last_use < 0 || ((x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT) && ctx.ir_values[o].last_use < at) { ctx.ir_values[o].last_use = at; }
             }
         }
         i--;
@@ -1293,13 +1520,16 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             if entry && v.parameter >= 0 { set_bits(v.register, argument_bits(v)); }
             else { set_bits(v.register, v.facts); }
         }
+        // A call's result, in rax: nothing is known above its bits (a C
+        // callee need not extend a 32-bit result).
+        if x.op == IR_RESULT { ctx.ir_values[i].home = if x.index == 0 { RAX } else { RDX }; set_bits(ctx.ir_values[i].home, RegisterBits {}); }
         i++;
     }
     // The first constant no immediate holds loaded first, as in
     // assemble_function: after the leaves, so that their registers are
     // seen taken.
     var leaves = first;
-    while leaves < last && ctx.ir_values[leaves].op == IR_GET { leaves++; }
+    while leaves < last && (ctx.ir_values[leaves].op == IR_GET || ctx.ir_values[leaves].op == IR_RESULT) { leaves++; }
     if now.asm_hoist {
         i = first;
         while i < last && now.asm_hoist_register < 0 {
@@ -1323,7 +1553,18 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     while i < last {
         let x = ctx.ir_values[i];
         now.asm_scratch = 0;
-        if !x.read || x.fused || x.op == IR_CONST || x.op == IR_GET || x.op == IR_KEEP { i++; continue; }
+        // A variable in memory: stored where its value is computed.
+        if x.op == IR_KEEP && variable_register(x.index) < 0 && in_memory(now.flow_vars + x.index) {
+            let y = ctx.ir_values[the_value(x.a)];
+            if !(y.op == IR_LOAD && y.index == x.index) {
+                var busy = 0;
+                var j = now.asm_first;
+                while j < i { let z = ctx.ir_values[j]; if z.home >= 0 && z.last_use >= i { busy |= 1 << z.home; } j++; }
+                store_value(variable_address(x.index), the_value(x.a), if x.bits == 64 { 64 } else { 32 }, busy);
+            }
+            i++; continue;
+        }
+        if !x.read || x.fused || x.op == IR_CONST || x.op == IR_GET || x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || x.op == IR_RESULT { i++; continue; }
         if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR { select_binary(i); }
         else if x.op == IR_NEG || x.op == IR_NOT { select_unary(i); }
         else if x.op == IR_SHL || x.op == IR_SHR { select_shift(i); }
@@ -1331,6 +1572,8 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         else if x.op == IR_CONVERT { select_convert(i); }
         else if is_compare(x.op) { select_compare(i); }
         else if x.op == IR_SELECT { select_select(i); }
+        else if x.op == IR_UDIV || x.op == IR_UMOD { select_udiv(i); }
+        else if x.op == IR_LOAD { select_load(i); }
         else { now.asm_failed = true; }
         i++;
     }
@@ -1345,7 +1588,7 @@ fn block_busy(first: i64, last: i64) -> i64 {
     while i < last {
         let x = ctx.ir_values[i];
         if x.op == IR_KEEP {
-            busy |= 1 << variable_register(x.index);
+            if variable_register(x.index) >= 0 { busy |= 1 << variable_register(x.index); }
             let y = ctx.ir_values[the_value(x.a)];
             if y.home >= 0 { busy |= 1 << y.home; }
         }
@@ -1373,7 +1616,7 @@ fn emit_jump(b: i64, t: i64) {
                     if r.bits == 64 { if reg != RAX { x86("mov", str("rax, ", x86_register(reg, 64))); } }
                     else if reg != RAX || (r.bits == 32 && !zero_above(reg, 32, 64)) { x86("mov", str("eax, ", x86_register(reg, 32))); }
                 }
-                if now.flow_pushed == 0 { x86("ret", ""); } else { x86("jmp", ".Lret"); }
+                if !has_epilogue() { x86("ret", ""); } else { x86("jmp", ".Lret"); }
                 return;
             }
         }
@@ -1395,13 +1638,14 @@ fn block_exit(b: i64, first: i64, last: i64) {
         if r.op == IR_CONST { load_constant(if t.bits <= 32 { r.constant & 4294967295 } else { r.constant }, RAX); }
         else if t.bits == 64 { if r.home != RAX { x86("mov", str("rax, ", x86_register(r.home, 64))); } }
         else if r.home != RAX || (t.bits == 32 && !zero_above(r.home, 32, 64)) { x86("mov", str("eax, ", x86_register(r.home, 32))); }
-        if now.flow_pushed == 0 { x86("ret", ""); }
+        if !has_epilogue() { x86("ret", ""); }
         else if flow_next(b) >= 0 { x86("jmp", ".Lret"); }
         else { now.flow_falls = true; }
         return;
     }
-    block_moves(first, last);
+    if t.op == IR_CALL { call_exit(b, first, last); return; }
     let busy = block_busy(first, last);
+    block_moves(first, last);
     if t.op == IR_JUMP { emit_moves(busy); block_seen(first, last); emit_jump(b, blk.target); return; }
     // A branch: the comparison after the moves, beside its jcc, unless a
     // move overwrites a register it reads; a constant condition a jump.
@@ -1445,6 +1689,10 @@ fn block_exit(b: i64, first: i64, last: i64) {
 // What is known of an argument's register as it arrives: an 8- or 16-bit
 // one extended to 32 bits as its type is, nothing above bit 31.
 fn argument_bits(x: IrVariable) -> RegisterBits {
+    // An argument on the stack is read with its slot's 32 bits: nothing is
+    // assumed of an 8- or 16-bit one's bits above it (clang's and GCC's
+    // callees read only its bytes).
+    if x.stack_param >= 0 { return if x.bits == 64 { RegisterBits {} } else { RegisterBits { zero_from: 32 } }; }
     if x.bits >= 32 { return RegisterBits {}; }
     if x.signed { return RegisterBits { sign32_from: x.bits }; }
     return RegisterBits { zero32_from: x.bits };
@@ -1460,7 +1708,7 @@ fn block_seen(first: i64, last: i64) {
     var i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP {
+        if x.op == IR_KEEP && ctx.ir_vars[now.flow_vars + x.index].register >= 0 {
             let v = now.flow_vars + x.index;
             ctx.ir_vars[v].seen = meet_bits(ctx.ir_vars[v].seen, ctx.asm_bits[ctx.ir_vars[v].register]);
         }
@@ -1476,12 +1724,22 @@ fn entry_moves() {
     for v in now.flow_vars..ctx.ir_vars.len {
         let x = ctx.ir_vars[v];
         if x.parameter < 0 || x.register < 0 { continue; }
+        busy |= 1 << x.register;
+        if x.stack_param >= 0 { continue; }
         let r = argument_register(x.parameter);
         busy |= 1 << r;
         set_bits(r, argument_bits(x));
         if r != x.register { ctx.flow_moves.push(FlowMove { dst: x.register, src: r, width: 64 }); }
     }
     emit_moves(busy);
+    // An argument on the stack that has a register: loaded into it.
+    for v in now.flow_vars..ctx.ir_vars.len {
+        let x = ctx.ir_vars[v];
+        if x.parameter < 0 || x.register < 0 || x.stack_param < 0 { continue; }
+        let width = if x.bits == 64 { 64 } else { 32 };
+        x86("mov", str(x86_register(x.register, width), ", ", variable_address(v - now.flow_vars)));
+        set_bits(x.register, argument_bits(x));
+    }
 }
 // The callee-saved registers a function pushes, in the order it pushes them.
 fn callee_saved(mask: i64) -> i64 {
@@ -1525,6 +1783,58 @@ fn flow_dry_run(entry: i64) -> bool {
     now.asm_dry = false;
     return ok;
 }
+// The specializations a function's body calls (no builtin), pushed on
+// ctx.reach_calls.
+recursive fn calls_of(part: MaybeNode) {
+    if part.past == 0 { return; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_FUNCTION { return; }
+    if x.tag == N_CALL && x.builtin == 0 && x.callee.past > 0 { ctx.reach_calls.push(the_spec(x.callee)); }
+    calls_of(x.a); calls_of(x.b); calls_of(x.c);
+    var e = x.first.past;
+    while e > 0 { calls_of(some_node(ctx.edges[e - 1].value)); e = ctx.edges[e - 1].next.past; }
+}
+// Whether `from` can call `to`, directly or through others.
+fn reaches(from: SpecId, to: SpecId) -> bool {
+    ctx.reach_seen.resize(0);
+    ctx.reach_seen.resize(ctx.specializations.len, false);
+    ctx.reach_work.resize(0);
+    ctx.reach_work.push(from);
+    ctx.reach_seen[from] = true;
+    while ctx.reach_work.len > 0 {
+        let s = ctx.reach_work.pop();
+        if s == to { return true; }
+        ctx.reach_calls.resize(0);
+        calls_of(ctx.specializations[s].body);
+        for c in ctx.reach_calls { if !ctx.reach_seen[c] { ctx.reach_seen[c] = true; ctx.reach_work.push(c); } }
+    }
+    return false;
+}
+// Whether a division the optimizer left (in the blocks laid out) is by a
+// constant: one not a power of two, which it would have made a shift.
+fn flow_divides_by_constant() -> bool {
+    for k in now.flow_order..ctx.flow_order.len {
+        let blk = ctx.ir_blocks[ctx.flow_order[k]];
+        var i = blk.sfirst;
+        while i <= blk.slast {
+            let x = ctx.ir_values[i];
+            if (x.op == IR_UDIV || x.op == IR_UMOD) && ctx.ir_values[the_value(x.b)].op == IR_CONST { return true; }
+            i++;
+        }
+    }
+    return false;
+}
+// Whether every call of function id's code is one its C keeps a call: to
+// a function that can call id back. A runtime helper (signed / and %) the
+// C inlines.
+fn flow_calls_kept(id: SpecId) -> bool {
+    if now.flow_helpers & ((1 << HELPER_DIV) | (1 << HELPER_MOD)) != 0 { return false; }
+    for c in ctx.flow_callees {
+        let back = reaches(c, id);
+        if !back { return false; }
+    }
+    return true;
+}
 // Lowers function id with flow.goose and assembles it into the file at
 // `path`: each block's best of 72 variants (assemble_program's 36, the
 // block's results ordered either way), chosen block by block in dry runs,
@@ -1532,7 +1842,27 @@ fn flow_dry_run(entry: i64) -> bool {
 // across the blocks; then the callee-saved registers its code uses, pushed
 // on entry and popped by the one epilogue every return reaches. False
 // where it stays in C.
+// Where a block needs more registers than there are, the function is
+// lowered again with a block after each binding, so that each binding's
+// value is a variable, in a register or a stack slot.
 fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
+    now.flow_pressure = false; now.flow_budget = 14;
+    var taken = flow_assemble_once(id, path);
+    if taken || !now.flow_pressure { return taken; }
+    // Then a block after each binding, and fewer registers for variables,
+    // until the blocks' values fit beside them.
+    let split = now.flow_split;
+    now.flow_split = true;
+    var budget = 14;
+    while !taken && now.flow_pressure && budget >= 4 {
+        now.flow_pressure = false; now.flow_budget = budget;
+        taken = flow_assemble_once(id, path);
+        budget = budget - 2;
+    }
+    now.flow_split = split; now.flow_budget = 14;
+    return taken;
+}
+fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let lowered = flow_function(id);
     if !lowered { return false; }
     flow_constants();
@@ -1541,7 +1871,7 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     let colored = flow_color(cl);
     if !colored { return false; }
     while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
-    now.asm_cl = cl; now.flow_mode = true; now.flow_pushed = 0;
+    now.asm_cl = cl; now.flow_mode = true; now.flow_pushed = 0; now.flow_frame = 0; now.flow_out = 0;
     let entry = now.flow_blocks;
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
@@ -1609,9 +1939,10 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
-    now.flow_setcc = 0; now.flow_branches = 0; now.flow_cmovs = 0;
+    now.flow_setcc = 0; now.flow_branches = 0; now.flow_cmovs = 0; now.flow_panics = 0;
     let measured = flow_dry_run(entry);
     if !measured { now.flow_mode = false; return false; }
+    let panics = now.flow_panics;
     // The eligibility rule's second part: a function that keeps two or more
     // comparisons as values (setcc) stays in C. The C compilers combine such
     // booleans in byte registers (setl cl; setl al; and al, cl), which this
@@ -1631,7 +1962,23 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // functions timed slower than clang's or GCC's code, and none of the
     // 202 with one cmov or none (README).
     if now.flow_cmovs >= 3 && !now.flow_all { now.flow_mode = false; return false; }
+    // And B2.2's: a function that calls a goose function its C version would
+    // inline, or the runtime (a signed / or %), stays in C: the C compilers
+    // inline a static callee that is small or called once, and a call from
+    // assembly cannot be inlined. A call to a function that can call this
+    // one back (recursion) is a call in the C too. (README.)
+    let kept = flow_calls_kept(id);
+    if !now.flow_all && !kept { now.flow_mode = false; return false; }
+    // And a division by a constant other than a power of two stays in C: the
+    // C compilers multiply by its reciprocal, a few cycles, where div takes
+    // some 26 (README).
+    if !now.flow_all && flow_divides_by_constant() { now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
+    // The frame: the slots of the variables in memory and the stack
+    // arguments of the calls, rsp 16-byte aligned at each call.
+    now.flow_out = if now.flow_max_args > 6 { now.flow_max_args - 6 } else { 0 };
+    now.flow_frame = 8 * (now.flow_slots + now.flow_out);
+    if now.flow_calls > 0 && (8 + 8 * pushed_count() + now.flow_frame) % 16 != 0 { now.flow_frame = now.flow_frame + 8; }
     // The file.
     let start = ctx.asm_text.len;
     let spec = ctx.specializations[id];
@@ -1641,13 +1988,26 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     var comma = false;
     for v in now.flow_vars..ctx.ir_vars.len {
         let x = ctx.ir_vars[v];
-        if x.parameter < 0 { continue; }
+        if x.parameter < 0 || v == now.flow_base_var { continue; }
         if comma { format(ctx.asm_text, ", "); } comma = true;
         format(ctx.asm_text, if x.boolean { "bool" } else { type_name(x.bits, x.signed) });
     }
     format(ctx.asm_text, ") -> ", if now.flow_result_boolean { "bool" } else { type_name(now.flow_result_bits, now.flow_result_signed) }, ", line ", token.line, ", specialization ", id, "\n");
-    format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
+    format(ctx.asm_text, "section .text\nglobal ", name, "\n");
+    // The functions it calls, but itself.
+    var called: i64[>..<] = [];
+    for k in now.flow_order..ctx.flow_order.len {
+        let t = ctx.ir_values[ctx.ir_blocks[ctx.flow_order[k]].slast];
+        if t.op != IR_CALL || t.index == id { continue; }
+        var seen = false;
+        for c in called { if c == t.index { seen = true; } }
+        if !seen { called.push(t.index); }
+    }
+    if panics > 0 { called.push(-1 - HELPER_DIVISION_BY_ZERO); }
+    for c in called { format(ctx.asm_text, "extern ", if c >= 0 { save_text(str("gg_function_", c)) } else { helper_name(-1 - c) }, "\n"); }
+    format(ctx.asm_text, name, ":\n");
     for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
+    if now.flow_frame > 0 { x86("sub", str("rsp, ", now.flow_frame)); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     entry_moves();
     now.flow_falls = true;
@@ -1664,13 +2024,26 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
     }
-    if now.flow_pushed != 0 {
+    if has_epilogue() {
         format(ctx.asm_text, ".Lret:\n");
+        if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
         for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
         x86("ret", "");
     }
+    // The panic path of a zero divisor: the runtime's gg_fail with its
+    // message, from a 16-byte aligned stack; it does not return.
+    if panics > 0 {
+        format(ctx.asm_text, ".Lpanic:\n");
+        if (8 + 8 * pushed_count() + now.flow_frame) % 16 != 0 { x86("sub", "rsp, 8"); }
+        x86("call", helper_name(HELPER_DIVISION_BY_ZERO));
+    }
     now.flow_mode = false; now.asm_cl = false;
     if !ok { return false; }
+    // The callees that stay in C are defined with external linkage, and the
+    // runtime's helpers the code calls are defined beside the runtime.
+    for c in ctx.flow_callees { ctx.specializations[c].called_from_assembly = true; }
+    now.asm_helpers |= now.flow_helpers;
+    if panics > 0 { now.asm_helpers |= 1 << HELPER_DIVISION_BY_ZERO; }
     if !write_file(path, ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
     return true;
 }

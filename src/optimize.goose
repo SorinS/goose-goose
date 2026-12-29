@@ -38,7 +38,8 @@ fn numbered(v: IrValue) -> ValueId {
     if v.b.past > 0 && ctx.ir_values[the_value(v.b)].depth > depth { depth = ctx.ir_values[the_value(v.b)].depth; }
     if v.c.past > 0 && ctx.ir_values[the_value(v.c)].depth > depth { depth = ctx.ir_values[the_value(v.c)].depth; }
     var cost = if v.op == IR_MUL { 3 } else { 1 };
-    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET { cost = 0; }
+    if v.op == IR_UDIV || v.op == IR_UMOD { cost = 20; }
+    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD { cost = 0; }
     if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
     var w = v;
     w.depth = depth + cost;
@@ -99,6 +100,22 @@ recursive fn counted(v: ValueId, bits: i64) -> ValueId {
 recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second: MaybeValue) -> ValueId {
     if is_compare(op) { return comparison(op, first, the_value(second)); }
     let x = ctx.ir_values[first];
+    // Unsigned / and %: of constants folded, by 1 the dividend or 0; a zero
+    // divisor is left, to panic where the C does.
+    if op == IR_UDIV || op == IR_UMOD {
+        let y = ctx.ir_values[the_value(second)];
+        let m = width_mask(bits);
+        if y.op == IR_CONST && y.constant & m != 0 {
+            let d = y.constant & m;
+            if x.op == IR_CONST { return constant(bits, signed, if op == IR_UDIV { (x.constant & m) / d } else { (x.constant & m) % d }); }
+            // By a power of two: a shift, or a mask, as the C compilers write it.
+            if d & (d - 1) == 0 {
+                if op == IR_UDIV { return operation(IR_SHR, bits, signed, first, some_value(count_constant(log2(d)))); }
+                return operation(IR_AND, bits, signed, first, some_value(constant(bits, signed, d - 1)));
+            }
+        }
+        return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: second });
+    }
     if op == IR_NEG || op == IR_NOT {
         if x.op == IR_CONST { return constant(bits, signed, folded(op, bits, signed, x.constant, 0)); }
         if x.op == op && x.bits == bits && x.signed == signed { return the_value(x.a); }
@@ -960,6 +977,9 @@ fn decomposed(x: ValueId, c: u64, bits: i64, signed: bool) -> MaybeValue {
 // would gather its parts into a product again.
 recursive fn placed(v: ValueId, order: i64) -> ValueId {
     let x = ctx.ir_values[v];
+    // A variable in memory is loaded again for each reader, just before it,
+    // rather than held in a register from its first reader to its last.
+    if x.op == IR_LOAD { return ir_value(IrValue { op: IR_LOAD, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index }); }
     if x.map.past > 0 { return the_value(x.map); }
     var y = x;
     var second_first = order == 2;
@@ -1036,8 +1056,10 @@ fn copied_leaves(first: i64, last: i64) {
     while i <= last {
         let x = ctx.ir_values[i];
         ctx.ir_values[i].map = MaybeValue {};
-        if x.op == IR_PARAM || x.op == IR_GET {
-            let n = ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index });
+        if x.op == IR_PARAM || x.op == IR_GET || x.op == IR_RESULT {
+            // A variable that lives in memory is loaded where it is read.
+            let op = if x.op == IR_GET && in_memory(now.flow_vars + x.index) { IR_LOAD } else { x.op };
+            let n = ir_value(IrValue { op: op, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index });
             ctx.ir_values[i].map = some_value(n);
         }
         i++;
@@ -1071,6 +1093,8 @@ fn optimize_block(b: i64) -> ValueId {
     while i >= first {
         let x = ctx.ir_values[i];
         if x.op == IR_KEEP && blk.live_out & flow_bit(now.flow_vars + x.index) != 0 { ctx.ir_values[i].uses = 1; }
+        // A call's arguments and a division that may panic are roots too.
+        if x.op == IR_ARG || x.op == IR_EFFECT { ctx.ir_values[i].uses = 1; }
         if ctx.ir_values[i].uses > 0 {
             for operand in [x.a, x.b, x.c] {
                 if operand.past == 0 { continue; }
@@ -1085,7 +1109,7 @@ fn optimize_block(b: i64) -> ValueId {
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.uses > 0 && x.op != IR_PARAM && x.op != IR_GET && x.op != IR_KEEP && !inside_chain(i as ValueId) { rebuilt(i as ValueId); }
+        if x.uses > 0 && x.op != IR_PARAM && x.op != IR_GET && x.op != IR_KEEP && x.op != IR_ARG && x.op != IR_EFFECT && x.op != IR_RESULT && !inside_chain(i as ValueId) { rebuilt(i as ValueId); }
         i++;
     }
     // The roots: the values first, then the roots after them.
@@ -1094,6 +1118,7 @@ fn optimize_block(b: i64) -> ValueId {
     while i < last {
         let x = ctx.ir_values[i];
         if x.op == IR_KEEP && x.uses > 0 { rebuilt(the_value(x.a)); kept |= flow_bit(now.flow_vars + x.index); }
+        if x.op == IR_ARG || x.op == IR_EFFECT { rebuilt(the_value(x.a)); }
         i++;
     }
     let t = ctx.ir_values[last];
@@ -1102,17 +1127,18 @@ fn optimize_block(b: i64) -> ValueId {
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP && x.uses > 0 { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(rebuilt(the_value(x.a))), boolean: x.boolean, index: x.index }); }
+        if (x.op == IR_KEEP && x.uses > 0) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(rebuilt(the_value(x.a))), boolean: x.boolean, index: x.index }); }
         i++;
     }
     for k in 0..(ctx.ir_vars.len - now.flow_vars) {
         let bit = (1 as u64) << k;
-        if blk.live_out & bit != 0 && kept & bit == 0 {
+        // A variable in memory that the block leaves as it was stays there.
+        if blk.live_out & bit != 0 && kept & bit == 0 && !in_memory(now.flow_vars + k) {
             let v = ctx.ir_vars[now.flow_vars + k];
             ir_value(IrValue { op: IR_KEEP, bits: v.bits, signed: v.signed, a: some_value(block_leaf(k)), boolean: v.boolean, index: k });
         }
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta });
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, boolean: t.boolean, index: t.index });
 }
 // The simplified values of a block, first..last, copied after them in the
 // order its roots read them, as `scheduled` orders a function's: the leaves
@@ -1126,7 +1152,12 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
     while i < last {
         let k = if reverse { last - 1 - (i - first) } else { i };
         let x = ctx.ir_values[k];
-        if x.op == IR_KEEP { placed(the_value(x.a), order); }
+        if x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT {
+            let v = placed(the_value(x.a), order);
+            // A variable in memory is stored as soon as its value is there,
+            // which frees its register.
+            if x.op == IR_KEEP && in_memory(now.flow_vars + x.index) { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(v), boolean: x.boolean, index: x.index }); }
+        }
         i++;
     }
     let t = ctx.ir_values[last];
@@ -1135,8 +1166,9 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index }); }
+        let memory = x.op == IR_KEEP && in_memory(now.flow_vars + x.index);
+        if (x.op == IR_KEEP && !memory) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index }); }
         i++;
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta });
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, boolean: t.boolean, index: t.index });
 }

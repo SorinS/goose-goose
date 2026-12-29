@@ -535,7 +535,9 @@ recursive fn returned_local(part: MaybeNode, spec: SpecId) -> Returned {
 }
 fn c_signature(id: SpecId) {
     let spec = ctx.specializations[id]; let result = the_type(spec.result);
-    emit(str(if spec.assembly { "extern " } else { "static " }, if ctx.types[result].size_class > 0 { "void" } else { c_type(result) }, " gg_function_", id, "("));
+    // In assembly: declared extern. Called from assembly: defined with
+    // external linkage, so that the assembly's call reaches it.
+    emit(str(if spec.assembly { "extern " } else if spec.called_from_assembly { "" } else { "static " }, if ctx.types[result].size_class > 0 { "void" } else { c_type(result) }, " gg_function_", id, "("));
     var e = ctx.nodes[spec.parameters].first.past; var comma = false;
     while e > 0 {
         let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol);
@@ -627,6 +629,11 @@ fn emit_function(id: SpecId) {
 fn generate_c() {
     prepare_emission();
     ctx.c_final.append(runtime_source()); ctx.c_final.push('\n');
+    // The runtime's helpers the assembly calls, with external linkage: the
+    // same functions the C calls, and the panic of a zero divisor.
+    if now.asm_helpers & (1 << HELPER_DIV) != 0 { ctx.c_final.append("int64_t gg_asm_div(int64_t a, int64_t b) { return gg_div(a, b); }\n"); }
+    if now.asm_helpers & (1 << HELPER_MOD) != 0 { ctx.c_final.append("int64_t gg_asm_mod(int64_t a, int64_t b) { return gg_mod(a, b); }\n"); }
+    if now.asm_helpers & (1 << HELPER_DIVISION_BY_ZERO) != 0 { ctx.c_final.append("void gg_asm_division_by_zero(void) { gg_fail(\"division by zero\"); }\n"); }
     let type_start = ctx.c_output.len;
     for t, i in ctx.types { emit_type(i as TypeId); }
     c_format_helpers(); c_frames(); ctx.c_final.append(ctx.c_output[type_start..]);
