@@ -9,7 +9,7 @@
 // asm: get8 get_i8 get16 get_i16 get32 get_i32 get64 get_i64 get_bool
 // asm: put8 put_i16 put32 put64 put_bool bump32 bump_i8 add_into xor_pair
 // asm: first_last swap sum4 low_index mixed_sum length inner_get inner_put
-// asm: mix
+// asm: wide_i32 put_const mix
 
 struct Box { tag: u8, words: u32[4], n: i16 }
 
@@ -39,6 +39,8 @@ fn mixed_sum(a: i8[16]&, b: u16[8]&, i: i64) -> i64 { return (a[i] as i64) + (b[
 fn length(a: u32[16]&) -> i64 { return a.len; }
 fn inner_get(b: Box&, i: u32) -> u32 { return b.words[i] + (b.n as! u32) + (b.tag as u32); }
 fn inner_put(b: Box&, i: i64, v: u32) { b.words[i] = v; b.n = b.n - 1; b.tag = 7; }
+fn wide_i32(a: i32[16]&, i: i64) -> i64 { return (a[i] as i64) * 3; }
+fn put_const(a: u32[16]&, i: i64) { a[i] = 0xdeadbeef; }
 
 fn mix(h: u64, v: u64) -> u64 { return (h ^ v) * 0x100000001b3; }
 
@@ -81,6 +83,7 @@ fn main() {
             h = mix(h, inner_get(bx, k as! u32) as u64); inner_put(bx, k, (h >> 7) as! u32);
         }
         swap(b32, k, (k * 5) % 16);
+        h = mix(h, wide_i32(bi32, k) as! u64); if i % 4 == 0 { put_const(b32, k); }
     }
     h = mix(h, first_last(b32) as u64); h = mix(h, sum4(b16) as u64); h = mix(h, length(b32) as! u64);
     for i in 0..16 { h = mix(h, b8[i] as u64); h = mix(h, b32[i] as u64); h = mix(h, bi8[i] as! u64); }
