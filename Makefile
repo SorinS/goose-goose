@@ -9,7 +9,8 @@
 # goose.git's test/) through stage 1 against tests/goosetests.baseline
 # (tests/goosetests.go). `make cryptotests` runs every file of goose-crypto
 # (GOOSE_CRYPTO, its checkout) through stage 1, layer by layer, against
-# tests/cryptotests.baseline (tests/cryptotests.go).
+# tests/cryptotests.baseline (tests/cryptotests.go). `make frontend` runs
+# the front end's tests, tests/f1, through goose run and stage 1's C.
 # `make bench` times each function in assembly against its C version, and
 # fails if one is slower beyond the noise; it also times the whole programs
 # both ways (tests/bench.go; BENCH_FLAGS, e.g. -cpu 3 or -report-only).
@@ -33,6 +34,10 @@ GO    ?= go
 COPT  ?= -O2
 GOOSE_TESTS ?= ../goose.git/test
 GOOSE_CRYPTO ?= ../goose-crypto.git
+# The standard library stage 1 reads for the tests: GOOSE_STDLIB, else the
+# host goose's, which goose names among the places it looked for a module
+# it cannot find.
+GOOSE_STDLIB ?= $(shell dir=$$(mktemp -d 2>/dev/null) && printf 'import goose_goose_probe;\nfn main() {}\n' > "$$dir/p.goose" && "$(GOOSE)" check "$$dir/p.goose" 2>&1 | sed -n 's|^ *\(.*\)/goose_goose_probe\.goose$$|\1|p' | tail -n 1; rm -rf "$$dir")
 NASM  ?= nasm
 GOOSE_ASM_VERSION ?= v0.4.0
 GOOSE_ASM_GIT ?= https://github.com/SorinS/goose-asm.git
@@ -77,7 +82,7 @@ ASM_FLAGS ?= -f elf64 -g -F dwarf
 endif
 ASM_ARGS := -as "$(ASSEMBLER)" -asflags "$(ASM_FLAGS)"
 
-.PHONY: all stage1 goose-asm bootstrap difftest goosetests cryptotests bench clean
+.PHONY: all stage1 goose-asm bootstrap difftest frontend goosetests cryptotests bench clean
 
 all: stage1
 
@@ -114,11 +119,14 @@ bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 difftest: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)" tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose tests/b3/*.goose tests/b4/*.goose tests/b5/*.goose
 
+frontend: $(BUILD)/stage1
+	GOOSE_STDLIB="$(GOOSE_STDLIB)" $(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" -asm none tests/f1/*.goose
+
 goosetests: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)"
 
 cryptotests: $(BUILD)/stage1
-	$(GO) run tests/cryptotests.go -crypto "$(GOOSE_CRYPTO)" -gg $(BUILD)/stage1 -goose "$(GOOSE)" -cc "$(CC)"
+	$(GO) run tests/cryptotests.go -crypto "$(GOOSE_CRYPTO)" -gg $(BUILD)/stage1 -goose "$(GOOSE)" -cc "$(CC)" -stdlib "$(GOOSE_STDLIB)"
 
 bench: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/bench.go -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "$(GG_LINES)" $(BENCH_FLAGS) $(BENCH_PROGRAMS)

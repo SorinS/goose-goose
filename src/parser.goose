@@ -295,10 +295,10 @@ recursive fn primary(constructs: bool) -> NodeId {
         if ctx.tokens[t].text == "break" { tag = N_BREAK; }
         if ctx.tokens[t].text == "continue" { tag = N_CONTINUE; }
         let n = node(tag, t);
-        if tag != N_CONTINUE && !at(";") && !at("}") && !at("from") {
+        if tag != N_CONTINUE && !at(";") && !at("}") && !long_distance() {
             loop { child(n, expression(0, true, false)); if !take(",") { break; } }
         }
-        if tag == N_RETURN && take("from") { ctx.nodes[n].a = some_node(name_node(N_NAME)); }
+        if tag == N_RETURN && long_distance() { now.cursor++; ctx.nodes[n].a = some_node(name_node(N_NAME)); }
         return n;
     }
     if take("match") {
@@ -363,6 +363,15 @@ recursive fn function_value() -> NodeId {
     }
     ctx.nodes[n].b = some_node(block_contents(ctx.nodes[n].token));
     return n;
+}
+// `from` is not reserved: `return e from f` is the long-distance return
+// only where a function's name follows it (`return from.bits` is not).
+fn long_distance() -> bool {
+    if !at("from") { return false; }
+    let next = now.cursor as i64 + 1;
+    if next >= now.parse_limit { return false; }
+    let t = ctx.tokens[next];
+    return t.text == "::" || (t.kind == TK_NAME && !reserved(t.text));
 }
 fn assignment_op(s: const u8[:]) -> bool {
     for op in ["=", ".=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--"] { if s == op { return true; } }
