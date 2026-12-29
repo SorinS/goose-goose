@@ -100,6 +100,8 @@ struct IrVariable {
     facts: RegisterBits = RegisterBits {},
     seen: RegisterBits = RegisterBits {},
     defined: bool = false,
+    leaf: MaybeValue = MaybeValue {},
+    written: bool = false,
 }
 // A loop or block being lowered: where `continue` goes (-1 for a block,
 // which it passes through) and where `break` goes.
@@ -136,7 +138,7 @@ fn flow_open() -> bool { return now.flow_block >= 0; }
 fn flow_start(b: i64) {
     ctx.ir_blocks[b].first = ctx.ir_values.len;
     now.flow_block = b;
-    for v in now.flow_vars..ctx.ir_vars.len { ctx.ir_vars[v].current = MaybeValue {}; ctx.ir_vars[v].dirty = false; }
+    for v in now.flow_vars..ctx.ir_vars.len { ctx.ir_vars[v].current = MaybeValue {}; ctx.ir_vars[v].dirty = false; ctx.ir_vars[v].leaf = MaybeValue {}; }
 }
 // Ends the open block with its results and the terminator `op` (IR_JUMP to
 // target, IR_BRANCH on a to target or other, IR_RETURN of a).
@@ -201,8 +203,10 @@ fn flow_is_assigned(symbol: SymbolId) -> bool {
 fn flow_read(v: i64) -> ValueId {
     let x = ctx.ir_vars[v];
     if x.current.past > 0 { return the_value(x.current); }
+    if x.leaf.past > 0 { ctx.ir_vars[v].current = x.leaf; return the_value(x.leaf); }
     let g = ir_value(IrValue { op: IR_GET, bits: x.bits, signed: x.signed, boolean: x.boolean, index: v - now.flow_vars });
     ctx.ir_vars[v].current = some_value(g);
+    ctx.ir_vars[v].leaf = some_value(g);
     return g;
 }
 fn flow_write(v: i64, value: ValueId) {
@@ -211,6 +215,7 @@ fn flow_write(v: i64, value: ValueId) {
     if !x.boolean { w = ir_convert_to(value, x.bits, x.signed); }
     ctx.ir_vars[v].current = some_value(w);
     ctx.ir_vars[v].dirty = true;
+    ctx.ir_vars[v].written = true;
 }
 // A value converted to a width and signedness, as ir_convert does to a type.
 recursive fn ir_convert_to(v: ValueId, bits: i64, signed: bool) -> ValueId {
@@ -520,24 +525,32 @@ fn flow_assign_select(n: NodeId) -> bool {
     // assigns is its value after the arm.
     let count = ctx.ir_vars.len;
     var before = ctx.flow_arm.len;
-    for v in now.flow_vars..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].dirty }); }
+    for v in now.flow_vars..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].dirty }); ctx.ir_vars[v].written = false; }
     let ran = flow_arm_run(x.b);
     if !ran { flow_fail(); return true; }
+    // What the then arm assigned, and the variables as they were for the
+    // else arm (what an arm only read stays read).
     let then_mark = ctx.flow_arm.len;
-    for v in now.flow_vars..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].dirty }); }
-    for v in now.flow_vars..count { ctx.ir_vars[v].current = ctx.flow_arm[before + v - now.flow_vars].current; ctx.ir_vars[v].dirty = ctx.flow_arm[before + v - now.flow_vars].dirty; }
+    for v in now.flow_vars..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].written }); }
+    for v in now.flow_vars..count {
+        if ctx.ir_vars[v].written {
+            ctx.ir_vars[v].current = ctx.flow_arm[before + v - now.flow_vars].current;
+            ctx.ir_vars[v].dirty = ctx.flow_arm[before + v - now.flow_vars].dirty;
+        }
+        ctx.ir_vars[v].written = false;
+    }
     if x.c.past > 0 {
         let ran_else = flow_arm_run(x.c);
         if !ran_else { flow_fail(); return true; }
     }
     for v in now.flow_vars..count {
         let k = v - now.flow_vars;
+        let then_wrote = ctx.flow_arm[then_mark + k].dirty;
+        let else_wrote = ctx.ir_vars[v].written;
+        if !then_wrote && !else_wrote { continue; }
         let old = ctx.flow_arm[before + k].current;
-        let t = ctx.flow_arm[then_mark + k].current;
-        let e = ctx.ir_vars[v].current;
-        if t.past == old.past && e.past == old.past { continue; }
-        let tv = if t.past > 0 { the_value(t) } else { flow_read_at(v, old) };
-        let ev = if e.past > 0 { the_value(e) } else { flow_read_at(v, old) };
+        let ev = if else_wrote { the_value(ctx.ir_vars[v].current) } else { flow_read_at(v, old) };
+        let tv = if then_wrote { the_value(ctx.flow_arm[then_mark + k].current) } else { flow_read_at(v, old) };
         ctx.ir_vars[v].current = old;
         ctx.ir_vars[v].dirty = ctx.flow_arm[before + k].dirty;
         flow_write(v, flow_select(the_value(c), tv, ev));
@@ -1094,6 +1107,52 @@ fn flow_analyze() {
             if k.other >= 0 { out |= ctx.ir_blocks[k.other].live_in; }
             let into = k.uses | (out & ~k.defs);
             if into != k.live_in || out != k.live_out { changed = true; ctx.ir_blocks[b].live_in = into; ctx.ir_blocks[b].live_out = out; }
+        }
+    }
+}
+// The layout again, after branches became jumps: the blocks still reached,
+// in the order they were.
+fn flow_relayout() {
+    let first = now.flow_blocks; let limit = ctx.ir_blocks.len;
+    let old = now.flow_order; let end = ctx.flow_order.len;
+    for b in first..limit { ctx.ir_blocks[b].reached = false; }
+    flow_reach(first);
+    now.flow_order = ctx.flow_order.len;
+    for k in old..end { if ctx.ir_blocks[ctx.flow_order[k]].reached { ctx.flow_order.push(ctx.flow_order[k]); } }
+    for k in now.flow_order..ctx.flow_order.len { ctx.ir_blocks[ctx.flow_order[k]].place = k - now.flow_order; }
+}
+// A variable every definition of which is the same constant, and which no
+// argument defines, is that constant wherever it is read: its reads become
+// the constant.
+fn flow_constants() {
+    let count = ctx.ir_vars.len - now.flow_vars;
+    for k in 0..count {
+        let v = now.flow_vars + k;
+        if ctx.ir_vars[v].parameter >= 0 { continue; }
+        var seen = false; var same = true; var c = 0 as u64;
+        for b in now.flow_blocks..ctx.ir_blocks.len {
+            let blk = ctx.ir_blocks[b];
+            if blk.first < 0 { continue; }
+            var i = blk.first;
+            while i < blk.last {
+                let x = ctx.ir_values[i];
+                if x.op == IR_KEEP && x.index == k {
+                    let y = ctx.ir_values[the_value(x.a)];
+                    if y.op != IR_CONST || (seen && y.constant != c) { same = false; }
+                    seen = true; c = y.constant;
+                }
+                i++;
+            }
+        }
+        if !seen || !same { continue; }
+        for b in now.flow_blocks..ctx.ir_blocks.len {
+            let blk = ctx.ir_blocks[b];
+            if blk.first < 0 { continue; }
+            var i = blk.first;
+            while i < blk.last {
+                if ctx.ir_values[i].op == IR_GET && ctx.ir_values[i].index == k { ctx.ir_values[i].op = IR_CONST; ctx.ir_values[i].constant = c; }
+                i++;
+            }
         }
     }
 }

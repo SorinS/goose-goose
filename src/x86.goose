@@ -1462,6 +1462,7 @@ fn flow_dry_run(entry: i64) -> bool {
 fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     let lowered = flow_function(id);
     if !lowered { return false; }
+    flow_constants();
     flow_analyze();
     let cl = flow_needs_cl();
     let colored = flow_color(cl);
@@ -1474,6 +1475,21 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
         let r = optimize_block(b);
         ctx.ir_blocks[b].sfirst = now.opt_first; ctx.ir_blocks[b].slast = r;
     }
+    // A branch whose condition the optimizer folded is a jump, and what only
+    // its other edge reached is dropped from the layout.
+    var folded = false;
+    for k in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[k];
+        let t = ctx.ir_values[ctx.ir_blocks[b].slast];
+        if t.op == IR_BRANCH && ctx.ir_values[the_value(t.a)].op == IR_CONST {
+            if ctx.ir_values[the_value(t.a)].constant == 0 { ctx.ir_blocks[b].target = ctx.ir_blocks[b].other; }
+            ctx.ir_blocks[b].other = -1;
+            ctx.ir_values[ctx.ir_blocks[b].slast].op = IR_JUMP;
+            ctx.ir_values[ctx.ir_blocks[b].slast].a = MaybeValue {};
+            folded = true;
+        }
+    }
+    if folded { flow_relayout(); }
     // What each variable's register holds at the start of a block it comes
     // into: assumed of all at first, then weakened to what the code chosen
     // leaves at each block's end (and the arguments as they arrive), until
