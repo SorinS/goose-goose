@@ -274,6 +274,8 @@ var calleeSaved = map[string][]string{
 	"r13": {"r13", "r13d", "r13w", "r13b"},
 	"r14": {"r14", "r14d", "r14w", "r14b"},
 	"r15": {"r15", "r15d", "r15w", "r15b"},
+	// B2.4: where more variables are live than fourteen registers hold.
+	"rbp": {"rbp", "ebp", "bp", "bpl"},
 }
 var calleeSavedOf = map[string]string{}
 

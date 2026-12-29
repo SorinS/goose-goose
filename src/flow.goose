@@ -2042,26 +2042,45 @@ fn flow_color(cl: bool) -> bool {
         for w in 8 { live += popcount(ctx.ir_blocks[b].live_in.w[w] | ctx.ir_blocks[b].live_out.w[w]); }
         if live > 14 { crowded = true; }
     }
+    now.flow_rbp = crowded;
     if crowded {
         var weight: i64[>..<] = [];
-        for q in 0..count { weight.push(0); }
+        var late: i64[>..<] = [];
+        var seen: bool[>..<] = [];
+        for q in 0..count { weight.push(0); late.push(0); seen.push(false); }
         for b in now.flow_blocks..ctx.ir_blocks.len {
             let blk = ctx.ir_blocks[b];
             if !blk.reached { continue; }
             var scale = 1;
             for d in blk.depth { if d < 3 { scale = scale * 8; } }
+            for q in 0..count { seen[q] = false; }
             var i = blk.first;
             while i <= blk.last {
                 let x = ctx.ir_values[i];
                 if x.op == IR_GET || x.op == IR_KEEP { weight[x.index] += scale; }
+                // How far into the block the first operation that reads a
+                // variable's value at the start comes.
+                if x.op != IR_KEEP && x.op != IR_GET {
+                    for o in [x.a, x.b, x.c] {
+                        if o.past == 0 { continue; }
+                        let g = ctx.ir_values[the_value(o)];
+                        if g.op == IR_GET && the_value(o) >= blk.first && !seen[g.index] { seen[g.index] = true; late[g.index] += (i - blk.first) * scale; }
+                    }
+                }
                 i++;
             }
         }
-        // Insertion sort, heaviest first, ties in their own order.
+        // Insertion sort, heaviest first; of variables alike, the one whose
+        // value each block reads soonest first, so that one read later in
+        // its blocks takes a slot, its load issued before it is needed
+        // (ChaCha20's block: a quarter round's c, read after d is computed,
+        // as clang spills x8 and x10, where x15, its d, read by the quarter
+        // round just after the one that stores it, put the store and the
+        // load on the round's longest path).
         var p = 1;
         while p < count {
             var q = p;
-            while q > 0 && weight[order[q - 1]] < weight[order[q]] { let t = order[q]; order[q] = order[q - 1]; order[q - 1] = t; q--; }
+            while q > 0 && (weight[order[q - 1]] < weight[order[q]] || (weight[order[q - 1]] == weight[order[q]] && late[order[q - 1]] > late[order[q]])) { let t = order[q]; order[q] = order[q - 1]; order[q - 1] = t; q--; }
             p++;
         }
     }
@@ -2122,20 +2141,20 @@ fn flow_color(cl: bool) -> bool {
             }
             if pick < 0 && x.returned && blocked & (1 << RAX) == 0 { pick = RAX; }
             if pick < 0 {
-                for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15] {
-                    if prefer & (1 << r) != 0 && blocked & (1 << r) == 0 && pick < 0 { pick = r; }
+                for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15, RBP] {
+                    if (r != RBP || crowded) && prefer & (1 << r) != 0 && blocked & (1 << r) == 0 && pick < 0 { pick = r; }
                 }
             }
             if pick < 0 {
-                for r in [RDX, RSI, RDI, R8, R9, R10, R11, RCX, RAX, RBX, R12, R13, R14, R15] {
-                    if blocked & (1 << r) == 0 { pick = r; break; }
+                for r in [RDX, RSI, RDI, R8, R9, R10, R11, RCX, RAX, RBX, R12, R13, R14, R15, RBP] {
+                    if (r != RBP || crowded) && blocked & (1 << r) == 0 { pick = r; break; }
                 }
             }
             // Fewer registers for the variables where a block's values did not
             // fit beside them (flow_assemble's retries): a variable that would
             // take more than `flow_budget` registers among those live with it
             // goes to memory.
-            if pick >= 0 && now.flow_budget < 14 {
+            if pick >= 0 && now.flow_budget < 14 + (if crowded { 1 } else { 0 }) {
                 var n = 0;
                 for r in 16 { if taken & (1 << r) != 0 { n++; } }
                 if n >= now.flow_budget { pick = -1; }

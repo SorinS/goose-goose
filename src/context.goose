@@ -256,5 +256,6 @@ struct Progress {
     flow_split_inline: bool = false,
     opt_share_loads: bool = false,
     flow_tail_block: i64 = -1,
+    flow_rbp: bool = false,
 }
 var now = Progress {};

@@ -43,6 +43,12 @@ const R13 = 13;
 const R14 = 14;
 const R15 = 15;
 const RSP = 4;
+// B2.4: rbp, which a function pushes and takes as a sixth register the callee
+// saves only where more of its variables are live at once than the other
+// fourteen registers hold (flow_color's `crowded`: ChaCha20's block, its
+// sixteen words, as clang and GCC take it); elsewhere it stays the frame
+// pointer.
+const RBP = 5;
 
 // What is known of a register's bits: those from zero_from up are zero,
 // those from zero32_from to 31 are zero (of those above, nothing), those
@@ -629,7 +635,7 @@ fn free_register(i: i64) -> i64 {
     }
     // A function with control flow may push and use those the callee saves.
     if now.flow_mode {
-        for r in [RBX, R12, R13, R14, R15] { if register_free(r, i) { now.flow_used |= 1 << r; return r; } }
+        for r in [RBX, R12, R13, R14, R15, RBP] { if (r != RBP || now.flow_rbp) && register_free(r, i) { now.flow_used |= 1 << r; return r; } }
         now.flow_pressure = true;
     }
     now.asm_failed = true;
@@ -1751,7 +1757,7 @@ fn select_select(i: i64) {
 
 fn pushed_count() -> i64 {
     var n = 0;
-    for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { n++; } }
+    for r in [RBX, R12, R13, R14, R15, RBP] { if now.flow_pushed & (1 << r) != 0 { n++; } }
     return n;
 }
 // Whether the function has an epilogue: registers to pop or a frame.
@@ -2338,7 +2344,7 @@ fn call_exit(b: i64, first: i64, last: i64) {
     // returns to this function's caller (X86WP's wpS_jmpH).
     if tail_call(b, first, last) {
         if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
-        for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
+        for r in [RBP, R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
         x86("jmp", save_text(str("gg_function_", callee)));
         return;
     }
@@ -2390,7 +2396,7 @@ fn emit_moves(busy: i64) {
             var taken = busy;
             for m in ctx.flow_moves { if m.src >= 0 { taken |= 1 << m.src; } taken |= 1 << m.dst; }
             var scratch = -1;
-            for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15] { if taken & (1 << r) == 0 && scratch < 0 { scratch = r; } }
+            for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15, RBP] { if (r != RBP || now.flow_rbp) && taken & (1 << r) == 0 && scratch < 0 { scratch = r; } }
             if scratch < 0 { now.asm_failed = true; return; }
             now.flow_used |= 1 << scratch;
             var k = 0;
@@ -2820,7 +2826,7 @@ fn entry_moves() {
 // The callee-saved registers a function pushes, in the order it pushes them.
 fn callee_saved(mask: i64) -> i64 {
     var m = 0;
-    for r in [RBX, R12, R13, R14, R15] { if mask & (1 << r) != 0 { m |= 1 << r; } }
+    for r in [RBX, R12, R13, R14, R15, RBP] { if mask & (1 << r) != 0 { m |= 1 << r; } }
     return m;
 }
 // Each block's best of the variants, in dry runs: false where none fits.
@@ -2848,7 +2854,7 @@ fn flow_choose(entry: i64) -> bool {
     now.asm_dry = true;
     var saved = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { saved |= 1 << ctx.ir_vars[v].register; } }
-    for r in [RBX, R12, R13, R14, R15] { if saved & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
+    for r in [RBX, R12, R13, R14, R15, RBP] { if saved & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
     if now.flow_slots > 0 || now.flow_max_args > 6 || now.flow_area > 0 { x86("sub", "rsp, 8"); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     entry_moves();
@@ -3227,7 +3233,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     for c in called { format(ctx.asm_text, "extern ", if c >= 0 { save_text(str("gg_function_", c)) } else { helper_name(-1 - c) }, "\n"); }
     format(ctx.asm_text, name, ":\n");
     uop_cache_reset();
-    for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
+    for r in [RBX, R12, R13, R14, R15, RBP] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
     if now.flow_frame > 0 { x86("sub", str("rsp, ", now.flow_frame)); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     entry_moves();
@@ -3253,12 +3259,12 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         // end at a multiple of 16 bytes (ret_padding).
         var length = 1;
         if now.flow_frame > 0 { length += instruction_bytes("add", save_text(str("rsp, ", now.flow_frame))); }
-        for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { length += if r >= 8 { 2 } else { 1 }; } }
+        for r in [RBP, R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { length += if r >= 8 { 2 } else { 1 }; } }
         if (now.uop_offset + length) % 16 == 0 { uop_cache_count("nop", ""); format(ctx.asm_text, "\tnop\n"); }
         now.asm_epilogue = true;
         format(ctx.asm_text, ".Lret:\n");
         if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
-        for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
+        for r in [RBP, R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
         x86("ret", "");
         now.asm_epilogue = false;
     }
