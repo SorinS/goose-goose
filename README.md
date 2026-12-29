@@ -49,8 +49,8 @@ absolute), written bare where it has no blank, quote, backquote or `%`
 and in quotes otherwise; `--line-prefix=OLD=NEW` makes an OLD at its start
 NEW. Files kept elsewhere, as goose-lean keeps them, are to be generated
 from a relative path or with `--line-prefix`, so that they carry no local
-path. `--lines` is off by default, since only Graken's branch nasm-line
-reads `%line` so far, and without it the files are byte for byte what they
+path. `--lines` is off by default for now (Graken's reader takes `%line`
+since 572d501), and without it the files are byte for byte what they
 were; nasm and goose-asm both assemble the files with it to the same bytes
 as without (all 1,520 of the tests' with `--all`). difftest's form check
 (which checks each `%line`'s shape), bench and scripts/nasm-bytes-check.sh

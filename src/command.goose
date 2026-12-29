@@ -32,10 +32,10 @@ fn run_commands() {
     // (the per-function gate times it). --why: why each function the backend
     // does not take stays in C, on stderr. --lines: nasm's `%line N+0 file`
     // before each run of instructions from Goose line N (goose-asm's -g line
-    // tables then point at the Goose source); off by default, since Graken's
-    // NASM reader does not take %line yet. --line-prefix=OLD=NEW: a %line's
-    // file that starts with OLD starts with NEW instead (the path as given
-    // otherwise, so that files kept elsewhere carry no local path).
+    // tables then point at the Goose source); off by default for now
+    // (Graken's NASM reader takes %line since 572d501). --line-prefix=OLD=NEW:
+    // a %line's file that starts with OLD starts with NEW instead (the path
+    // as given otherwise, so that files kept elsewhere carry no local path).
     if arguments.len >= 7 && arguments[1] == "-o" && arguments[3] == "-s" {
         var ok = true;
         for k in 5..(arguments.len - 1) {
