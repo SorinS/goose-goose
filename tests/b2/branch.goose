@@ -3,15 +3,16 @@
 // guard, early returns from inside nested ifs, if values that become
 // selects (cmov) and if values too big for one, return chains of cheap
 // values (one select each, as clamp), a block left by break, values live
-// across the branches, and a value flipped where a bit is set (8, 32 and
-// 64 bits, the top bit too). main runs the 8-bit functions over every
+// across the branches, a value flipped where a bit is set (8, 32 and 64
+// bits, the top bit too), and equality tests whose other arm is the same
+// value where they hold. main runs the 8-bit functions over every
 // argument, the others over edges and random arguments, and prints a
 // checksum of each group.
 // asm: assign_one assign_both several else_if nested guarded early_nested
 // asm: sel_max sel_min sel_abs sel_sign sel_big chain3 chain_mixed
 // asm: block_break live_across both_arms_i8 bump_u16 diamond_i64 steps
 // asm: pick_u8 pick_i16 swap_if select_bool flip_flop mix b
-// asm: flip_u8 flip_i32 flip_u64
+// asm: flip_u8 flip_i32 flip_u64 same_zero differ_xor
 
 fn assign_one(a: u32, b: u32) -> u32 { var x = a; if a < b { x = b * 3; } return x + 1; }
 fn assign_both(a: i32, b: i32) -> i32 {
@@ -122,6 +123,8 @@ fn flip_flop(a: u64, b: u64) -> u64 {
 fn flip_u8(a: u8, b: u8) -> u8 { var x = a; if b & 0x80 != 0 { x ^= 0xff; } return x; }
 fn flip_i32(a: i32, b: u32) -> i32 { var x = a + 3; if b & 0x80000000 != 0 { x ^= -1; } return x; }
 fn flip_u64(a: u64, b: u64) -> u64 { var x = a; if b & 0x400 != 0 { x ^= 0xffffffffffffffff; } return x ^ (b >> 3); }
+fn same_zero(a: u64, b: u64) -> u64 { if a == b { return 0; } return a - b; }
+fn differ_xor(a: u32, b: u32) -> u32 { return if a != b { a ^ b } else { 0 }; }
 
 var seed: u64 = 0x3C6EF372FE94F82B;
 fn next_random() -> u64 {
@@ -167,6 +170,7 @@ fn main() {
             h = mix(h, live_across(e as! u32, f as! u32, (e ^ f) as! u32) as u64); h = mix(h, diamond_i64(e as! i64, f as! i64) as! u64);
             h = mix(h, steps(e as! u32) as u64); h = mix(h, swap_if(e as! u32, f as! u32) as u64); h = mix(h, b(select_bool(e as! u32, f as! u32)));
             h = mix(h, flip_flop(e, f)); h = mix(h, flip_i32(e as! i32, f as! u32) as! u64); h = mix(h, flip_u64(e, f));
+            h = mix(h, same_zero(e, f)); h = mix(h, differ_xor(e as! u32, f as! u32) as u64);
         }
     }
     for k in 0..20000 {
@@ -178,6 +182,7 @@ fn main() {
         h = mix(h, live_across(e as! u32, f as! u32, (e ^ f) as! u32) as u64); h = mix(h, diamond_i64(e as! i64, f as! i64) as! u64);
         h = mix(h, steps(e as! u32) as u64); h = mix(h, swap_if(e as! u32, f as! u32) as u64); h = mix(h, b(select_bool(e as! u32, f as! u32)));
         h = mix(h, flip_flop(e, f)); h = mix(h, flip_i32(e as! i32, f as! u32) as! u64); h = mix(h, flip_u64(e, f));
+        h = mix(h, same_zero(e, f)); h = mix(h, differ_xor(e as! u32, f as! u32) as u64);
     }
     print("wide ", h);
 }

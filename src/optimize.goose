@@ -607,6 +607,20 @@ fn selected_bit(c: ValueId, k: u64, bits: i64) -> MaybeValue {
     if k == 1 && boolean_value(c) && !is_compare(x.op) { return some_value(c); }
     return MaybeValue {};
 }
+// What value v is where comparison x of p and q (holding, or not, as holds
+// says) means p == q: the arm of a select whose comparison of p and q that
+// decides, 0 for p - q, q - p and p ^ q; v itself otherwise.
+recursive fn where_equal(v: ValueId, x: IrValue, holds: bool) -> MaybeValue {
+    let z = ctx.ir_values[v];
+    if z.op == IR_SELECT {
+        let d = decided(x, holds, the_value(z.c));
+        if d < 0 { return some_value(v); }
+        return where_equal(if d == 1 { the_value(z.a) } else { the_value(z.b) }, x, holds);
+    }
+    let same = (z.a.past == x.a.past && z.b.past == x.b.past) || (z.a.past == x.b.past && z.b.past == x.a.past);
+    if (z.op == IR_SUB || z.op == IR_XOR) && z.b.past > 0 && same { return some_value(constant(z.bits, z.signed, 0)); }
+    return some_value(v);
+}
 // c ? ones : 0 where c tests that bit j of z is set: the bit copied into
 // every bit, (z << (31 - j)) >> 31 arithmetic in 32 bits (63 in 64), two
 // instructions off the other arm's path, as clang and GCC write `if z & m
@@ -723,6 +737,22 @@ recursive fn selection(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
     if then_arm.op == IR_NOT && the_value(then_arm.a) == b {
         let mask = spread_bit(c, then_arm.bits);
         if mask.past > 0 { return operation(IR_XOR, then_arm.bits, then_arm.signed, b, some_value(converted_to(the_value(mask), then_arm.bits, then_arm.signed))); }
+    }
+    // p == q ? k : e, where e is k wherever p == q holds: e, a comparison
+    // and a cmov less, which neither C compiler sees (`if a == b { return
+    // 0; } if a < b { return b - a; } return a - b;`). Likewise p != q ?
+    // e : k.
+    if x.op == IR_EQ || x.op == IR_NE {
+        let k = if x.op == IR_EQ { a } else { b };
+        let e = if x.op == IR_EQ { b } else { a };
+        let kv = ctx.ir_values[k];
+        if kv.op == IR_CONST {
+            let w = where_equal(e, x, x.op == IR_EQ);
+            if w.past > 0 {
+                let wv = ctx.ir_values[the_value(w)];
+                if wv.op == IR_CONST && wv.bits == kv.bits && wv.signed == kv.signed && wv.constant == kv.constant { return e; }
+            }
+        }
     }
     // An arm that is a select on a comparison of the same operands, which
     // the condition decides: its arm.
