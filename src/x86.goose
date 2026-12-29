@@ -1307,12 +1307,12 @@ fn block_busy(first: i64, last: i64) -> i64 {
     return busy;
 }
 // A jump to block t from the end of block b, unless t follows b; where t
-// only returns a variable or a constant (and pushes nothing), the return
-// itself, as clang duplicates it.
+// only returns a variable or a constant, the return itself, as clang
+// duplicates it (a jump to the epilogue where the function pushes).
 fn emit_jump(b: i64, t: i64) {
     if flow_next(b) == t { return; }
     let k = ctx.ir_blocks[t];
-    if now.flow_pushed == 0 && k.sfirst >= 0 {
+    if k.sfirst >= 0 {
         let r = ctx.ir_values[k.slast];
         if r.op == IR_RETURN {
             let v = ctx.ir_values[the_value(r.a)];
@@ -1326,7 +1326,7 @@ fn emit_jump(b: i64, t: i64) {
                     if r.bits == 64 { if reg != RAX { x86("mov", str("rax, ", x86_register(reg, 64))); } }
                     else if reg != RAX || (r.bits == 32 && !zero_above(reg, 32, 64)) { x86("mov", str("eax, ", x86_register(reg, 32))); }
                 }
-                x86("ret", "");
+                if now.flow_pushed == 0 { x86("ret", ""); } else { x86("jmp", ".Lret"); }
                 return;
             }
         }
