@@ -193,5 +193,8 @@ struct Progress {
     flow_pressure: bool = false,
     flow_budget: i64 = 14,
     opt_apart: bool = false,
+    asm_last: i64 = 0,
+    asm_pair_value: i64 = -1,
+    asm_pair_register: i64 = -1,
 }
 var now = Progress {};

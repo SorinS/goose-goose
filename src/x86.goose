@@ -140,6 +140,7 @@ fn sign_above(r: i64, bits: i64, through: i64) -> bool {
 fn register_free(r: i64, i: i64) -> bool {
     if now.asm_scratch & (1 << r) != 0 { return false; }
     if r == now.asm_hoist_register && i <= now.asm_hoist_until { return false; }
+    if r == now.asm_pair_register && i <= now.asm_pair_value { return false; }
     var j = now.asm_first;
     while j < i {
         let x = ctx.ir_values[j];
@@ -152,6 +153,7 @@ fn register_free(r: i64, i: i64) -> bool {
 // write it: a constant loaded for i alone, or values read last at i.
 fn register_dies(r: i64, i: i64) -> bool {
     if r == now.asm_hoist_register && i < now.asm_hoist_until { return false; }
+    if r == now.asm_pair_register && i < now.asm_pair_value { return false; }
     var j = now.asm_first;
     while j < i {
         let x = ctx.ir_values[j];
@@ -1175,6 +1177,26 @@ fn select_udiv(i: i64) {
     let x = ctx.ir_values[i];
     let a = the_value(x.a); let b = the_value(x.b);
     let width = if x.bits == 64 { 64 } else { 32 };
+    // A division whose value nothing reads is its test alone, as the C
+    // compilers leave of gg_udiv's call (divide's unused timed 67% slower
+    // with the div).
+    if x.last_use < 0 {
+        let y0 = ctx.ir_values[b];
+        if nonzero(b, x.bits) { return; }
+        var rt = y0.home;
+        var w = width;
+        if x.bits < 32 && !zero_above(rt, x.bits, 32) { w = if x.bits == 8 { 8 } else { 16 }; }
+        if w == 16 {
+            // A 16-bit test against 0 of the divisor's low bits.
+            let d = free_register(i);
+            extend(i, rt, d, 16, false, 32);
+            rt = d; w = 32;
+        }
+        x86("test", str(x86_register(rt, w), ", ", x86_register(rt, w)));
+        panic_jump("e");
+        now.flow_helpers |= 1 << HELPER_DIVISION_BY_ZERO;
+        return;
+    }
     vacate_div(a, b, i);
     // The divisor in a register other than rax and rdx, zero-extended to 32
     // bits for a narrow type; tested against 0 unless it is a constant.
@@ -1210,6 +1232,20 @@ fn select_udiv(i: i64) {
     if width == 32 { set_bits(RAX, RegisterBits { zero_from: known }); set_bits(RDX, RegisterBits { zero_from: known }); }
     else { set_bits(RAX, RegisterBits {}); set_bits(RDX, RegisterBits {}); }
     define(i, if x.op == IR_UDIV { RAX } else { RDX });
+    // The other half of the same division, later in the block with no
+    // division between: the same div left it in rdx (or rax), which stays
+    // its own until then (divide's both timed 74% slower with two divs).
+    var j = i + 1;
+    while j < now.asm_last {
+        let y = ctx.ir_values[j];
+        if y.op == IR_UDIV || y.op == IR_UMOD {
+            if y.op != x.op && y.a.past == x.a.past && y.b.past == x.b.past && y.bits == x.bits && y.read && !y.fused {
+                now.asm_pair_value = j; now.asm_pair_register = if y.op == IR_UDIV { RAX } else { RDX };
+            }
+            break;
+        }
+        j++;
+    }
 }
 
 // The registers each value would best be computed in: a variable's value at
@@ -1394,6 +1430,7 @@ fn emit_moves(busy: i64) {
 // holds the argument as it arrived.
 fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_cl_value = -1; now.asm_cl_mask = 0;
+    now.asm_last = last; now.asm_pair_value = -1; now.asm_pair_register = -1;
     now.flags_from = -1; now.flags_logic = -1; now.flags_key = "";
     now.asm_hoist_register = -1; now.asm_hoist_until = -1;
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
@@ -1572,6 +1609,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         else if x.op == IR_CONVERT { select_convert(i); }
         else if is_compare(x.op) { select_compare(i); }
         else if x.op == IR_SELECT { select_select(i); }
+        else if (x.op == IR_UDIV || x.op == IR_UMOD) && i == now.asm_pair_value { define(i, now.asm_pair_register); now.asm_pair_value = -1; now.asm_pair_register = -1; }
         else if x.op == IR_UDIV || x.op == IR_UMOD { select_udiv(i); }
         else if x.op == IR_LOAD { select_load(i); }
         else { now.asm_failed = true; }
