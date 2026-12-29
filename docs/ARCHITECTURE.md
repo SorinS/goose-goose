@@ -57,7 +57,7 @@ whether it is right, and the same speed gate decides whether it ships.
 | Repository | What it is | State |
 |---|---|---|
 | goose (upstream) | Goose's compiler: Goose to C, `goose check`, `goose run` (in-process), `goose build` | v2026.7; `-g` debug info and `goose run -g` backtraces merged |
-| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 and B2.1 pushed, B2.2 ready, B2.3 in progress |
+| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1, B2.1, B2.2 and B2.3 done; B2.4 next |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
 | goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM reader; the byte decoder; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
@@ -105,9 +105,15 @@ functions `extern` and calls them.
 - `if`/`else`, comparisons and booleans (`cmp`, `setcc`, `cmov`);
 - calls under the System V ABI, with spills to the stack;
 - unsigned division inline, and signed division through the runtime;
-- panics.
+- panics;
+- memory: arrays, slices (pointer and length), struct fields at the C's
+  offsets, loads and stores of every width, and bounds checks that fail
+  as the C's do, in the same order;
+- struct results, in `rax:rdx` or through the hidden pointer, as the
+  System V ABI classifies them.
 
-B2.3 adds arrays, slices, struct fields and bounds checks.
+For example, ChaCha20's quarter round over a `u32[16]` state compiles to 29
+instructions, against clang's 30.
 
 **Eligibility rules** keep a function in C when measurement shows the C
 compilers win:
@@ -258,12 +264,13 @@ the assembler.
 - **The speed gate:** `make bench` in goose-goose times each assembly
   function against its C version, compiled by the same C compiler and
   flags with `noinline`.
-  - **How:** throughput and latency, median of 7 runs, pinned CPU, on a
-    quiet Linux box.
+  - **How:** throughput and latency on a pinned CPU of a quiet Linux
+    box. Each function and its C are timed in 8 code layouts (4 offsets
+    in a cache line, each with either linked first), because placement
+    alone moved identical code by 5% or more. Each side is judged by its
+    best layout's median.
   - **Verdict:** fails if any function is slower than its C beyond the
-    threshold.
-  - **Being made robust:** B2.3 times each function in several code
-    layouts, because identical code moved by 5% with its placement.
+    threshold. Identical code no longer changes verdict between runs.
 - **Why code is slow:** the backend models the i7-8700's µop cache. More
   than 18 µops in one 32-byte window send the code to the slower legacy
   decoders, and that alone made the same instructions, placed
@@ -316,8 +323,9 @@ optimize it as today, so the program can't get slower.
 
 ### Suggestions, in the order I'd take them
 
-1. **Measurement first.** A gate that placement can't fool (B2.3), timed
-   per target. Every other optimization is judged by it.
+1. **Measurement first.** The gate already resists placement (B2.3).
+   Next, time it per target as well. Every other optimization is judged
+   by it.
 2. **Inlining and call trees (B2.4).** goose-goose inlines small assembly
    callees, and whole call trees (ChaCha20's block with its quarter rounds)
    move to assembly together; tail calls too. This is the 7× whole-program
@@ -372,10 +380,13 @@ proved through hiss.
 
 ## Roadmap
 
-- **B2.3:** a placement-robust gate; memory (arrays, slices, structs,
-  bounds checks); struct results.
-- **B2.4:** inlining and call trees; ChaCha20 wholly in assembly; a gate
-  on whole programs.
+- **B2.3 (done):** a placement-robust gate; memory (arrays, slices,
+  structs, bounds checks); struct results.
+- **B2.4:**
+  - inlining and call trees; calls with memory arguments and results;
+  - local arrays and globals; loops over memory;
+  - ChaCha20 wholly in assembly;
+  - a gate on whole programs.
 - **B3:** goose-goose compiles its own tests, then itself, through the
   assembly backend.
 - **B4:** a real register allocator and scheduler; AArch64.
