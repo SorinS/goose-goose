@@ -19,7 +19,9 @@ test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
 make difftest           # tests/b1 to tests/b5 and tests/bench through goose run, goose-goose's C, and its C with assembly
+make frontend           # tests/f1, the front end's tests, through goose run and goose-goose's C
 make goosetests         # goose's own test suite through stage 1 (with --all), against tests/goosetests.baseline
+make cryptotests        # goose-crypto (GOOSE_CRYPTO) through stage 1, layer by layer, against tests/cryptotests.baseline
 make bench              # each function in assembly timed against its C version: the speed gate
 make clean
 ```
@@ -1187,6 +1189,48 @@ instructions to 180 and 189); crowded's roomy 0.99 of clang's and 1.03 of
 GCC's (66 to 66 and 73), which interleaves its three chains where ours
 and clang's follow the source's order.
 
+## The front end
+
+goose-goose reads a program as goose does: the root file and every module it
+imports, resolved as goose resolves them (goose's docs/packages.md). A
+package is declared by the root file, `import crypto from "../..";`, and its
+modules imported by name, `import crypto.bignum.sha256;`; inside a package a
+naked import resolves against the package's root first, then a declared
+package, then the standard library, and a sourced import is a requirement
+the root must have declared. A git source (`owner/repo@ref`) is the
+directory goose fetches it into under GOOSE_HOME; goose-goose fetches
+nothing. The standard library is goose's own Goose source, as goose compiles
+it: `import std;` reads std.goose from GOOSE_STDLIB (the make targets set it
+to the host goose's standard library). The program's own package is checked
+whole, as goose checks it; the standard library's and the declared
+packages' functions are checked where the program uses them.
+
+The lexer's number scanning and the parser's statement and declaration
+dispatch, with the forms goose_in_goose did not parse (several assignment
+targets, defer, const for, const if and const assert, a struct literal's
+`..`, typed for binders, several match patterns, `i64 N` generic
+parameters, extern blocks, namespace aliases, ...), and the cache directory
+of git sources are ported from [hiss](https://github.com/Lemon4ksan/hiss)
+6077184 (see NOTICE), re-expressed in goose-goose's own syntax tree and
+tables. Types, generic arguments, precedence and the qualifiers' order and
+rules stay goose-goose's own, since hiss keeps types as text and accepts
+more than goose there. All of goose's standard library parses, and every
+file of goose-crypto that goose accepts.
+
+goose-goose accepts what goose accepts, or refuses it as its own limit: a
+form it parses and does not compile yet is "not supported by goose-goose
+yet: X" (multiple results, variable and limited arrays, defer, const for,
+...), never a language error goose would not give; goose's rejection tests
+in make goosetests are the check. Default parameter values, a literal's
+`..`, function qualifiers (deprecated, inline, simd, pure, with goose's
+rules for them), digit separators and a byte-order mark compile; floats
+print as goose prints them (the shortest digits that read back, an f32 by
+its own); default<T>() applies declared field defaults, which it zeroed.
+The front end keeps the bounds checks goose proves at what they were:
+`goose check --claims src/main.goose` keeps 448 of the whole compiler's
+3,156 index checks, as many as on main (2,901), and in the checker,
+parser, types and generics files none but the parser's two.
+
 ## goose's test suite
 
 `make goosetests` runs goose's own test programs (goose.git's `test/`, at
@@ -1199,8 +1243,11 @@ fail `--check`. tests/goosetests.go prints the outcomes by folder and why
 programs are rejected, writes build/goosetests/results.tsv, and fails if
 anything in tests/goosetests.baseline is lost; `-update` rewrites it.
 
-At goose 55c1b442 (v2026.7-109), goose-goose accepts 54 of the 1,035
-programs that run and matches goose's output on 46, nine of them also with
+At goose 55c1b442 (v2026.7-109), goose-goose accepts 60 of the 1,035
+programs that run and matches goose's output on 53 (46 before the front
+end's growth: floats printed as goose prints them, digit separators, the
+byte-order mark, deprecated, ...), and accepts 90 of the 2,663 rejection
+tests (98 before). Before that it accepted 54 and matched 46, nine of them also with
 assembly (19 functions; four and nine before B2.1, which adds
 codegen/narrow_shift_sign and optimizer/reassoc_discarded_value; B2.2
 adds none, with `-ggflags --all` or without; B2.3 adds
@@ -1209,17 +1256,56 @@ typing/nested_call_depth and optimizer/bce_slice_always_aborts, whose
 assembly path prints the C path's panic, which differs from goose's
 wording). It accepts 98 of the 2,663
 rejection tests. The commonest reasons it rejects a
-program are an import of goose's standard library (222), references (83)
-and variable-size arrays (77). Since B2.4 make goosetests builds with
+program are an import of goose's standard library (221: goosetests gives
+stage 1 no GOOSE_STDLIB), variable and limited arrays (95), relative and
+optional references (88) and goose's builtins it lacks (threads, queues,
+pools). Since B2.4 make goosetests builds with
 `--all`, as make difftest does: goose's test programs call their functions
 from main, once each, and main's C would inline them, so B2.4's callers
 rule ships none of them. With `--all` 15 programs match through assembly,
-30 functions (with `--leaves`, the 9 programs and 19 functions above).
+30 functions (with `--leaves`, the 9 programs and 19 functions above); 17
+and 31 since the front end's growth.
 Since B2.5 18 programs match through assembly with `--all`, 38 functions:
 codegen/narrow_shift_sign and optimizer/reassoc_discarded_value each one
 function more, optimizer/dividend_order its divide, and
 optimizer/basecase_copied_shrink and tre_trailing_abort their `main`,
 which moves with its prints as islands; nothing in the baseline is lost.
+
+## goose-crypto
+
+`make cryptotests` runs every .goose file of goose-crypto (`GOOSE_CRYPTO`,
+default `../goose-crypto.git`, which it only reads) through stage 1, layer by
+layer, and fails if a file passes fewer layers than tests/cryptotests.baseline
+says or if goose-goose accepts a file goose rejects. Each file is first
+checked by goose (`goose check`), whose verdict is the yardstick; then
+`--parse` (the file and every module it imports, std and the package's
+included), `--check`, for a program its C compiled by the C compiler, and for
+a unit test (a file of a library's test/, as goose-crypto's `make test` runs
+them) a run against goose run's output and exit status.
+
+At goose-crypto 03ddabd (v1.0.0), with goose v2026.6's standard library:
+
+| layer | before | now |
+|---|---|---|
+| files goose accepts | 177 of 231 | 177 of 231 |
+| parse | 2 | 177 |
+| check | 0 | 14 |
+| C compiles | 0 of 156 programs | 0 of 156 |
+| unit tests run as with goose | 0 of 84 | 0 of 84 |
+
+(goose rejects 54 library modules below the package root checked alone, as
+their imports of sibling modules find nothing; goose-goose rejects them too.)
+The files that check are crypto.goose, bignum/test/kmac_vectors.goose and
+twelve self-contained bignum modules (cast5, des, md4, md5, p256_table,
+rc2, rc4, ripemd160, salsa20, sha3, tea, twofish). kmac_vectors's C
+calls std's rotl, which is goose's runtime function gs_rotl64, which
+goose-goose's runtime does not define. What stops the others at the check,
+by files: variable and limited arrays (94: bignum's `u32[..18]` fields in
+ec and rsa, std's `u8[..64]`), multiple results (30: `let v, ok =
+parse_int(...)`, `-> u64, u64`), the embed_file builtin (22 tests'
+vectors), struct fields of resizable arrays (7: bignum's `BigInt { neg:
+bool, mag: u32[>..] }`) and a print of a BigInt, whose format of its own
+goose calls (4).
 
 ## Plan
 
