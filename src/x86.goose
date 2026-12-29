@@ -1820,6 +1820,14 @@ fn block_seen(first: i64, last: i64) {
 // differ, at the function's entry, as a parallel move.
 fn entry_moves() {
     ctx.flow_moves.resize(0);
+    // A register argument whose variable lives in a slot of its own (no
+    // register was free for it, or fewer were allowed): stored there first,
+    // before the moves below overwrite the argument registers.
+    for v in now.flow_vars..ctx.ir_vars.len {
+        let x = ctx.ir_vars[v];
+        if x.parameter < 0 || x.parameter >= 6 || x.register >= 0 || x.slot < 0 { continue; }
+        x86("mov", str(variable_address(v - now.flow_vars), ", ", x86_register(argument_register(x.parameter), if x.bits == 64 { 64 } else { 32 })));
+    }
     var busy = 0;
     for v in now.flow_vars..ctx.ir_vars.len {
         let x = ctx.ir_vars[v];

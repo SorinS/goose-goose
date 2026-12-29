@@ -4,9 +4,11 @@
 // as written (tests/b1/shapes.goose's too_many_live), seven values live
 // across a call (two more than the registers the callee saves), and nine
 // parameters, three of them on the stack (the stack base after them),
-// live across calls. main runs each over edges and random arguments and
-// prints a checksum.
-// asm: sixteen twelve across_call stack_params leaf mix
+// live across calls, and five parameters live across two calls with the
+// stack base (six values for five registers the callee saves: a register
+// argument stored to its slot on entry). main runs each over edges and
+// random arguments and prints a checksum.
+// asm: sixteen twelve across_call stack_params leaf mix keep_params
 
 fn sixteen(a: u64, b: u64, n: u32) -> u64 {
     var x0 = a; var x1 = b; var x2 = a ^ b; var x3 = a + 1; var x4 = b + 2; var x5 = a * 3;
@@ -29,6 +31,11 @@ fn across_call(a: u64, b: u64) -> u64 {
     let p = a + 1; let q = a ^ b; let r = b * 3; let s = a - b; let t = a * 5; let u = b + 7; let v = a ^ 99;
     let w = leaf(p ^ v);
     return p + q * 3 + r * 5 + s * 7 + t * 9 + u * 11 + v * 13 + w;
+}
+fn keep_params(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let x = leaf(a);
+    let y = leaf(b);
+    return x + y + a * 3 + b * 5 + c * 7 + d * 11 + e * 13;
 }
 fn stack_params(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32) -> u64 {
     let x = leaf((a ^ b) as u64);
@@ -53,6 +60,7 @@ fn main() {
             let x = e as! u32; let y = f as! u32;
             h = mix(h, sixteen(e, f, y)); h = mix(h, twelve(e, f)); h = mix(h, across_call(e, f));
             h = mix(h, stack_params(x, y, x + 1, y + 2, x ^ y, x * 3, y * 5, x + y, x - y));
+            h = mix(h, keep_params(e, f, e ^ f, e + f, e - f));
         }
     }
     for k in 0..20000 {
@@ -60,6 +68,7 @@ fn main() {
         let x = e as! u32; let y = f as! u32;
         h = mix(h, sixteen(e, f, y)); h = mix(h, twelve(e, f)); h = mix(h, across_call(e, f));
         h = mix(h, stack_params(x, y, x + 1, y + 2, x ^ y, x * 3, y * 5, x + y, x - y));
+        h = mix(h, keep_params(e, f, e ^ f, e + f, e - f));
     }
     print("spills ", h);
 }
