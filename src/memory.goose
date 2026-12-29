@@ -37,12 +37,21 @@
 const IR_MLOAD = 35;
 const IR_MSTORE = 36;
 const IR_CHECK = 37;
+// B2.4: the address of an area of the function's frame (a local array, a
+// struct result's buffer): rsp plus its offset, `constant` the area's
+// offset among the areas, which x86.goose places after the stack slots.
+const IR_FRAME = 38;
 
 // The kinds of a parameter's or local's type beyond integers and booleans.
 const MEM_NONE = 0;
 const MEM_REF = 1;
 const MEM_SLICE = 2;
 const MEM_STRUCT = 3;
+// B2.4: a local array in the frame, a local array in variables (one for
+// each element), and a name of a constant (FlowName kinds; no type's).
+const MEM_LOCAL = 4;
+const MEM_ELEMS = 5;
+const FLOW_CONSTANT = 6;
 
 // A place in memory: the base pointer's value, a displacement, an index
 // value and its scale, and the type of what is there.
@@ -132,8 +141,38 @@ fn mem_in_registers(ty: TypeId) -> bool {
     }
     return true;
 }
-// The eightbytes a flat struct in registers takes: 1 or 2.
-fn mem_eightbytes(ty: TypeId) -> i64 { return if ctx.types[ty].bytes > 8 { 2 } else { 1 }; }
+// The eightbytes a flat struct in registers takes: 1 or 2. (Any struct's:
+// its bytes rounded up to a multiple of 8.)
+fn mem_eightbytes(ty: TypeId) -> i64 { return (ctx.types[ty].bytes + 7) / 8; }
+// B2.4: whether a local of this type is an array the lowering keeps: fixed,
+// of at least one element, each an integer or a boolean.
+fn mem_local_array(ty: TypeId) -> bool {
+    let t = ctx.types[ty];
+    return t.kind == T_ARRAY && t.flags == 0 && t.count > 0 && t.size_class == 0 && mem_bits(the_type(t.element)) > 0;
+}
+// An area of `bytes` in the frame, 8-byte aligned: its offset among the
+// areas.
+fn flow_frame_area(bytes: i64) -> i64 {
+    let off = now.flow_area;
+    now.flow_area += (bytes + 7) / 8 * 8;
+    return off;
+}
+fn mem_frame(off: i64) -> ValueId { return ir_value(IrValue { op: IR_FRAME, bits: 64, signed: false, constant: off as! u64 }); }
+// A local array kept in variables met a use that needs its memory (an
+// index not constant here, its address): it goes to the frame, and the
+// function is lowered again.
+fn flow_sroa_fail(root: MaybeSymbol) {
+    if root.past > 0 {
+        var seen = false;
+        for s in ctx.flow_memory_syms { if s == the_symbol(root) { seen = true; } }
+        if !seen { ctx.flow_memory_syms.push(the_symbol(root)); now.flow_sroa_retry = true; }
+    }
+    flow_fail();
+}
+fn flow_in_memory(s: SymbolId) -> bool {
+    for m in ctx.flow_memory_syms { if m == s { return true; } }
+    return false;
+}
 
 // ---- Values -----------------------------------------------------------------
 
@@ -203,6 +242,16 @@ recursive fn mem_place(n: NodeId) -> FlowPlace {
     let x = ctx.nodes[n];
     if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_place(the_node(x.a)); }
     if x.tag == N_NAME {
+        // A local array (B2.4): in the frame, its area; in variables, it has
+        // no place, and goes to the frame.
+        if x.symbol.past > 0 {
+            let view = flow_view_of(the_symbol(x.symbol));
+            if view.kind == MEM_LOCAL { return FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(symbol_type(the_symbol(x.symbol))) }; }
+            if view.kind == MEM_ELEMS {
+                flow_sroa_fail(view.root);
+                return FlowPlace {};
+            }
+        }
         let v = mem_pointer_of(n);
         if v < 0 { return FlowPlace {}; }
         let ty = ctx.types[symbol_type(the_symbol(x.symbol))];
@@ -231,7 +280,11 @@ recursive fn mem_place(n: NodeId) -> FlowPlace {
             if !s.ok || now.flow_failed { return FlowPlace {}; }
             let i = mem_index(the_node(x.b));
             if i.past == 0 || now.flow_failed || !flow_open() { return FlowPlace {}; }
-            mem_check(the_value(i), the_value(s.len), false);
+            // A loop's binding below the slice's length: no check (B2.4).
+            var sym = MaybeSymbol {};
+            let an = ctx.nodes[a];
+            if an.tag == N_NAME { sym = an.symbol; }
+            if !mem_index_covered(the_node(x.b), 0, sym) { mem_check(the_value(i), the_value(s.len), false); }
             let elem = the_type(ctx.types[at].element);
             return FlowPlace { ok: true, base: s.data, index: i, scale: ctx.types[elem].bytes, ty: some_type(elem) };
         }
@@ -243,7 +296,7 @@ recursive fn mem_place(n: NodeId) -> FlowPlace {
             if size != 1 && size != 2 && size != 4 && size != 8 { return FlowPlace {}; }
             let i = mem_index(the_node(x.b));
             if i.past == 0 || now.flow_failed || !flow_open() { return FlowPlace {}; }
-            mem_check(the_value(i), mem_constant64(ctx.types[at].count as! u64), false);
+            if !mem_index_covered(the_node(x.b), ctx.types[at].count, MaybeSymbol {}) { mem_check(the_value(i), mem_constant64(ctx.types[at].count as! u64), false); }
             if now.flow_failed { return FlowPlace {}; }
             p.index = i; p.scale = size; p.ty = some_type(elem);
             return p;
@@ -354,6 +407,7 @@ fn mem_struct_variables(symbol: SymbolId, ty: TypeId) {
 recursive fn mem_struct_fields(n: NodeId, ty: TypeId) -> bool {
     let x = ctx.nodes[n];
     if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_struct_fields(the_node(x.a), ty); }
+    if x.tag == N_CALL { return mem_call_struct(n, ty); }
     if x.tag == N_CONSTRUCT {
         var e = x.first.past;
         var f = ctx.types[ty].first.past;
@@ -399,6 +453,76 @@ recursive fn mem_struct_fields(n: NodeId, ty: TypeId) -> bool {
     }
     return false;
 }
+// B2.4: field value v of type ft at byte offset `off`, ORed into the
+// eightbytes in ctx.flow_call_args from w0: its bits zero-extended and
+// shifted to their place, the part past an eightbyte's end in the next (a
+// field of a packed struct of the MEMORY class may straddle two).
+fn mem_pack_field(w0: i64, off: i64, ft: TypeId, v: ValueId) {
+    let bits = mem_bits(ft);
+    var z = v;
+    if ctx.ir_values[v].boolean { z = ir_value(IrValue { op: IR_CONVERT, bits: 64, signed: false, a: some_value(v) }); }
+    else { z = ir_convert_to(ir_convert_to(v, bits, false), 64, false); }
+    let w = off / 8; let shift = (off % 8) * 8;
+    var lo = z;
+    if shift > 0 { lo = ir_value(IrValue { op: IR_SHL, bits: 64, signed: false, a: some_value(z), b: some_value(flow_constant(64, true, shift as! u64)) }); }
+    ctx.flow_call_args[w0 + w] = ir_value(IrValue { op: IR_OR, bits: 64, signed: false, a: some_value(ctx.flow_call_args[w0 + w]), b: some_value(lo) });
+    if shift + bits > 64 {
+        let hi = ir_value(IrValue { op: IR_SHR, bits: 64, signed: false, a: some_value(z), b: some_value(flow_constant(64, true, (64 - shift) as! u64)) });
+        ctx.flow_call_args[w0 + w + 1] = ir_value(IrValue { op: IR_OR, bits: 64, signed: false, a: some_value(ctx.flow_call_args[w0 + w + 1]), b: some_value(hi) });
+    }
+}
+// B2.4: a call of a function of a struct result, its fields pushed on
+// ctx.flow_struct_values: of the INTEGER class, from rax and rdx (each
+// field's bits shifted down and narrowed); of the MEMORY class, loaded from
+// an area of the frame whose address it took in rdi. False where the call is
+// not one the lowering takes.
+fn mem_call_struct(n: NodeId, ty: TypeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.builtin != 0 || x.callee.past == 0 { return false; }
+    let id = the_spec(x.callee);
+    let spec = ctx.specializations[id];
+    let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
+    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.body.past == 0 || spec.result.past == 0 || the_type(spec.result) != ty { return false; }
+    let memory = !mem_in_registers(ty);
+    let args = ctx.flow_call_args.len;
+    let slots = ctx.flow_call_slots.len;
+    let base_slot = flow_call_arguments(n, id, memory);
+    if base_slot < 0 || now.flow_failed || !flow_open() { return false; }
+    var area = -1;
+    if memory {
+        area = flow_frame_area(ctx.types[ty].bytes);
+        ctx.flow_call_args.push(mem_frame(area)); ctx.flow_call_slots.push(0);
+    }
+    ctx.flow_callees.push(id);
+    let r = flow_emit_call(id, args, if memory { 0 } else { 64 }, false, false, base_slot);
+    ctx.flow_call_args.resize(args); ctx.flow_call_slots.resize(slots);
+    var w1 = MaybeValue {};
+    if !memory && mem_eightbytes(ty) == 2 { w1 = some_value(ir_value(IrValue { op: IR_RESULT, bits: 64, signed: false, index: 1 })); }
+    var off = 0;
+    var f = ctx.types[ty].first.past;
+    while f > 0 {
+        let ft = ctx.fielddefs[f - 1].ty;
+        if memory {
+            ctx.flow_struct_values.push(mem_load(FlowPlace { ok: true, base: some_value(mem_frame(area)), disp: off, ty: some_type(ft) }));
+        } else {
+            var v = if off >= 8 { the_value(w1) } else { the_value(r) };
+            if off % 8 != 0 { v = ir_value(IrValue { op: IR_SHR, bits: 64, signed: false, a: some_value(v), b: some_value(flow_constant(64, true, ((off % 8) * 8) as! u64)) }); }
+            var w = ir_convert_to(v, mem_bits(ft), flow_signed(ft));
+            if flow_boolean(ft) { w = ir_value(IrValue { op: IR_CONVERT, bits: 8, signed: false, a: some_value(v), boolean: true }); }
+            ctx.flow_struct_values.push(w);
+        }
+        off += ctx.types[ft].bytes;
+        f = ctx.fielddefs[f - 1].next.past;
+    }
+    return true;
+}
+// Whether node n, its parentheses aside, is a call (a struct value it
+// gives is taken whole: nothing of the block before it is held across it).
+recursive fn mem_is_call(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_is_call(the_node(x.a)); }
+    return x.tag == N_CALL;
+}
 // The struct field node n reads, of a struct variable: its variable, or -1.
 fn mem_member_variable(n: NodeId) -> i64 {
     let x = ctx.nodes[n];
@@ -410,6 +534,184 @@ fn mem_member_variable(n: NodeId) -> i64 {
     let off = mem_field_offset(ty, the_field(x.field));
     if off < 0 { return -1; }
     return mem_field_variable(the_symbol(a.symbol), off);
+}
+
+// ---- Local arrays (B2.4) ----------------------------------------------------------
+
+// The variable of the element a node names of a local array kept in
+// variables, at an index constant here; -1 where it names no element of such
+// an array; -2 where it names one at an index not constant here (the array
+// then goes to the frame, flow_sroa_fail) or the lowering failed.
+fn mem_element_variable(n: NodeId) -> i64 {
+    let x = ctx.nodes[n];
+    if x.tag != N_INDEX || x.a.past == 0 || x.b.past == 0 || x.flags != 0 { return -1; }
+    var a = the_node(x.a);
+    while ctx.nodes[a].tag == N_UNARY && ctx.nodes[a].a.past > 0 && ctx.tokens[ctx.nodes[a].token].text == "(" { a = the_node(ctx.nodes[a].a); }
+    let y = ctx.nodes[a];
+    if y.tag != N_NAME || y.symbol.past == 0 { return -1; }
+    let view = flow_view_of(the_symbol(y.symbol));
+    if view.kind != MEM_ELEMS { return -1; }
+    if flow_has_call(x.b) { flow_sroa_fail(view.root); return -2; }
+    let i = mem_index(the_node(x.b));
+    if i.past == 0 || now.flow_failed || !flow_open() { flow_fail(); return -2; }
+    let c = ctx.ir_values[the_value(i)];
+    if c.op != IR_CONST { flow_sroa_fail(view.root); return -2; }
+    // A constant index out of bounds panics in the C: that stays in C.
+    if c.constant >= view.count as! u64 { flow_fail(); return -2; }
+    return view.variable + (c.constant as! i64);
+}
+// The elements of an array value of type `ty`, each converted to the element
+// type, pushed on ctx.flow_struct_values (the caller drops them after): an
+// array literal's, a fill's, a local's in variables, or loaded from a place
+// (a reference, a local in the frame, an element or field). False where it
+// is none of these.
+recursive fn mem_array_values(n: NodeId, ty: TypeId) -> bool {
+    let x = ctx.nodes[n];
+    let t = ctx.types[ty];
+    let elem = the_type(t.element);
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_array_values(the_node(x.a), ty); }
+    if flow_has_call(some_node(n)) { return false; }
+    if x.tag == N_ARRAY || x.tag == N_FILL {
+        var k = 0;
+        var e = x.first.past;
+        while (x.tag == N_ARRAY && e > 0) || (x.tag == N_FILL && k == 0) {
+            let part = if x.tag == N_ARRAY { ctx.edges[e - 1].value } else { the_node(x.a) };
+            let v = flow_expression(part);
+            if v.past == 0 || now.flow_failed || !flow_open() { return false; }
+            var w = the_value(v);
+            if flow_boolean(elem) { if !ctx.ir_values[w].boolean { return false; } }
+            else { if ctx.ir_values[w].boolean { return false; } w = ir_convert(w, elem); }
+            if x.tag == N_FILL { for j in t.count { ctx.flow_struct_values.push(w); } k = t.count; }
+            else { ctx.flow_struct_values.push(w); k++; e = ctx.edges[e - 1].next.past; }
+        }
+        return k == t.count;
+    }
+    if decay(value_of(n)).ty != ty { return false; }
+    if x.tag == N_NAME && x.symbol.past > 0 {
+        let view = flow_view_of(the_symbol(x.symbol));
+        if view.kind == MEM_ELEMS { for k in t.count { ctx.flow_struct_values.push(flow_read(view.variable + k)); } return true; }
+    }
+    let p = mem_place(n);
+    if !p.ok || now.flow_failed || !flow_open() { return false; }
+    let size = ctx.types[elem].bytes;
+    for k in t.count { ctx.flow_struct_values.push(mem_load(FlowPlace { ok: true, base: p.base, disp: p.disp + k * size, index: p.index, scale: p.scale, ty: some_type(elem) })); }
+    return true;
+}
+// Writes the elements on ctx.flow_struct_values from `mark` into local array
+// `s` (its view `view`): its variables, or its area's stores.
+fn mem_write_array(view: FlowName, ty: TypeId, mark: i64) {
+    let t = ctx.types[ty];
+    let elem = the_type(t.element);
+    if view.kind == MEM_ELEMS {
+        for k in t.count { flow_write(view.variable + k, ctx.flow_struct_values[mark + k]); }
+        return;
+    }
+    let size = ctx.types[elem].bytes;
+    for k in t.count { mem_store(FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), disp: k * size, ty: some_type(elem) }, ctx.flow_struct_values[mark + k]); }
+}
+// Whether node n is an array value in memory (a place, not a literal, a fill
+// or a local in variables): copied into the frame element by element, each
+// load just before its store, so that no more than one value is live.
+recursive fn mem_array_in_memory(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_array_in_memory(the_node(x.a)); }
+    if x.tag == N_ARRAY || x.tag == N_FILL { return false; }
+    if x.tag == N_NAME && x.symbol.past > 0 && flow_view_of(the_symbol(x.symbol)).kind == MEM_ELEMS { return false; }
+    return true;
+}
+// Copies an array value in memory, of type `ty`, into a frame area.
+fn mem_copy_array(n: NodeId, ty: TypeId, frame: i64) -> bool {
+    if decay(value_of(n)).ty != ty || flow_has_call(some_node(n)) { return false; }
+    let p = mem_place(n);
+    if !p.ok || now.flow_failed || !flow_open() { return false; }
+    let elem = the_type(ctx.types[ty].element);
+    let size = ctx.types[elem].bytes;
+    for k in ctx.types[ty].count {
+        let v = mem_load(FlowPlace { ok: true, base: p.base, disp: p.disp + k * size, index: p.index, scale: p.scale, ty: some_type(elem) });
+        mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), disp: k * size, ty: some_type(elem) }, v);
+    }
+    return true;
+}
+// A local array's binding: kept in variables, one for each element, unless
+// a use sent it to the frame before (flow_sroa_fail) or it has more than 32
+// elements; in the frame, an area of its own. Written from its initializer.
+fn mem_bind_array(n: NodeId, s: SymbolId) -> bool {
+    let x = ctx.nodes[n];
+    now.flow_new = true;
+    let ty = symbol_type(s);
+    let t = ctx.types[ty];
+    if x.b.past == 0 || child_count(the_node(x.b)) != 1 || t.count > 256 { flow_fail(); return true; }
+    let init = the_node(first_child(the_node(x.b)));
+    let elems = t.count <= 32 && !flow_in_memory(s);
+    if !elems && mem_array_in_memory(init) {
+        let frame = flow_frame_area(t.bytes);
+        if !mem_copy_array(init, ty, frame) { flow_fail(); return true; }
+        ctx.flow_names.push(FlowName { symbol: s, variable: -1, kind: MEM_LOCAL, frame: frame });
+        return true;
+    }
+    let mark = ctx.flow_struct_values.len;
+    if !mem_array_values(init, ty) { flow_fail(); return true; }
+    var view = FlowName { symbol: s, variable: -1, kind: MEM_LOCAL };
+    if elems {
+        let first = ctx.ir_vars.len;
+        for k in t.count { let v = flow_new_variable(MaybeSymbol {}, the_type(t.element)); ctx.ir_vars[v].assigned = true; }
+        if now.flow_failed { return true; }
+        view = FlowName { symbol: s, variable: first, kind: MEM_ELEMS, count: t.count, root: some_symbol(s) };
+    } else {
+        view.frame = flow_frame_area(t.bytes);
+    }
+    ctx.flow_names.push(view);
+    mem_write_array(view, ty, mark);
+    ctx.flow_struct_values.resize(mark);
+    return true;
+}
+// The element at 64-bit index value `i` of the iterable of a for-each loop
+// (flow_for_each), unchecked: a local's variable in variables (at an index
+// constant here), loaded from an array's place or a slice's data.
+fn mem_iterated(over: NodeId, i: ValueId, elem: TypeId) -> MaybeValue {
+    let x = ctx.nodes[over];
+    let size = ctx.types[elem].bytes;
+    if x.tag == N_NAME && x.symbol.past > 0 {
+        let view = flow_view_of(the_symbol(x.symbol));
+        if view.kind == MEM_ELEMS {
+            let c = ctx.ir_values[i];
+            if c.op != IR_CONST { flow_sroa_fail(view.root); return MaybeValue {}; }
+            return some_value(flow_read(view.variable + (c.constant as! i64)));
+        }
+        if view.kind == MEM_SLICE {
+            return some_value(mem_load(FlowPlace { ok: true, base: some_value(flow_read(view.variable)), index: some_value(i), scale: size, ty: some_type(elem) }));
+        }
+    }
+    let p = mem_place(over);
+    if !p.ok || now.flow_failed || p.index.past > 0 { return MaybeValue {}; }
+    let c = ctx.ir_values[i];
+    if c.op == IR_CONST { return some_value(mem_load(FlowPlace { ok: true, base: p.base, disp: p.disp + (c.constant as! i64) * size, ty: some_type(elem) })); }
+    return some_value(mem_load(FlowPlace { ok: true, base: p.base, disp: p.disp, index: some_value(i), scale: size, ty: some_type(elem) }));
+}
+// Whether index node `idx` of a place needs no check: a range's binding of
+// 0 or more, below a constant at most the array's count (`count` > 0), or
+// below slice `slice`'s length, which its loop does not change.
+fn mem_index_covered(idx: NodeId, count: i64, slice: MaybeSymbol) -> bool {
+    var i = idx;
+    while ctx.nodes[i].tag == N_UNARY && ctx.nodes[i].a.past > 0 && ctx.tokens[ctx.nodes[i].token].text == "(" { i = the_node(ctx.nodes[i].a); }
+    let x = ctx.nodes[i];
+    if x.tag != N_NAME || x.symbol.past == 0 { return false; }
+    let view = flow_view_of(the_symbol(x.symbol));
+    if !view.ranged { return false; }
+    if count > 0 && view.hi_const >= 0 && view.hi_const <= count { return true; }
+    return slice.past > 0 && view.hi_slice.past == slice.past;
+}
+// The slice an argument for a slice parameter gives: a slice's value, or a
+// fixed array viewed whole (its address and its count), as c_adapt views it.
+fn mem_slice_of(n: NodeId) -> FlowSlice {
+    let t = decay(value_of(n)).ty;
+    if ctx.types[t].kind == T_SLICE { return mem_slice_value(n); }
+    if ctx.types[t].kind == T_ARRAY && ctx.types[t].flags == 0 && ctx.types[t].count > 0 {
+        let a = flow_address_of(n, false);
+        if a.variable != -2 { return FlowSlice {}; }
+        return FlowSlice { ok: true, data: some_value(a.value as ValueId), len: some_value(mem_constant64(ctx.types[t].count as! u64)) };
+    }
+    return FlowSlice {};
 }
 
 // ---- Expressions and statements -------------------------------------------------
@@ -438,6 +740,10 @@ recursive fn mem_expression(n: NodeId) -> MaybeValue {
         }
     }
     if mem_reads_scalar(n) {
+        // An element of a local array in variables (B2.4).
+        let ev = mem_element_variable(n);
+        if ev >= 0 { return some_value(flow_read(ev)); }
+        if ev == -2 { return MaybeValue {}; }
         let p = mem_place(n);
         if !p.ok || now.flow_failed || !flow_open() { return MaybeValue {}; }
         return some_value(mem_load(p));
@@ -462,10 +768,31 @@ fn mem_assign(n: NodeId) -> bool {
         flow_write(fv, the_value(value));
         return true;
     }
+    // An element of a local array in variables (B2.4).
+    let ev = mem_element_variable(target);
+    if ev == -2 { return true; }
+    if ev >= 0 {
+        let value = flow_assigned_to(n, ev, t.ty);
+        if value.past == 0 { flow_fail(); return true; }
+        flow_write(ev, the_value(value));
+        return true;
+    }
     if t.tag == N_NAME && t.symbol.past > 0 && op == "=" && x.b.past > 0 {
         let s = the_symbol(t.symbol);
         let view = flow_view_of(s);
         let ty = symbol_type(s);
+        // A whole local array (B2.4): every element.
+        if view.kind == MEM_LOCAL && mem_array_in_memory(the_node(x.b)) {
+            if !mem_copy_array(the_node(x.b), ty, view.frame) { flow_fail(); }
+            return true;
+        }
+        if view.kind == MEM_ELEMS || view.kind == MEM_LOCAL {
+            let mark = ctx.flow_struct_values.len;
+            if !mem_array_values(the_node(x.b), ty) { flow_fail(); return true; }
+            mem_write_array(view, ty, mark);
+            ctx.flow_struct_values.resize(mark);
+            return true;
+        }
         // A whole slice variable.
         if view.variable >= 0 && view.kind == MEM_SLICE {
             if flow_has_call(x.b) { flow_fail(); return true; }
@@ -476,7 +803,7 @@ fn mem_assign(n: NodeId) -> bool {
         }
         // A whole struct variable.
         if ctx.types[ty].kind == T_STRUCT && mem_field_variable(s, 0) >= 0 {
-            if flow_has_call(x.b) { flow_fail(); return true; }
+            if flow_has_call(x.b) && !mem_is_call(the_node(x.b)) { flow_fail(); return true; }
             let mark = ctx.flow_struct_values.len;
             if !mem_struct_fields(the_node(x.b), ty) { flow_fail(); return true; }
             var off = 0; var k = mark;
@@ -570,11 +897,12 @@ fn flow_assigned_to(n: NodeId, v: i64, ty: MaybeType) -> MaybeValue {
 fn mem_bind(n: NodeId, s: SymbolId) -> bool {
     let x = ctx.nodes[n];
     let ty = symbol_type(s);
+    if mem_local_array(ty) { return mem_bind_array(n, s); }
     let kind = mem_kind(ty);
     if kind != MEM_SLICE && kind != MEM_STRUCT { return false; }
     if x.b.past == 0 || child_count(the_node(x.b)) != 1 { flow_fail(); return true; }
     let init = the_node(first_child(the_node(x.b)));
-    if flow_has_call(some_node(init)) { flow_fail(); return true; }
+    if flow_has_call(some_node(init)) && !(kind == MEM_STRUCT && mem_is_call(init)) { flow_fail(); return true; }
     if kind == MEM_SLICE {
         let v = mem_slice_value(init);
         if !v.ok || now.flow_failed { flow_fail(); return true; }
@@ -602,7 +930,7 @@ fn mem_bind(n: NodeId, s: SymbolId) -> bool {
 // rax.
 fn mem_return_struct(n: NodeId) {
     let ty = now.flow_result_struct;
-    if flow_has_call(some_node(n)) { flow_fail(); return; }
+    if flow_has_call(some_node(n)) && !mem_is_call(n) { flow_fail(); return; }
     let mark = ctx.flow_struct_values.len;
     if !mem_struct_fields(n, the_type(ty)) { flow_fail(); return; }
     let st = the_type(ty);
@@ -623,8 +951,9 @@ fn mem_return_struct(n: NodeId) {
         flow_end(IR_RETURN, some_value(flow_read(now.flow_result_hidden)), -1, -1);
         return;
     }
-    var words: ValueId[>..<] = [];
-    words.push(mem_constant64(0)); words.push(mem_constant64(0));
+    // Its two eightbytes (no local array: this function is in the lowering's
+    // recursive cycle since B2.4's inlining).
+    var word0 = mem_constant64(0); var word1 = mem_constant64(0);
     var off = 0; var k = mark;
     var f = ctx.types[st].first.past;
     while f > 0 {
@@ -635,14 +964,14 @@ fn mem_return_struct(n: NodeId) {
         if ctx.ir_values[v].boolean { v = ir_value(IrValue { op: IR_CONVERT, bits: 64, signed: false, a: some_value(v) }); }
         else { v = ir_convert_to(ir_convert_to(v, bits, false), 64, false); }
         if off % 8 != 0 { v = ir_value(IrValue { op: IR_SHL, bits: 64, signed: false, a: some_value(v), b: some_value(flow_constant(64, true, ((off % 8) * 8) as! u64)) }); }
-        let w = off / 8;
-        words[w] = ir_value(IrValue { op: IR_OR, bits: 64, signed: false, a: some_value(words[w]), b: some_value(v) });
+        if off / 8 == 0 { word0 = ir_value(IrValue { op: IR_OR, bits: 64, signed: false, a: some_value(word0), b: some_value(v) }); }
+        else { word1 = ir_value(IrValue { op: IR_OR, bits: 64, signed: false, a: some_value(word1), b: some_value(v) }); }
         off += ctx.types[ft].bytes; k++;
         f = ctx.fielddefs[f - 1].next.past;
     }
     ctx.flow_struct_values.resize(mark);
-    flow_end(IR_RETURN, some_value(words[0]), -1, -1);
-    if mem_eightbytes(st) == 2 { ctx.ir_values[ctx.ir_values.len - 1].b = some_value(words[1]); }
+    flow_end(IR_RETURN, some_value(word0), -1, -1);
+    if mem_eightbytes(st) == 2 { ctx.ir_values[ctx.ir_values.len - 1].b = some_value(word1); }
 }
 // Each struct argument's fields, a variable each, taken from the
 // eightbytes it arrived in: the field's bits at its offset, shifted down and
@@ -660,10 +989,19 @@ fn mem_unpack_struct_parameters(spec: Specialization) -> bool {
             var f = ctx.types[ty].first.past;
             while f > 0 {
                 let ft = ctx.fielddefs[f - 1].ty;
-                let word = if off >= 8 { view.len_var } else { view.variable };
-                if word < 0 { return false; }
+                // Eightbyte off / 8 (consecutive variables); a field that
+                // straddles two (MEMORY class, B2.4) takes its high part
+                // from the next.
+                if off / 8 >= view.words { return false; }
+                let word = view.variable + off / 8;
                 var v = flow_read(word);
-                if off % 8 != 0 { v = ir_value(IrValue { op: IR_SHR, bits: 64, signed: false, a: some_value(v), b: some_value(flow_constant(64, true, ((off % 8) * 8) as! u64)) }); }
+                let shift = (off % 8) * 8;
+                if shift != 0 { v = ir_value(IrValue { op: IR_SHR, bits: 64, signed: false, a: some_value(v), b: some_value(flow_constant(64, true, shift as! u64)) }); }
+                if shift + mem_bits(ft) > 64 {
+                    if off / 8 + 1 >= view.words { return false; }
+                    let hi = ir_value(IrValue { op: IR_SHL, bits: 64, signed: false, a: some_value(flow_read(word + 1)), b: some_value(flow_constant(64, true, (64 - shift) as! u64)) });
+                    v = ir_value(IrValue { op: IR_OR, bits: 64, signed: false, a: some_value(v), b: some_value(hi) });
+                }
                 var w = ir_convert_to(v, mem_bits(ft), flow_signed(ft));
                 if flow_boolean(ft) { w = ir_value(IrValue { op: IR_CONVERT, bits: 8, signed: false, a: some_value(v), boolean: true }); }
                 flow_write(mem_field_variable(s, off), w);

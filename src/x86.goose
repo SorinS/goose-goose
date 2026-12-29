@@ -42,6 +42,7 @@ const R12 = 12;
 const R13 = 13;
 const R14 = 14;
 const R15 = 15;
+const RSP = 4;
 
 // What is known of a register's bits: those from zero_from up are zero,
 // those from zero32_from to 31 are zero (of those above, nothing), those
@@ -377,6 +378,8 @@ fn memory_bytes(t: const u8[:]) -> i64 {
 fn instruction_bytes(mnemonic: const u8[:], operands: const u8[:]) -> i64 {
     if mnemonic == "ret" || mnemonic == "nop" { return 1; }
     if mnemonic == "call" { return 5; }
+    // A tail call's jump to another function (B2.4): rel32.
+    if mnemonic == "jmp" && operands.len > 0 && operands[0] != '.' { return 5; }
     if mnemonic[0] == 'j' { return 2; }
     var a = operands; var b = operands[..0]; var c = operands[..0];
     var k = 0;
@@ -1385,20 +1388,35 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
 // >= 36, eliminable extensions into another register where s >= base / 2;
 // then base / 3 of order 3 and base / 3 of order 4, the others from t =
 // (s - base) % (base / 3) * 3 alike.
-fn strategy_order(s: i64, base: i64) -> i64 { return if s < base { s % 3 } else if s < base + base / 3 { 3 } else { 4 }; }
-fn strategy_t(s: i64, base: i64) -> i64 { return if s < base { s } else { ((s - base) % (base / 3)) * 3 }; }
+fn strategy_order(s: i64, base: i64) -> i64 { return if s >= SOURCE_ORDER { 5 } else if s < base { s % 3 } else if s < base + base / 3 { 3 } else { 4 }; }
+fn strategy_t(s: i64, base: i64) -> i64 { return if s >= SOURCE_ORDER { (s - SOURCE_ORDER) * 3 } else if s < base { s } else { ((s - base) % (base / 3)) * 3 }; }
+// B2.4: the variants of order 5 (scheduled_block: the source's order) are
+// numbered from here, tried for a block no other order fits.
+const SOURCE_ORDER = 100000;
+const SHARE_LOADS = 1000000;
+// Whether block b reads a variable in a stack slot of its own.
+fn block_slot_loads(b: i64) -> bool {
+    var i = ctx.ir_blocks[b].sfirst;
+    while i <= ctx.ir_blocks[b].slast {
+        let x = ctx.ir_values[i];
+        if x.op == IR_LOAD && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 { return true; }
+        i++;
+    }
+    return false;
+}
 fn strategy_flags(s: i64, base: i64) {
     let t = strategy_t(s, base);
     now.asm_hint_rule = (t / 3) % 3; now.asm_extend_once = (t / 9) % 2 == 1; now.asm_hoist = t % 36 < 18;
     now.asm_eliminable = t >= base / 2;
 }
-fn strategy_reverse(s: i64, base: i64) -> bool { return strategy_t(s, base) % 72 >= 36; }
+fn strategy_reverse(s: i64, base: i64) -> bool { return s < SOURCE_ORDER && strategy_t(s, base) % 72 >= 36; }
 
 // Lowers and assembles each function the backend takes, into one file
 // gg_function_<id>.asm each in the directory, and marks it to be declared
 // extern in the C, without a body.
 fn assemble_program(directory: const u8[:]) {
     let separator = if directory.len > 0 && directory[directory.len - 1] == '/' { "" } else { "/" };
+    spec_prepare();
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         let first = ctx.ir_values.len;
@@ -1406,8 +1424,9 @@ fn assemble_program(directory: const u8[:]) {
         if returned.past == 0 {
             // B2.1: a function with control flow, or booleans, or anything
             // else flow.goose takes.
+            now.flow_why = "";
             let taken = flow_assemble(id, save_text(str(directory, separator, "gg_function_", id, ".asm")));
-            if taken { ctx.specializations[id].assembly = true; }
+            if !taken && now.flow_trace { write_stderr(str("why: ", ctx.tokens[ctx.symbols[spec.symbol].token].text, " (specialization ", id, "): ", if now.flow_why.len > 0 { now.flow_why } else { "?" }, "\n")); }
             continue;
         }
         // The orders of operands, the operand that takes its value's
@@ -1449,9 +1468,8 @@ fn assemble_program(directory: const u8[:]) {
             // takes it, each binding's value a variable, which a stack slot
             // holds where no register is free (B2.2).
             now.flow_split = true;
-            let taken = flow_assemble(id, save_text(str(directory, separator, "gg_function_", id, ".asm")));
+            flow_assemble(id, save_text(str(directory, separator, "gg_function_", id, ".asm")));
             now.flow_split = false;
-            if taken { ctx.specializations[id].assembly = true; }
             continue;
         }
         let ret = scheduled(simple_first, simplified, strategy_order(best, 72));
@@ -1471,9 +1489,67 @@ fn assemble_program(directory: const u8[:]) {
         // tests has more than three; pressure_if's three time 3% to 53%
         // faster than its C.) --all lifts it.
         if now.asm_products >= 4 && !now.flow_all { continue; }
-        if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
-        ctx.specializations[id].assembly = true;
+        ctx.flow_callees.resize(0);
+        asm_candidate(id, save_text(str(directory, separator, "gg_function_", id, ".asm")), start, 0);
     }
+    asm_ship();
+}
+// B2.4: each function the backend takes is a candidate first, its text in
+// ctx.asm_text from `start`, the callees it calls (ctx.flow_callees) and the
+// runtime's helpers kept with it.
+struct AsmCandidate { spec: SpecId, path: const u8[:], start: i64, end: i64, callees: i64, callees_end: i64, helpers: i64, shipped: bool = true }
+fn asm_candidate(id: SpecId, path: const u8[:], start: i64, helpers: i64) {
+    let c0 = ctx.asm_callees.len;
+    for c in ctx.flow_callees { ctx.asm_callees.push(c); }
+    ctx.asm_candidates.push(AsmCandidate { spec: id, path: path, start: start, end: ctx.asm_text.len, callees: c0, callees_end: ctx.asm_callees.len, helpers: helpers });
+}
+// The candidates that ship: a function whose caller stays in C, where the C
+// would inline it (inline.goose's c_inlines), stays in C too, since the
+// assembly would cost that caller a call the C does not make (the whole
+// programs: fnv's steps, called from main's loop, ran 1.9 times as long
+// from assembly); and so, in turn, may its own callees. --leaves (the
+// per-function gate) and --all keep every candidate. Each file is written,
+// its function declared extern in the C, and what it calls in C defined with
+// external linkage.
+fn asm_ship() {
+    let n = ctx.asm_candidates.len;
+    if !now.flow_all && !now.asm_leaves {
+        var changed = true;
+        while changed {
+            changed = false;
+            for k in 0..n {
+                if !ctx.asm_candidates[k].shipped { continue; }
+                let g = ctx.asm_candidates[k].spec;
+                if !c_inlines(g) { continue; }
+                // A caller in C: a function that is no shipped candidate (a
+                // global's initializer and main's caller are C).
+                var c_caller = false;
+                for f, i in ctx.specializations {
+                    ctx.reach_calls.resize(0);
+                    calls_of(f.body);
+                    var calls = false;
+                    for c in ctx.reach_calls { if c == g { calls = true; } }
+                    if calls && !asm_shipped(i as SpecId) { c_caller = true; }
+                }
+                ctx.reach_calls.resize(0);
+                for gn in ctx.global_order { calls_of(some_node(gn)); }
+                for c in ctx.reach_calls { if c == g { c_caller = true; } }
+                if c_caller { ctx.asm_candidates[k].shipped = false; changed = true; if now.flow_trace { write_stderr(str("why: ", ctx.tokens[ctx.symbols[ctx.specializations[g].symbol].token].text, " (specialization ", g, "): a caller in C would inline it\n")); } }
+            }
+        }
+    }
+    for k in 0..n {
+        let a = ctx.asm_candidates[k];
+        if !a.shipped { continue; }
+        if !write_file(a.path, ctx.asm_text[a.start..a.end]) { write_stderr("cannot write assembly output\n"); exit(1); }
+        ctx.specializations[a.spec].assembly = true;
+        for j in a.callees..a.callees_end { ctx.specializations[ctx.asm_callees[j]].called_from_assembly = true; }
+        now.asm_helpers |= a.helpers;
+    }
+}
+fn asm_shipped(id: SpecId) -> bool {
+    for a in ctx.asm_candidates { if a.spec == id && a.shipped { return true; } }
+    return false;
 }
 
 // ---- Blocks: functions with control flow (flow.goose) -----------------------
@@ -1939,14 +2015,29 @@ fn read_after(v: ValueId, i: i64, last: i64) -> bool {
     }
     return false;
 }
+// B2.4: where a frame area lies from rsp: past the outgoing arguments and
+// the stack slots.
+fn frame_offset(c: u64) -> i64 { return 8 * now.flow_out + 8 * now.flow_slots + (c as! i64); }
+// The base register of load or store x and the displacement it adds: a frame
+// area's address read only as such a base is rsp and its offset.
+fn place_base(x: IrValue) -> i64 {
+    let b = ctx.ir_values[the_value(x.a)];
+    if b.op == IR_FRAME && b.fused { return RSP; }
+    return b.home;
+}
+fn place_disp(x: IrValue) -> i64 {
+    let b = ctx.ir_values[the_value(x.a)];
+    if b.op == IR_FRAME && b.fused { return (x.constant as! i64) + frame_offset(b.constant); }
+    return x.constant as! i64;
+}
 // The address of load or store j at instruction i, its registers kept busy.
 fn place_address_at(j: ValueId, i: i64) -> const u8[:] {
     let x = ctx.ir_values[j];
-    let rb = ctx.ir_values[the_value(x.a)].home;
-    now.asm_scratch |= 1 << rb;
+    let rb = place_base(x);
+    if rb != RSP { now.asm_scratch |= 1 << rb; }
     var ri = -1;
     if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
-    return address(rb, ri, x.index, x.constant as! i64);
+    return address(rb, ri, x.index, place_disp(x));
 }
 // The register a load computes its value in at instruction i: the one its
 // value would best be computed in where that is free or read last here, else
@@ -1956,7 +2047,7 @@ fn load_destination(i: i64, rb: i64, ri: i64) -> i64 {
     let x = ctx.ir_values[i];
     let hint = x.hint;
     if hint >= 0 && !(hint == RCX && now.asm_cl) && (register_free(hint, i) || ((hint == rb || hint == ri) && register_dies(hint, i)) || (register_dies(hint, i) && now.asm_scratch & (1 << hint) == 0)) { now.flow_used |= 1 << hint; return hint; }
-    if register_dies(rb, i) && !(rb == RCX && now.asm_cl) { return rb; }
+    if rb >= 0 && rb != RSP && register_dies(rb, i) && !(rb == RCX && now.asm_cl) { return rb; }
     if ri >= 0 && register_dies(ri, i) && !(ri == RCX && now.asm_cl) { return ri; }
     return free_register(i);
 }
@@ -1965,11 +2056,11 @@ fn load_destination(i: i64, rb: i64, ri: i64) -> i64 {
 // displacement.
 fn place_address(i: i64) -> const u8[:] {
     let x = ctx.ir_values[i];
-    let rb = ctx.ir_values[the_value(x.a)].home;
-    now.asm_scratch |= 1 << rb;
+    let rb = place_base(x);
+    if rb != RSP { now.asm_scratch |= 1 << rb; }
     var ri = -1;
     if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
-    return address(rb, ri, x.index, x.constant as! i64);
+    return address(rb, ri, x.index, place_disp(x));
 }
 fn place_index_register(i: i64) -> i64 {
     let x = ctx.ir_values[i];
@@ -1982,7 +2073,7 @@ fn place_index_register(i: i64) -> i64 {
 fn select_mload(i: i64) {
     let x = ctx.ir_values[i];
     let addr = place_address(i);
-    let d = load_destination(i, ctx.ir_values[the_value(x.a)].home, place_index_register(i));
+    let d = load_destination(i, place_base(x), place_index_register(i));
     if x.bits == 8 || x.bits == 16 {
         let size = if x.bits == 8 { "byte " } else { "word " };
         if x.signed && !x.boolean {
@@ -2040,6 +2131,17 @@ fn select_mstore(i: i64) {
     let r = operand_register(the_value(x.c), i, if x.bits == 64 { 64 } else { 32 });
     x86("mov", str(addr, ", ", x86_register(r, x.bits)));
 }
+// A frame area's address as a value (B2.4: a local array passed by
+// reference): lea of rsp and its offset.
+fn select_frame(i: i64) {
+    let x = ctx.ir_values[i];
+    var d = -1;
+    let hint = x.hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
+    if d < 0 { d = free_register(i); }
+    lea(d, 64, RSP, -1, 1, frame_offset(x.constant));
+    define(i, d);
+}
 // A bounds check: cmp of the 64-bit index with the length, and a jump to the
 // panic path where the index is not below it (jae), or for a slice's bound
 // above it (ja), as the processor predicts never taken.
@@ -2067,6 +2169,22 @@ fn select_check(i: i64) {
     panic_jump_to(if above { "a" } else { "ae" }, x.index);
 }
 
+// Whether value f is read, from first to last, only as the base of loads and
+// stores.
+fn frame_base_only(f: i64, first: i64, last: i64) -> bool {
+    var j = first;
+    while j <= last {
+        let y = ctx.ir_values[j];
+        if y.read && !y.fused {
+            let fa = y.a.past > 0 && the_value(y.a) == f;
+            let fb = y.b.past > 0 && the_value(y.b) == f;
+            let fc = y.c.past > 0 && the_value(y.c) == f;
+            if fb || fc || (fa && y.op != IR_MLOAD && y.op != IR_MSTORE) { return false; }
+        }
+        j++;
+    }
+    return true;
+}
 // The registers each value would best be computed in: a variable's value at
 // the block's end in its variable's register, a returned value in rax, and
 // back from those, as `hints` does from a function's result.
@@ -2203,9 +2321,38 @@ fn call_exit(b: i64, first: i64, last: i64) {
     emit_moves(busy);
     block_seen(first, last);
     let callee = t.index;
+    // A tail call (B2.4): the epilogue, then a jump to the callee, which
+    // returns to this function's caller (X86WP's wpS_jmpH).
+    if tail_call(b, first, last) {
+        if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
+        for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
+        x86("jmp", save_text(str("gg_function_", callee)));
+        return;
+    }
     x86("call", if callee >= 0 { save_text(str("gg_function_", callee)) } else { helper_name(-1 - callee) });
     for r in 16 { if r != RBX && r < R12 { ctx.asm_bits[r] = RegisterBits {}; } }
     emit_jump(b, blk.target);
+}
+// B2.4: whether the call ending block b is in tail position: of a goose
+// function, every argument in a register, and the block after it returning
+// the call's result as it is, of the bits both promise alike (64, fewer than
+// 32, or a boolean; a 32-bit one a C callee need not leave zero-extended, as
+// this function's result must be), or returning nothing.
+fn tail_call(b: i64, first: i64, last: i64) -> bool {
+    let t = ctx.ir_values[last];
+    if t.index < 0 || now.flow_result_hidden >= 0 || now.flow_result_struct.past > 0 { return false; }
+    var i = first;
+    while i < last { let x = ctx.ir_values[i]; if x.op == IR_ARG && x.index >= 6 { return false; } i++; }
+    let k = ctx.ir_blocks[ctx.ir_blocks[b].target];
+    if k.sfirst < 0 { return false; }
+    let r = ctx.ir_values[k.slast];
+    if r.op != IR_RETURN || r.b.past > 0 { return false; }
+    var j = k.sfirst;
+    while j < k.slast { let y = ctx.ir_values[j]; if y.op != IR_RESULT && y.op != IR_GET && y.op != IR_CONST { return false; } j++; }
+    if r.a.past == 0 { return true; }
+    let v = ctx.ir_values[the_value(r.a)];
+    if v.op != IR_RESULT || v.index != 0 || v.bits != r.bits || v.signed != r.signed || v.boolean != now.flow_result_boolean { return false; }
+    return v.bits == 64 || v.bits < 32 || v.boolean;
 }
 // Emits the pending moves as a parallel move: a move first where nothing
 // still to move reads its destination, a cycle broken through a register
@@ -2313,6 +2460,13 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     // else, each read there alone, is the operation on memory (set_lo:
     // add dword [rdi+4], 1). Neither moves a load past a store.
     fuse_memory(first, last);
+    // B2.4: a frame area's address read only as the base of loads and stores
+    // is no register: they address it from rsp.
+    i = first;
+    while i <= last {
+        if ctx.ir_values[i].op == IR_FRAME && ctx.ir_values[i].read { ctx.ir_values[i].fused = frame_base_only(i, first, last); }
+        i++;
+    }
     // A comparison every reader of which is a branch or a select (as its
     // condition) is compared again at each, rather than kept as a boolean.
     i = first;
@@ -2449,6 +2603,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         else if x.op == IR_MLOAD { select_mload(i); }
         else if x.op == IR_MSTORE { select_mstore(i); }
         else if x.op == IR_CHECK { select_check(i); }
+        else if x.op == IR_FRAME { select_frame(i); }
         else { now.asm_failed = true; }
         i++;
     }
@@ -2681,7 +2836,7 @@ fn flow_choose(entry: i64) -> bool {
     var saved = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { saved |= 1 << ctx.ir_vars[v].register; } }
     for r in [RBX, R12, R13, R14, R15] { if saved & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
-    if now.flow_slots > 0 || now.flow_max_args > 6 { x86("sub", "rsp, 8"); }
+    if now.flow_slots > 0 || now.flow_max_args > 6 || now.flow_area > 0 { x86("sub", "rsp, 8"); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     entry_moves();
     now.asm_dry = false;
@@ -2691,16 +2846,28 @@ fn flow_choose(entry: i64) -> bool {
         var best = -1; var fewest = 0; var least_inplace = 0; var best_cached = false; var least_ways = 0;
         var best_state = state;
         let extra = if cl_orders(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast) { 96 } else { 0 };
-        for strategy in 144 + extra {
-            let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
+        let tries = 144 + extra;
+        // B2.4: where the block reads variables in stack slots, each variant
+        // again with one load of each for all its readers (SHARE_LOADS).
+        let passes = if block_slot_loads(b) { 2 } else { 1 };
+        for pass in passes {
+        for t in tries + 48 {
+            // Order 5's 48 (B2.4) only where no other fits.
+            if t >= tries && best >= 0 { break; }
+            let s0 = if t < tries { t } else { SOURCE_ORDER + t - tries };
+            let strategy = s0 + pass * SHARE_LOADS;
+            now.opt_share_loads = pass == 1;
+            let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(s0, 144), strategy_reverse(s0, 144));
+            now.opt_share_loads = false;
             now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
-            strategy_flags(strategy, 144);
+            strategy_flags(s0, 144);
             uop_restore(state);
             let fits = assemble_block(b, now.opt_first, ret, b == entry);
             now.asm_dry = false;
             let cached = uop_cache_fits();
             let better = now.asm_count < fewest || (now.asm_count == fewest && ((cached && !best_cached) || (cached == best_cached && (now.uop_total < least_ways || (now.uop_total == least_ways && now.asm_inplace < least_inplace)))));
             if fits && (best < 0 || better) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; best_cached = cached; least_ways = now.uop_total; best_state = uop_save(); }
+        }
         }
         if best < 0 { return false; }
         ctx.ir_blocks[b].strategy = best;
@@ -2716,8 +2883,10 @@ fn flow_dry_run(entry: i64) -> bool {
     var ok = true;
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
-        let strategy = ctx.ir_blocks[b].strategy;
+        let strategy = ctx.ir_blocks[b].strategy % SHARE_LOADS;
+        now.opt_share_loads = ctx.ir_blocks[b].strategy >= SHARE_LOADS;
         let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
+        now.opt_share_loads = false;
         strategy_flags(strategy, 144);
         now.asm_failed = false;
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
@@ -2768,15 +2937,44 @@ fn flow_divides_by_constant() -> bool {
     }
     return false;
 }
+// B2.4: whether each loop of the function, as laid out, is a body of at
+// least LOOP_BIG values (its blocks from its header on, while they are as
+// deep in loops) in which no load or store has an index that is not
+// constant: the loops the eligibility rule lets into assembly.
+const LOOP_BIG = 64;
+fn flow_loops_kept() -> bool {
+    var k = now.flow_order;
+    while k < ctx.flow_order.len {
+        let h = ctx.flow_order[k];
+        if !ctx.ir_blocks[h].header { k++; continue; }
+        let d = ctx.ir_blocks[h].depth;
+        var size = 0;
+        var j = k;
+        while j < ctx.flow_order.len && ctx.ir_blocks[ctx.flow_order[j]].depth >= d {
+            let blk = ctx.ir_blocks[ctx.flow_order[j]];
+            size += blk.slast - blk.sfirst;
+            var i = blk.sfirst;
+            while i <= blk.slast {
+                let x = ctx.ir_values[i];
+                if (x.op == IR_MLOAD || x.op == IR_MSTORE) && x.b.past > 0 { return false; }
+                i++;
+            }
+            j++;
+        }
+        if size < LOOP_BIG { return false; }
+        k++;
+    }
+    return true;
+}
 // Whether every call of function id's code is one its C keeps a call: to
 // a function that can call id back. A runtime helper (signed / and %) the
 // C inlines.
 fn flow_calls_kept(id: SpecId) -> bool {
     if now.flow_helpers & ((1 << HELPER_DIV) | (1 << HELPER_MOD)) != 0 { return false; }
-    for c in ctx.flow_callees {
-        let back = reaches(c, id);
-        if !back { return false; }
-    }
+    // B2.4: a callee the C would inline, which this lowering did not (its
+    // shape), keeps the function in C; one the C calls too (recursion, a big
+    // function called from several places) does not.
+    for c in ctx.flow_callees { if c_inlines(c) { return false; } }
     return true;
 }
 // Lowers function id with flow.goose and assembles it into the file at
@@ -2790,22 +2988,55 @@ fn flow_calls_kept(id: SpecId) -> bool {
 // lowered again with a block after each binding, so that each binding's
 // value is a variable, in a register or a stack slot.
 fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
+    // B2.4: a local array kept in variables that a use sends to the frame
+    // (flow_sroa_fail) is lowered again from the start, with it there.
+    ctx.flow_memory_syms.resize(0);
+    var taken = false;
+    var tries = 0;
+    while tries < 8 {
+        now.flow_sroa_retry = false; now.flow_why = "";
+        taken = flow_assemble_tries(id, path);
+        if taken || !now.flow_sroa_retry { break; }
+        tries++;
+    }
+    return taken;
+}
+fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
     now.flow_pressure = false; now.flow_budget = 14;
     var taken = flow_assemble_once(id, path);
+    if now.flow_sroa_retry { return false; }
+    // B2.4: fewer registers for the variables first, a block's values in
+    // the rest, before any block is split (an inlined body's values were
+    // all in one block).
+    var b0 = 12;
+    while !taken && now.flow_pressure && b0 >= 8 && !now.flow_sroa_retry && now.flow_new {
+        now.flow_pressure = false; now.flow_budget = b0;
+        taken = flow_assemble_once(id, path);
+        b0 = b0 - 1;
+    }
+    // Then a block after each inlined call statement of the function's own.
+    b0 = 14;
+    while !taken && now.flow_pressure && b0 >= 8 && !now.flow_sroa_retry && now.flow_new {
+        now.flow_pressure = false; now.flow_budget = b0; now.flow_split_inline = true;
+        taken = flow_assemble_once(id, path);
+        now.flow_split_inline = false;
+        b0 = b0 - 1;
+    }
+    if taken { now.flow_budget = 14; return true; }
     if taken || !now.flow_pressure { return taken; }
     // Then a block after each binding, and fewer registers for variables,
     // until the blocks' values fit beside them.
     let split = now.flow_split;
     now.flow_split = true;
     var budget = 14;
-    while !taken && now.flow_pressure && budget >= 4 {
+    while !taken && now.flow_pressure && budget >= 4 && !now.flow_sroa_retry {
         now.flow_pressure = false; now.flow_budget = budget;
         taken = flow_assemble_once(id, path);
         budget = budget - 2;
     }
     // Then a block after each assignment as well (B2.3).
     budget = 14;
-    while !taken && now.flow_pressure && budget >= 4 {
+    while !taken && now.flow_pressure && budget >= 4 && !now.flow_sroa_retry {
         now.flow_pressure = false; now.flow_budget = budget; now.flow_split_assignments = true;
         taken = flow_assemble_once(id, path);
         budget = budget - 2;
@@ -2822,7 +3053,8 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let colored = flow_color(cl);
     if !colored { return false; }
     while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
-    now.asm_cl = cl; now.flow_mode = true; now.flow_pushed = 0; now.flow_frame = 0; now.flow_out = 0;
+    now.asm_cl = cl; now.flow_mode = true; now.flow_pushed = 0; now.flow_frame = 0;
+    now.flow_out = if now.flow_max_args > 6 { now.flow_max_args - 6 } else { 0 };
     let entry = now.flow_blocks;
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
@@ -2854,7 +3086,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     }
     for k in now.flow_order..ctx.flow_order.len {
         let blk = ctx.ir_blocks[ctx.flow_order[k]];
-        for v in now.flow_vars..ctx.ir_vars.len { if blk.defs & blk.live_out & flow_bit(v) != 0 { ctx.ir_vars[v].defined = true; } }
+        for v in now.flow_vars..ctx.ir_vars.len { if vs_has(blk.defs, v) && vs_has(blk.live_out, v) { ctx.ir_vars[v].defined = true; } }
     }
     for v in now.flow_vars..ctx.ir_vars.len {
         if ctx.ir_vars[v].defined { ctx.ir_vars[v].facts = RegisterBits { zero_from: 0, zero32_from: 0, sign32_from: 1, sign64_from: 1 }; }
@@ -2886,7 +3118,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
             settled = true;
         }
     }
-    if !ok { now.flow_mode = false; return false; }
+    if !ok { flow_why("its blocks do not fit the registers"); now.flow_mode = false; return false; }
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
@@ -2900,47 +3132,54 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // booleans in byte registers (setl cl; setl al; and al, cl), which this
     // backend does not write, and its zeroing costs it two instructions to
     // their five, 17% on the i7-8700 (README).
-    if now.flow_setcc >= 2 && !now.flow_all { now.flow_mode = false; return false; }
+    if now.flow_setcc >= 2 && !now.flow_all { flow_why("eligibility: two setcc"); now.flow_mode = false; return false; }
+    // The first part: a function with a loop left after unrolling stays in
+    // C (the C compilers close, vectorize or unroll most loops, and win:
+    // README), unless each loop's body is at least LOOP_BIG values and
+    // indexes no memory with a value the loop changes (B2.4: ChaCha20's
+    // rounds, eight quarter rounds inlined over the state in variables,
+    // which neither compiler vectorizes or unrolls).
+    if !now.flow_all && !flow_loops_kept() { flow_why("eligibility: a loop"); now.flow_mode = false; return false; }
     // And the third: a function whose code keeps a conditional branch, the
     // ifs that are not selects, stays in C. Its branches meet the C
     // compilers' layout and their choice of a branch or a cmov, which the
     // backend's do not match yet: three of tests/b2's five such functions
     // timed slower than clang's or GCC's code (README).
-    if now.flow_branches > 0 && !now.flow_all { now.flow_mode = false; return false; }
+    if now.flow_branches > 0 && !now.flow_all { flow_why("eligibility: a conditional branch"); now.flow_mode = false; return false; }
     // And the fourth: a function whose code has three or more cmov stays in
     // C. A long chain of selects pays every arm and every cmov on each call,
     // where the C compilers keep some of the tests as branches, which the
     // gate's inputs let the processor predict: five of tests/b2's seven such
     // functions timed slower than clang's or GCC's code, and none of the
     // 202 with one cmov or none (README).
-    if now.flow_cmovs >= 3 && !now.flow_all { now.flow_mode = false; return false; }
+    if now.flow_cmovs >= 3 && !now.flow_all { flow_why("eligibility: three cmov"); now.flow_mode = false; return false; }
     // And B2.2's: a function that calls a goose function its C version would
     // inline, or the runtime (a signed / or %), stays in C: the C compilers
     // inline a static callee that is small or called once, and a call from
     // assembly cannot be inlined. A call to a function that can call this
     // one back (recursion) is a call in the C too. (README.)
     let kept = flow_calls_kept(id);
-    if !now.flow_all && !kept { now.flow_mode = false; return false; }
+    if !now.flow_all && !kept { flow_why("eligibility: a call the C inlines"); now.flow_mode = false; return false; }
     // And a division by a constant other than a power of two stays in C: the
     // C compilers multiply by its reciprocal, a few cycles, where div takes
     // some 26; and so does one of 8 or 16 bits, which clang divides with
     // div of 8 or 16 bits, some 3 cycles sooner than div of 32 (and which no
     // X86WP rule steps yet). (README.)
-    if !now.flow_all && flow_divides_by_constant() { now.flow_mode = false; return false; }
+    if !now.flow_all && flow_divides_by_constant() { flow_why("eligibility: a division by a constant or of 8 or 16 bits"); now.flow_mode = false; return false; }
     // And a function some of whose variables live in stack slots: the C
     // compilers' allocators spill better, or not at all (README).
-    if !now.flow_all && now.flow_slots > 0 { now.flow_mode = false; return false; }
+    if !now.flow_all && now.flow_slots > 0 { flow_why("eligibility: stack slots"); now.flow_mode = false; return false; }
     // And one that reads a declared argument from the stack (a seventh or
     // later): the C compilers read it within the instruction that uses it
     // (an add, a cmp of memory), which the backend's forms do not, and
     // calls' seven, nine and ten timed 5% to 12% slower than their C
     // (README).
-    if !now.flow_all && now.flow_stack_args { now.flow_mode = false; return false; }
+    if !now.flow_all && now.flow_stack_args { flow_why("eligibility: an argument on the stack"); now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.
     now.flow_out = if now.flow_max_args > 6 { now.flow_max_args - 6 } else { 0 };
-    now.flow_frame = 8 * (now.flow_slots + now.flow_out);
+    now.flow_frame = 8 * (now.flow_slots + now.flow_out) + now.flow_area;
     if now.flow_calls > 0 && (8 + 8 * pushed_count() + now.flow_frame) % 16 != 0 { now.flow_frame = now.flow_frame + 8; }
     // The file.
     let start = ctx.asm_text.len;
@@ -2986,8 +3225,10 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         // jump to it became the return it holds) is no code.
         if !ctx.ir_blocks[b].labeled && !now.flow_falls { continue; }
         if ctx.ir_blocks[b].labeled { format(ctx.asm_text, block_label(b), ":\n"); }
-        let strategy = ctx.ir_blocks[b].strategy;
+        let strategy = ctx.ir_blocks[b].strategy % SHARE_LOADS;
+        now.opt_share_loads = ctx.ir_blocks[b].strategy >= SHARE_LOADS;
         let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
+        now.opt_share_loads = false;
         strategy_flags(strategy, 144);
         now.asm_failed = false;
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
@@ -3029,9 +3270,9 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     if !ok { return false; }
     // The callees that stay in C are defined with external linkage, and the
     // runtime's helpers the code calls are defined beside the runtime.
-    for c in ctx.flow_callees { ctx.specializations[c].called_from_assembly = true; }
-    now.asm_helpers |= now.flow_helpers;
-    now.asm_helpers |= kinds;
-    if !write_file(path, ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
+    // A candidate (B2.4): its file is written, and the callees that stay in
+    // C and the runtime's helpers it calls are defined for it, only where
+    // the callers rule keeps it in assembly (assemble_program).
+    asm_candidate(id, path, start, now.flow_helpers | kinds);
     return true;
 }

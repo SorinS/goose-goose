@@ -41,7 +41,7 @@ fn numbered(v: IrValue) -> ValueId {
     if v.op == IR_UDIV || v.op == IR_UMOD { cost = 20; }
     if v.op == IR_MLOAD { cost = 5; }
     if v.op == IR_MSTORE || v.op == IR_CHECK { cost = 0; }
-    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD { cost = 0; }
+    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD || v.op == IR_FRAME { cost = 0; }
     if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
     var w = v;
     w.depth = depth + cost;
@@ -914,6 +914,8 @@ recursive fn rebuilt(v: ValueId) -> ValueId {
     if x.map.past > 0 { return the_value(x.map); }
     var n = v;
     if x.op == IR_CONST { n = constant(x.bits, x.signed, x.constant); }
+    // A frame area's address (B2.4): numbered by its offset.
+    else if x.op == IR_FRAME { n = numbered(IrValue { op: IR_FRAME, bits: 64, signed: false, constant: x.constant }); }
     else if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK { n = rebuilt_memory(v); }
     else if x.op == IR_SELECT {
         let c = rebuilt(the_value(x.c)); let a = rebuilt(the_value(x.a));
@@ -1152,7 +1154,7 @@ recursive fn placed(v: ValueId, order: i64) -> ValueId {
     // A variable in a stack slot of its own is loaded again for each reader,
     // just before it, rather than held in a register from its first reader
     // to its last (an argument on the stack is loaded once in a block).
-    if x.op == IR_LOAD && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 { return ir_value(IrValue { op: IR_LOAD, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index }); }
+    if x.op == IR_LOAD && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 && !now.opt_share_loads { return ir_value(IrValue { op: IR_LOAD, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index }); }
     if x.map.past > 0 { return the_value(x.map); }
     var y = x;
     var second_first = order == 2;
@@ -1358,7 +1360,7 @@ fn optimize_block(b: i64) -> ValueId {
     i = last;
     while i >= first {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP && blk.live_out & flow_bit(now.flow_vars + x.index) != 0 { ctx.ir_values[i].uses = 1; }
+        if x.op == IR_KEEP && vs_has(blk.live_out, now.flow_vars + x.index) { ctx.ir_values[i].uses = 1; }
         // A call's arguments and a division that may panic are roots too.
         if x.op == IR_ARG || x.op == IR_EFFECT { ctx.ir_values[i].uses = 1; }
         if ctx.ir_values[i].uses > 0 {
@@ -1379,11 +1381,11 @@ fn optimize_block(b: i64) -> ValueId {
         i++;
     }
     // The roots: the values first, then the roots after them.
-    var kept = 0 as u64;
+    var kept = VarSet {};
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP && x.uses > 0 { rebuilt(the_value(x.a)); kept |= flow_bit(now.flow_vars + x.index); }
+        if x.op == IR_KEEP && x.uses > 0 { rebuilt(the_value(x.a)); kept = vs_with(kept, now.flow_vars + x.index); }
         if x.op == IR_ARG || x.op == IR_EFFECT { rebuilt(the_value(x.a)); }
         i++;
     }
@@ -1400,9 +1402,8 @@ fn optimize_block(b: i64) -> ValueId {
         i++;
     }
     for k in 0..(ctx.ir_vars.len - now.flow_vars) {
-        let bit = (1 as u64) << k;
         // A variable in memory that the block leaves as it was stays there.
-        if blk.live_out & bit != 0 && kept & bit == 0 && !in_memory(now.flow_vars + k) {
+        if vs_has(blk.live_out, now.flow_vars + k) && !vs_has(kept, now.flow_vars + k) && !in_memory(now.flow_vars + k) {
             let v = ctx.ir_vars[now.flow_vars + k];
             ir_value(IrValue { op: IR_KEEP, bits: v.bits, signed: v.signed, a: some_value(block_leaf(k)), boolean: v.boolean, index: k });
         }
@@ -1414,9 +1415,44 @@ fn optimize_block(b: i64) -> ValueId {
 // first, then each root's operands (the variables' in order, then the
 // terminator's, so that a branch's comparison comes last), then the roots.
 // Returns the new terminator; now.opt_first is the new first value.
+// B2.4: a variable in memory whose value is placed is stored at once
+// (flush_memory_keeps), whatever else the block places first: ChaCha20's
+// block loads its sixteen words of state in order, each into a variable,
+// and with the stores of those in slots after all sixteen loads no block
+// fit the registers.
+fn flush_memory_keeps(first: i64, last: i64, done: bool[>..<]&) {
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP && !done[i - first] && in_memory(now.flow_vars + x.index) && ctx.ir_values[the_value(x.a)].map.past > 0 {
+            done[i - first] = true;
+            ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: ctx.ir_values[the_value(x.a)].map, boolean: x.boolean, index: x.index });
+        }
+        i++;
+    }
+}
 fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId {
     now.opt_first = ctx.ir_values.len;
     copied_leaves(first, last);
+    var kept: bool[>..<] = [];
+    for j0 in first..last { kept.push(false); }
+    // Order 5 (B2.4): every value where the lowering made it, the source's
+    // order, its operands before it; a variable in memory stored as soon as
+    // its value is there. For a block of many results over long shared
+    // chains (ChaCha20's double round, inlined: eight quarter rounds), where
+    // placing each result's operands depth first keeps parts of every
+    // quarter round live at once.
+    if order == 5 {
+        var j = first;
+        while j < last {
+            let y = ctx.ir_values[j];
+            if y.op != IR_KEEP && y.op != IR_ARG && y.op != IR_EFFECT && y.op != IR_CONST && y.op != IR_GET && y.op != IR_RESULT && y.op != IR_PARAM {
+                placed(j as ValueId, 0);
+                flush_memory_keeps(first, last, kept);
+            }
+            j++;
+        }
+    }
     // B2.3: a block with loads, stores or bounds checks places them first,
     // and its divisions, in the block's order (`seq`), whatever the order of
     // its results: a load after the stores before it and before those after
@@ -1485,6 +1521,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
                     for t in q..r { placed(ctx.mem_ops[t], order); }
                     q = r;
                 } else { placed(v, order); q++; }
+                if now.flow_new { flush_memory_keeps(first, last, kept); }
             }
             if end < ctx.mem_ops.len { placed(ctx.mem_ops[end], order); }
             k = end + 1;
@@ -1498,7 +1535,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
             let v = placed(the_value(x.a), order);
             // A variable in memory is stored as soon as its value is there,
             // which frees its register.
-            if x.op == IR_KEEP && in_memory(now.flow_vars + x.index) { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(v), boolean: x.boolean, index: x.index }); }
+            if x.op == IR_KEEP && in_memory(now.flow_vars + x.index) && !kept[k - first] { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(v), boolean: x.boolean, index: x.index }); }
         }
         i++;
     }

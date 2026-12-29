@@ -6,7 +6,7 @@
 // B2.3 the quarter round over the u32[16] state compiles too (--all: its
 // calls, which the C inlines, keep it in C otherwise); the block function's
 // local copy of the state and its calls with a reference do not yet.
-// asm: qr_step qr_b12 qr_d8 qr_b7 add32 quarter_round
+// asm: qr_step qr_b12 qr_d8 qr_b7 add32 quarter_round chacha_block
 
 fn qr_step(a: u32, b: u32, d: u32) -> u32 { let s = a + b; let t = d ^ s; return (t << 16) | (t >> 16); }
 fn qr_b12(b: u32, c: u32, d: u32) -> u32 { let t = b ^ (c + d); return (t << 12) | (t >> 20); }

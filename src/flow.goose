@@ -115,17 +115,33 @@ struct IrBlock {
     other: i64 = -1,
     refs: i64 = 0,
     header: bool = false,
-    live_in: u64 = 0,
-    live_out: u64 = 0,
-    uses: u64 = 0,
-    defs: u64 = 0,
+    live_in: VarSet = VarSet {},
+    live_out: VarSet = VarSet {},
+    uses: VarSet = VarSet {},
+    defs: VarSet = VarSet {},
     reached: bool = false,
     place: i64 = -1,
     labeled: bool = false,
     strategy: i64 = 0,
     sfirst: i64 = -1,
     slast: i64 = -1,
+    depth: i64 = 0,
 }
+// A set of the function's variables, variable now.flow_vars + k at bit k %
+// 64 of word k / 64: since B2.4 an inlined callee's parameters and locals
+// are variables of its caller too, more than the 64 of a word.
+const FLOW_VARIABLES = 512;
+struct VarSet { w: u64[8] = [0; 8] }
+fn vs_has(s: VarSet, v: i64) -> bool { let k = v - now.flow_vars; return (s.w[k >> 6] >> (k & 63)) & 1 != 0; }
+fn vs_with(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; t.w[k >> 6] |= (1 as u64) << (k & 63); return t; }
+fn vs_union(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] |= b.w[k]; } return t; }
+fn vs_minus(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] &= ~b.w[k]; } return t; }
+fn vs_meets(a: VarSet, b: VarSet) -> bool { for k in 8 { if a.w[k] & b.w[k] != 0 { return true; } } return false; }
+fn vs_equal(a: VarSet, b: VarSet) -> bool { for k in 8 { if a.w[k] != b.w[k] { return false; } } return true; }
+// Whether variable v is live into or out of block b.
+fn live_into(b: i64, v: i64) -> bool { let k = v - now.flow_vars; return (ctx.ir_blocks[b].live_in.w[k >> 6] >> (k & 63)) & 1 != 0; }
+fn live_out_of(b: i64, v: i64) -> bool { let k = v - now.flow_vars; return (ctx.ir_blocks[b].live_out.w[k >> 6] >> (k & 63)) & 1 != 0; }
+
 // A variable: the local it is (none for a hidden one), its type, its
 // argument's position for a parameter, whether anything assigns it after
 // its definition, its value in the block being lowered and whether the
@@ -162,8 +178,16 @@ struct FlowArm { current: MaybeValue, dirty: bool }
 // A move at a block's end, or at the function's entry: the low `width`
 // bits of register src, or the constant `value` where src is -1, into dst.
 struct FlowMove { dst: i64, src: i64, value: u64 = 0, width: i64 = 64, done: bool = false }
-// A local's variable, and for a range's binding the index it reads.
-struct FlowName { symbol: SymbolId, variable: i64, view_bits: i64 = 0, view_signed: bool = false, len_var: i64 = -1, kind: i64 = 0 }
+// A local's variable, and for a range's binding the index it reads. Since
+// B2.4 also: a name of a constant (FLOW_CONSTANT, `constant`); a local array
+// in the frame (MEM_LOCAL, at `frame` among its areas) or in variables
+// (MEM_ELEMS, `count` of them from `variable`, for `root`, the array's own
+// local); a struct argument of SysV's MEMORY class (MEM_STRUCT, `words`
+// eightbytes from `variable`).
+// A range's binding knows (B2.4) that it is at least 0 (`ranged`) and below
+// `hi_const` (where that is 0 or more) or the length of slice `hi_slice`,
+// which its loop does not change: an index of it there is no check.
+struct FlowName { symbol: SymbolId, variable: i64, view_bits: i64 = 0, view_signed: bool = false, len_var: i64 = -1, kind: i64 = 0, constant: u64 = 0, frame: i64 = -1, count: i64 = 0, root: MaybeSymbol = MaybeSymbol {}, words: i64 = 0, ranged: bool = false, hi_const: i64 = -1, hi_slice: MaybeSymbol = MaybeSymbol {} }
 // A loop-invariant expression computed before its loop, into a variable.
 struct FlowHoist { node: NodeId, variable: i64, constant: u64 = 0, bits: i64 = 0 }
 
@@ -176,15 +200,29 @@ fn flow_signed(ty: TypeId) -> bool { return ctx.types[ty].kind != T_BOOL && ir_s
 fn flow_boolean(ty: TypeId) -> bool { return ctx.types[ty].kind == T_BOOL; }
 
 fn flow_fail() { now.flow_failed = true; }
+// The lowering failed for a reason --why reports (the first one).
+fn flow_fail_why(reason: const u8[:]) {
+    if !now.flow_failed && now.flow_why.len == 0 { now.flow_why = reason; }
+    now.flow_failed = true;
+}
+fn flow_why(reason: const u8[:]) { if now.flow_why.len == 0 { now.flow_why = reason; } }
 fn flow_constant(bits: i64, signed: bool, c: u64) -> ValueId { return ir_value(IrValue { op: IR_CONST, bits: bits, signed: signed, constant: wrapped(c, bits, signed) }); }
 // A boolean as the constant a register holds: 1 or 0.
 fn bit_of(c: bool) -> u64 { if c { return 1; } return 0; }
 fn flow_bool(c: bool) -> ValueId { return ir_value(IrValue { op: IR_CONST, bits: 8, signed: false, boolean: true, constant: bit_of(c) }); }
 
-fn flow_new_block() -> i64 { ctx.ir_blocks.push(IrBlock {}); return ctx.ir_blocks.len - 1; }
+fn flow_new_block() -> i64 { ctx.ir_blocks.push(IrBlock { depth: now.flow_depth }); return ctx.ir_blocks.len - 1; }
 fn flow_open() -> bool { return now.flow_block >= 0; }
-// Starts block b: no variable has a value in it yet.
+// Starts block b: no variable has a value in it yet. An inlined body's
+// return that left its block open first jumps to the code after the call.
 fn flow_start(b: i64) {
+    let open = ctx.flow_inlines.len;
+    if open > 0 && ctx.flow_inlines[open - 1].pending >= 0 {
+        let p = ctx.flow_inlines[open - 1].pending;
+        ctx.flow_inlines[open - 1].pending = -1;
+        now.flow_block = p;
+        flow_jump(ctx.flow_inlines[open - 1].join);
+    }
     ctx.ir_blocks[b].first = ctx.ir_values.len;
     now.flow_block = b;
     for v in now.flow_vars..ctx.ir_vars.len { ctx.ir_vars[v].current = MaybeValue {}; ctx.ir_vars[v].dirty = false; ctx.ir_vars[v].leaf = MaybeValue {}; }
@@ -223,12 +261,12 @@ fn flow_enter(b: i64) {
 // ---- Variables --------------------------------------------------------------
 
 fn flow_new_variable(symbol: MaybeSymbol, ty: TypeId) -> i64 {
-    if ctx.ir_vars.len - now.flow_vars >= 64 { flow_fail(); }
+    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); }
     ctx.ir_vars.push(IrVariable { symbol: symbol, bits: flow_bits(ty), signed: flow_signed(ty), boolean: flow_boolean(ty) });
     return ctx.ir_vars.len - 1;
 }
 fn flow_hidden(bits: i64, signed: bool) -> i64 {
-    if ctx.ir_vars.len - now.flow_vars >= 64 { flow_fail(); }
+    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); }
     ctx.ir_vars.push(IrVariable { bits: bits, signed: signed, assigned: true });
     return ctx.ir_vars.len - 1;
 }
@@ -355,12 +393,14 @@ fn flow_not(v: ValueId) -> ValueId {
 // ---- Calls ---------------------------------------------------------------------
 
 // Whether evaluating a part calls a function: a call that is no builtin, or
-// a signed / or %, which calls the runtime.
+// a signed / or %, which calls the runtime. Since B2.4 a call that is
+// inlined straight (inline.goose) calls nothing and ends no block, and one
+// inlined with branches ends the block as a call does.
 recursive fn flow_has_call(part: MaybeNode) -> bool {
     if part.past == 0 { return false; }
     let x = ctx.nodes[the_node(part)];
     if x.tag == N_FUNCTION { return false; }
-    if x.tag == N_CALL && x.builtin == 0 { return true; }
+    if x.tag == N_CALL && x.builtin == 0 && !(x.callee.past > 0 && inline_straight(the_spec(x.callee))) { return true; }
     if x.tag == N_BINARY && x.ty.past > 0 && flow_signed_division(the_node(part)) { return true; }
     if flow_has_call(x.a) || flow_has_call(x.b) || flow_has_call(x.c) { return true; }
     var e = x.first.past;
@@ -431,16 +471,20 @@ fn flow_argument(v: ValueId) -> ValueId {
 // drops them after), the stack base after them, and starts the block after
 // it. Returns the result, a
 // leaf in rax, where `bits` is not 0.
-fn flow_emit_call(callee: i64, mark: i64, bits: i64, signed: bool, boolean: bool, base: bool) -> MaybeValue {
-    var k = 0;
+// Since B2.4 each argument's eightbyte has its slot (ctx.flow_call_slots,
+// beside ctx.flow_call_args): 0 to 5 the registers, 6 on the stack; the
+// stack base's is `base_slot` (-1 for none).
+fn flow_emit_call(callee: i64, mark: i64, bits: i64, signed: bool, boolean: bool, base_slot: i64) -> MaybeValue {
+    var top = 0;
     for i in mark..ctx.flow_call_args.len {
         let v = flow_argument(ctx.flow_call_args[i]);
         let y = ctx.ir_values[v];
-        ir_value(IrValue { op: IR_ARG, bits: y.bits, signed: y.signed, a: some_value(v), boolean: y.boolean, index: k });
-        k++;
+        let slot = ctx.flow_call_slots[i];
+        ir_value(IrValue { op: IR_ARG, bits: y.bits, signed: y.signed, a: some_value(v), boolean: y.boolean, index: slot });
+        if slot + 1 > top { top = slot + 1; }
     }
-    if base { ir_value(IrValue { op: IR_ARG, bits: 64, signed: true, a: some_value(flow_read(flow_base())), index: k }); k++; }
-    if k > now.flow_max_args { now.flow_max_args = k; }
+    if base_slot >= 0 { ir_value(IrValue { op: IR_ARG, bits: 64, signed: true, a: some_value(flow_read(flow_base())), index: base_slot }); if base_slot + 1 > top { top = base_slot + 1; } }
+    if top > now.flow_max_args { now.flow_max_args = top; }
     let after = flow_new_block();
     flow_end(IR_CALL, MaybeValue {}, after, -1);
     ctx.ir_values[ctx.ir_values.len - 1].index = callee;
@@ -465,48 +509,93 @@ recursive fn flow_call(n: NodeId, statement: bool) -> MaybeValue {
     let spec = ctx.specializations[id];
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
     if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.body.past == 0 { flow_fail(); return MaybeValue {}; }
+    // B2.4: a callee the C inlines, lowered in place (inline.goose); one the
+    // values around this call took for straight but that is not inlined
+    // here after all (too deep) is no call this lowering can make.
+    if flow_inlinable(id) { return flow_inline(n, id, statement); }
+    if inline_straight(id) { flow_fail(); return MaybeValue {}; }
     var bits = 0; var signed = false; var boolean = false;
     if spec.result.past > 0 && ctx.types[the_type(spec.result)].kind != T_VOID {
         let r = the_type(spec.result);
+        // A struct result is taken where a struct value is (memory.goose's
+        // mem_call_struct).
         if flow_bits(r) == 0 || ctx.types[r].size_class != 0 { flow_fail(); return MaybeValue {}; }
         bits = flow_bits(r); signed = flow_signed(r); boolean = flow_boolean(r);
     }
     if bits == 0 && !statement { flow_fail(); return MaybeValue {}; }
-    // The arguments, each kept across the calls the arguments after it make.
+    let args = ctx.flow_call_args.len;
+    let slots = ctx.flow_call_slots.len;
+    let base_slot = flow_call_arguments(n, id, false);
+    if base_slot < 0 { flow_fail(); return MaybeValue {}; }
+    ctx.flow_callees.push(id);
+    let r = flow_emit_call(id, args, bits, signed, boolean, base_slot);
+    ctx.flow_call_args.resize(args); ctx.flow_call_slots.resize(slots);
+    return r;
+}
+// The arguments of call n of function id, as c_call evaluates them (each
+// kept across the calls the arguments after it make), pushed on
+// ctx.flow_call_args as eightbytes with their slots in ctx.flow_call_slots,
+// as SysV places them (B2.4): a scalar's and a reference's one in the next
+// register; a slice's two, and a struct's of the INTEGER class (16 bytes or
+// fewer, every field at its alignment) its one or two, in registers or on
+// the stack together, which leaves a register for the arguments after; a
+// struct of the MEMORY class on the stack, its bytes in order. `hidden`: a
+// struct result's pointer takes rdi first. Returns the stack base's slot,
+// or -1 where an argument is not one the lowering takes.
+fn flow_call_arguments(n: NodeId, id: SpecId, hidden: bool) -> i64 {
+    let x = ctx.nodes[n];
+    let spec = ctx.specializations[id];
     let mark = ctx.flow_carries.len;
     var e = x.first.past; var p = ctx.nodes[spec.parameters].first.past;
     while e > 0 && p > 0 {
         let expected = symbol_type(the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol));
-        if flow_bits(expected) == 0 { flow_fail(); return MaybeValue {}; }
         let arg = ctx.edges[e - 1].value;
-        let v = flow_expression(arg);
-        if v.past == 0 || now.flow_failed || !flow_open() { flow_fail(); return MaybeValue {}; }
-        var w = the_value(v);
-        if flow_boolean(expected) { if !ctx.ir_values[w].boolean { flow_fail(); return MaybeValue {}; } }
-        else {
-            if ctx.ir_values[w].boolean { flow_fail(); return MaybeValue {}; }
-            w = ir_convert(w, expected);
-        }
         let next = ctx.edges[e - 1].next.past;
         var later = false;
         var f = next;
         while f > 0 { if flow_has_call(some_node(ctx.edges[f - 1].value)) { later = true; } f = ctx.edges[f - 1].next.past; }
-        if later { ctx.flow_carries.push(flow_carry(w)); }
-        else { ctx.flow_carries.push(FlowCarry { variable: -2, value: w }); }
+        if !flow_push_argument(arg, expected, later, false) { return -1; }
         e = next; p = ctx.edges[p - 1].next.past;
     }
-    if e > 0 || p > 0 { flow_fail(); return MaybeValue {}; }
-    let args = ctx.flow_call_args.len;
-    for i in mark..ctx.flow_carries.len {
-        let c = ctx.flow_carries[i];
-        if c.variable == -2 { ctx.flow_call_args.push(c.value as ValueId); }
-        else { ctx.flow_call_args.push(flow_uncarry(c)); }
+    if e > 0 || p > 0 { return -1; }
+    var gpr = if hidden { 1 } else { 0 };
+    var stack = 0;
+    var k = mark;
+    p = ctx.nodes[spec.parameters].first.past;
+    while p > 0 {
+        let ty = symbol_type(the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol));
+        let kind = mem_kind(ty);
+        if kind == MEM_STRUCT {
+            // Its fields packed into eightbytes, as its bytes lie.
+            let words = mem_eightbytes(ty);
+            let w0 = ctx.flow_call_args.len;
+            for w in words { ctx.flow_call_args.push(mem_constant64(0)); ctx.flow_call_slots.push(0); }
+            var off = 0;
+            var g = ctx.types[ty].first.past;
+            while g > 0 {
+                let ft = ctx.fielddefs[g - 1].ty;
+                mem_pack_field(w0, off, ft, flow_pulled(ctx.flow_carries[k])); k++;
+                off += ctx.types[ft].bytes;
+                g = ctx.fielddefs[g - 1].next.past;
+            }
+            let memory = !mem_in_registers(ty);
+            for w in words {
+                if !memory && gpr + words <= 6 { ctx.flow_call_slots[w0 + w] = gpr + w; }
+                else { ctx.flow_call_slots[w0 + w] = 6 + stack + w; }
+            }
+            if !memory && gpr + words <= 6 { gpr += words; } else { stack += words; }
+        } else {
+            let words = if kind == MEM_SLICE { 2 } else { 1 };
+            for w in words {
+                ctx.flow_call_args.push(flow_pulled(ctx.flow_carries[k])); k++;
+                ctx.flow_call_slots.push(if gpr + words <= 6 { gpr + w } else { 6 + stack + w });
+            }
+            if gpr + words <= 6 { gpr += words; } else { stack += words; }
+        }
+        p = ctx.edges[p - 1].next.past;
     }
     ctx.flow_carries.resize(mark);
-    ctx.flow_callees.push(id);
-    let r = flow_emit_call(id, args, bits, signed, boolean, true);
-    ctx.flow_call_args.resize(args);
-    return r;
+    return if gpr < 6 { gpr } else { 6 + stack };
 }
 // a / b or a % b of an integer type, as c_binary computes it: an unsigned
 // one in the block, a signed one by the runtime's gg_div or gg_mod on both
@@ -520,12 +609,103 @@ fn flow_divide(op: const u8[:], ty: TypeId, a: ValueId, b: ValueId) -> MaybeValu
         return some_value(v);
     }
     let mark = ctx.flow_call_args.len;
-    ctx.flow_call_args.push(ir_convert_to(a, 64, true));
-    ctx.flow_call_args.push(ir_convert_to(b, 64, true));
+    let slots = ctx.flow_call_slots.len;
+    ctx.flow_call_args.push(ir_convert_to(a, 64, true)); ctx.flow_call_slots.push(0);
+    ctx.flow_call_args.push(ir_convert_to(b, 64, true)); ctx.flow_call_slots.push(1);
     now.flow_helpers |= 1 << (if op == "/" { HELPER_DIV } else { HELPER_MOD });
-    let r = flow_emit_call(-1 - (if op == "/" { HELPER_DIV } else { HELPER_MOD }), mark, 64, true, false, false);
-    ctx.flow_call_args.resize(mark);
+    let r = flow_emit_call(-1 - (if op == "/" { HELPER_DIV } else { HELPER_MOD }), mark, 64, true, false, -1);
+    ctx.flow_call_args.resize(mark); ctx.flow_call_slots.resize(slots);
     return some_value(ir_convert_to(the_value(r), bits, signed));
+}
+// B2.4: `return f(...)` in f itself (no inlined body's, a call of every
+// scalar argument): the arguments evaluated as the call would evaluate them,
+// written into the parameters, and a jump to the start of the body, a loop
+// as clang makes of tail recursion.
+recursive fn flow_self_tail(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return flow_self_tail(the_node(x.a)); }
+    if x.tag != N_CALL || x.builtin != 0 || x.callee.past == 0 || ctx.flow_inlines.len > 0 || now.flow_tail_block < 0 { return false; }
+    return some_spec(the_spec(x.callee)).past == now.flow_spec.past;
+}
+fn flow_tail_self(n: NodeId) {
+    var c = n;
+    while ctx.nodes[c].tag == N_UNARY && ctx.tokens[ctx.nodes[c].token].text == "(" { c = the_node(ctx.nodes[c].a); }
+    let x = ctx.nodes[c];
+    let spec = ctx.specializations[the_spec(x.callee)];
+    let mark = ctx.flow_carries.len;
+    var e = x.first.past; var p = ctx.nodes[spec.parameters].first.past;
+    while e > 0 && p > 0 {
+        let expected = symbol_type(the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol));
+        let arg = ctx.edges[e - 1].value;
+        let next = ctx.edges[e - 1].next.past;
+        var later = false;
+        var f = next;
+        while f > 0 { if flow_has_call(some_node(ctx.edges[f - 1].value)) { later = true; } f = ctx.edges[f - 1].next.past; }
+        if !flow_push_argument(arg, expected, later, false) { flow_fail(); return; }
+        e = next; p = ctx.edges[p - 1].next.past;
+    }
+    if e > 0 || p > 0 || !flow_open() { flow_fail(); return; }
+    // Each parameter's variables: a scalar's, a reference's pointer, a
+    // slice's pointer and length, a struct's fields.
+    var k = mark;
+    p = ctx.nodes[spec.parameters].first.past;
+    while p > 0 {
+        let ps = the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol);
+        let ty = symbol_type(ps);
+        let kind = mem_kind(ty);
+        let view = flow_view_of(ps);
+        if kind == MEM_NONE {
+            let v = flow_variable_of(ps);
+            if v < 0 { flow_fail(); return; }
+            flow_write(v, flow_pulled(ctx.flow_carries[k])); k++;
+        } else if kind == MEM_REF {
+            if view.kind != MEM_REF || view.variable < 0 || ctx.flow_carries[k].variable == -3 { flow_fail(); return; }
+            flow_write(view.variable, flow_pulled(ctx.flow_carries[k])); k++;
+        } else if kind == MEM_SLICE {
+            flow_write(view.variable, flow_pulled(ctx.flow_carries[k])); flow_write(view.len_var, flow_pulled(ctx.flow_carries[k + 1])); k += 2;
+        } else {
+            var off = 0;
+            var g = ctx.types[ty].first.past;
+            while g > 0 {
+                let fv = mem_field_variable(ps, off);
+                if fv < 0 { flow_fail(); return; }
+                flow_write(fv, flow_pulled(ctx.flow_carries[k])); k++;
+                off += ctx.types[ctx.fielddefs[g - 1].ty].bytes;
+                g = ctx.fielddefs[g - 1].next.past;
+            }
+        }
+        p = ctx.edges[p - 1].next.past;
+    }
+    ctx.flow_carries.resize(mark);
+    flow_jump(now.flow_tail_block);
+}
+// Whether a function's body returns a call of itself, by `return f(...)` or
+// as its value, every parameter a scalar: it gets a block to jump back to.
+recursive fn flow_has_self_tail(part: MaybeNode, id: SpecId) -> bool {
+    if part.past == 0 { return false; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_FUNCTION { return false; }
+    if x.tag == N_RETURN && child_count(the_node(part)) == 1 {
+        var r = the_node(first_child(the_node(part)));
+        while ctx.nodes[r].tag == N_UNARY && ctx.nodes[r].a.past > 0 && ctx.tokens[ctx.nodes[r].token].text == "(" { r = the_node(ctx.nodes[r].a); }
+        let y = ctx.nodes[r];
+        if y.tag == N_CALL && y.builtin == 0 && y.callee.past > 0 && the_spec(y.callee) == id { return true; }
+    }
+    if flow_has_self_tail(x.a, id) || flow_has_self_tail(x.b, id) || flow_has_self_tail(x.c, id) { return true; }
+    var e = x.first.past;
+    while e > 0 { if flow_has_self_tail(some_node(ctx.edges[e - 1].value), id) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+fn flow_scalar_parameters(id: SpecId) -> bool {
+    var e = ctx.nodes[ctx.specializations[id].parameters].first.past;
+    while e > 0 {
+        let sym = ctx.nodes[ctx.edges[e - 1].value].symbol;
+        if sym.past == 0 { return false; }
+        let ty = symbol_type(the_symbol(sym));
+        if flow_bits(ty) == 0 && mem_kind(ty) == MEM_NONE { return false; }
+        e = ctx.edges[e - 1].next.past;
+    }
+    return true;
 }
 // `a && b` or `a || b` where b may call or panic: b evaluated only where a
 // does not decide, as the C's `if` does, into a hidden boolean.
@@ -562,6 +742,14 @@ recursive fn flow_expression(n: NodeId) -> MaybeValue {
     if x.tag == N_MEMBER || x.tag == N_INDEX { return mem_expression(n); }
     if x.tag == N_NAME {
         if x.symbol.past == 0 { return MaybeValue {}; }
+        // A name of a constant (B2.4: an inlined parameter, an unrolled
+        // loop's binding).
+        let named = flow_view_of(the_symbol(x.symbol));
+        if named.kind == FLOW_CONSTANT {
+            if symbol_type(the_symbol(x.symbol)) != ty { return MaybeValue {}; }
+            if flow_boolean(ty) { return some_value(flow_bool(named.constant != 0)); }
+            return some_value(flow_constant(flow_bits(ty), flow_signed(ty), named.constant));
+        }
         let v = flow_variable_of(the_symbol(x.symbol));
         if v < 0 || symbol_type(the_symbol(x.symbol)) != ty { return MaybeValue {}; }
         let view = flow_view_of(the_symbol(x.symbol));
@@ -698,6 +886,8 @@ fn flow_store(dest: i64, v: ValueId) {
     if dest == FLOW_RETURN {
         var r = v;
         if !ctx.ir_values[v].boolean { r = ir_convert_to(v, now.flow_result_bits, now.flow_result_signed); }
+        // In an inlined body (B2.4): the callee's result.
+        if ctx.flow_inlines.len > 0 { flow_inline_return(some_value(r)); return; }
         flow_end(IR_RETURN, some_value(r), -1, -1);
         return;
     }
@@ -767,6 +957,8 @@ recursive fn flow_into(n: NodeId, dest: i64) {
         flow_statement(n);
         return;
     }
+    // A call of the function itself as its result (B2.4): a jump back.
+    if dest == FLOW_RETURN && flow_self_tail(n) { flow_tail_self(n); return; }
     // A struct result (memory.goose).
     if dest == FLOW_RETURN && now.flow_result_struct.past > 0 { mem_return_struct(n); return; }
     let v = flow_expression(n);
@@ -794,7 +986,7 @@ fn flow_assign_select(n: NodeId) -> bool {
     // Each arm run on the values the variables have here; what each
     // assigns is its value after the arm.
     let count = ctx.ir_vars.len;
-    var before = ctx.flow_arm.len;
+    let before = ctx.flow_arm.len;
     for v in now.flow_vars..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].dirty }); ctx.ir_vars[v].written = false; }
     let ran = flow_arm_run(x.b);
     if !ran { flow_fail(); return true; }
@@ -1132,7 +1324,7 @@ recursive fn flow_statement(n: NodeId) {
         if value.past == 0 || ctx.ir_values[the_value(value)].boolean != ctx.ir_vars[v].boolean { flow_fail(); return; }
         flow_write(v, the_value(value));
         // Lowered again for registers: a block after each binding.
-        if now.flow_split && flow_open() && ctx.ir_values[the_value(value)].op != IR_CONST {
+        if now.flow_split && flow_open() && ctx.ir_values[the_value(value)].op != IR_CONST && ctx.flow_inlines.len == 0 {
             let next = flow_new_block();
             flow_jump(next);
             flow_start(next);
@@ -1156,7 +1348,7 @@ recursive fn flow_statement(n: NodeId) {
         // Lowered again for registers: a block after each assignment too,
         // where values of many variables are live at once (tests/b4's
         // double_round: sixteen words of state and the pointer).
-        if now.flow_split && flow_open() && ctx.ir_values[the_value(value)].op != IR_CONST && now.flow_split_assignments {
+        if now.flow_split && flow_open() && ctx.ir_values[the_value(value)].op != IR_CONST && now.flow_split_assignments && ctx.flow_inlines.len == 0 {
             let next = flow_new_block();
             flow_jump(next);
             flow_start(next);
@@ -1168,8 +1360,21 @@ recursive fn flow_statement(n: NodeId) {
         let inner = the_node(x.a);
         let t = ctx.nodes[inner].tag;
         if t == N_RETURN || t == N_BREAK || t == N_CONTINUE || t == N_IF || t == N_BLOCK || t == N_WHILE || t == N_LOOP || t == N_FOR || t == N_EARLY { flow_statement(inner); return; }
-        // A call for what it does, its value unused.
-        if t == N_CALL { flow_call(inner, true); return; }
+        // A call for what it does, its value unused. Lowered again for
+        // registers (B2.4): a block after each call of the function's own
+        // statements that is inlined, so that each inlined body's values
+        // are in a block of their own and its results in variables
+        // (ChaCha20's block: a quarter round a block).
+        if t == N_CALL {
+            let before = now.flow_block;
+            flow_call(inner, true);
+            if now.flow_split_inline && ctx.flow_inlines.len == 0 && flow_open() && now.flow_block == before {
+                let next = flow_new_block();
+                flow_jump(next);
+                flow_start(next);
+            }
+            return;
+        }
         // A pure expression's value, unused: nothing to compute (but a
         // division, which may panic, as a root of its own).
         if flow_expression(inner).past == 0 { flow_fail(); }
@@ -1177,10 +1382,14 @@ recursive fn flow_statement(n: NodeId) {
     }
     if x.tag == N_RETURN {
         // `return;` of a function of no result.
-        if now.flow_result_void && x.a.past == 0 && child_count(n) == 0 { flow_end(IR_RETURN, MaybeValue {}, -1, -1); return; }
+        if now.flow_result_void && x.a.past == 0 && child_count(n) == 0 {
+            if ctx.flow_inlines.len > 0 { flow_inline_return(MaybeValue {}); return; }
+            flow_end(IR_RETURN, MaybeValue {}, -1, -1); return;
+        }
         if x.a.past > 0 || child_count(n) != 1 { flow_fail(); return; }
         let r = the_node(first_child(n));
         let t = ctx.nodes[r].tag;
+        if flow_self_tail(r) { flow_tail_self(r); return; }
         if (t == N_IF && !flow_selectable(r)) || t == N_BLOCK { flow_into(r, FLOW_RETURN); return; }
         if now.flow_result_struct.past > 0 { mem_return_struct(r); return; }
         let v = flow_expression(r);
@@ -1197,51 +1406,103 @@ recursive fn flow_statement(n: NodeId) {
     if x.tag == N_IF || x.tag == N_BLOCK { flow_into(n, FLOW_DISCARD); return; }
     if x.tag == N_WHILE {
         // Rotated: the test before the loop and again at its bottom.
-        let hoisted = flow_hoist(n, x.a, x.b);
+        let hmark = ctx.flow_hoists.len;
+        flow_hoist(n, x.a, x.b);
         let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
         ctx.ir_blocks[body].header = true;
+        ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
         flow_condition(the_node(x.a), body, exit);
+        let cmark = ctx.flow_controls.len;
         ctx.flow_controls.push(FlowControl { again: latch, done: exit });
+        now.flow_depth++;
         flow_enter(body);
         flow_into(the_node(x.b), FLOW_DISCARD);
-        ctx.flow_controls.pop();
+        ctx.flow_controls.resize(cmark);
         flow_enter(latch);
         flow_condition(the_node(x.a), body, exit);
-        flow_unhoist(hoisted);
+        now.flow_depth--;
+        ctx.flow_hoists.resize(hmark);
         flow_enter(exit);
         return;
     }
     if x.tag == N_LOOP {
-        let hoisted = flow_hoist(n, x.a, MaybeNode {});
+        let hmark = ctx.flow_hoists.len;
+        flow_hoist(n, x.a, MaybeNode {});
         let body = flow_new_block(); let exit = flow_new_block();
         ctx.ir_blocks[body].header = true;
+        ctx.ir_blocks[body].depth = now.flow_depth + 1;
+        let cmark = ctx.flow_controls.len;
         ctx.flow_controls.push(FlowControl { again: body, done: exit });
+        now.flow_depth++;
         flow_enter(body);
         flow_into(the_node(x.a), FLOW_DISCARD);
-        ctx.flow_controls.pop();
+        ctx.flow_controls.resize(cmark);
         if flow_open() { flow_jump(body); }
-        flow_unhoist(hoisted);
+        now.flow_depth--;
+        ctx.flow_hoists.resize(hmark);
         flow_enter(exit);
         return;
     }
     if x.tag == N_EARLY {
         let exit = flow_new_block();
+        let cmark = ctx.flow_controls.len;
         ctx.flow_controls.push(FlowControl { again: -1, done: exit });
         flow_into(the_node(x.a), FLOW_DISCARD);
-        ctx.flow_controls.pop();
+        ctx.flow_controls.resize(cmark);
         flow_enter(exit);
         return;
     }
     if x.tag == N_FOR { flow_for(n); return; }
     flow_fail();
 }
+// Whether a part breaks or continues a loop of its own enclosing (one in a
+// loop inside it is that loop's).
+recursive fn flow_has_jump(part: MaybeNode) -> bool {
+    if part.past == 0 { return false; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_BREAK || x.tag == N_CONTINUE || x.tag == N_RETURN { return true; }
+    if x.tag == N_FUNCTION { return false; }
+    if flow_has_jump(x.a) || flow_has_jump(x.b) || flow_has_jump(x.c) { return true; }
+    var e = x.first.past;
+    while e > 0 { if flow_has_jump(some_node(ctx.edges[e - 1].value)) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+// Whether variable v is one the loop whose variants start at `mark` may
+// change: the variable of a local it assigns, or of a slice it assigns.
+fn flow_var_variant(v: i64, mark: i64) -> bool {
+    for k in now.flow_names..ctx.flow_names.len {
+        let f = ctx.flow_names[k];
+        if (f.variable == v || f.len_var == v) && flow_is_variant(f.symbol, mark) { return true; }
+    }
+    return false;
+}
+// B2.4: a loop of a constant trip count of at most 16, whose body neither
+// breaks, continues nor returns nor holds a loop, and is at most 512 nodes
+// in all (counting the callees it inlines), is unrolled whole: the body
+// once for each value, its binding that constant. What it indexes with the
+// binding then has constant indices (a local array stays in variables).
+const UNROLL_TRIPS = 16;
+const UNROLL_NODES = 512;
+fn flow_unrollable(body: MaybeNode, trips: u64) -> bool {
+    if trips == 0 || trips > 16 { return false; }
+    if flow_has_jump(body) || flow_has_loop(body) { return false; }
+    return estimate_nodes(body) * (trips as! i64) <= UNROLL_NODES;
+}
 // `for i in lo..hi` and `for i in n` (lo 0): the index a hidden variable of
 // the binding's type T, which holds every value from lo to hi and so stays
 // exact in T, where goose-goose's C counts in int64 and compares with hi's
 // type; the bound hi computed once, before the loop; rotated as `while`.
+// Since B2.4 also `for x in s` and `for x, i in s` over a slice or a fixed
+// array of scalars (flow_for_each), and loops unrolled whole.
 recursive fn flow_for(n: NodeId) {
     let x = ctx.nodes[n];
-    if x.flags != 0 || x.first.past > 0 || x.a.past == 0 || x.b.past == 0 || x.c.past == 0 { flow_fail(); return; }
+    if x.flags != 0 || x.a.past == 0 || x.b.past == 0 || x.c.past == 0 { flow_fail(); return; }
+    let over_node = ctx.nodes[the_node(x.b)];
+    if over_node.tag != N_RANGE && over_node.ty.past > 0 {
+        let ot = ctx.types[decay(value_of(the_node(x.b))).ty];
+        if ot.kind == T_SLICE || ot.kind == T_ARRAY { flow_for_each(n); return; }
+    }
+    if x.first.past > 0 { flow_fail(); return; }
     let name = ctx.nodes[the_node(x.a)];
     if name.symbol.past == 0 { flow_fail(); return; }
     let ty = symbol_type(the_symbol(name.symbol));
@@ -1262,14 +1523,49 @@ recursive fn flow_for(n: NodeId) {
         lo = some_value(flow_constant(bits, signed, 0)); hi = flow_expression(the_node(x.b));
     }
     if lo.past == 0 || hi.past == 0 || ctx.ir_values[the_value(lo)].boolean || ctx.ir_values[the_value(hi)].boolean { flow_fail(); return; }
+    // Unrolled whole (B2.4): the bounds constants, the trips few.
+    let lcv = ir_convert_to(the_value(lo), bits, signed);
+    let hcv = ir_convert_to(the_value(hi), bits, signed);
+    let lc = ctx.ir_values[lcv];
+    let hc = ctx.ir_values[hcv];
+    if lc.op == IR_CONST && hc.op == IR_CONST {
+        let l = lc.constant; let h0 = hc.constant;
+        let trips = if compared(IR_LT, bits, signed, l, h0) { h0 - l } else { 0 as u64 };
+        if trips == 0 { return; }
+        if flow_unrollable(x.c, trips) {
+            now.flow_new = true;
+            for k in 0..(trips as! i64) {
+                if !flow_open() || now.flow_failed { break; }
+                ctx.flow_names.push(FlowName { symbol: the_symbol(name.symbol), variable: -1, kind: FLOW_CONSTANT, constant: wrapped(l + (k as! u64), bits, signed) });
+                flow_into(the_node(x.c), FLOW_DISCARD);
+            }
+            return;
+        }
+    }
     // An 8- or 16-bit index is kept in 32 bits, extended as its type is:
     // every value it takes, lo to hi, is one of the type, so the 32-bit
     // comparison and sum are the type's, and its binding is the index
     // narrowed exactly.
     let wbits = if bits < 32 { 32 } else { bits };
     let index = flow_hidden(wbits, signed);
-    if wbits != bits { ctx.flow_names.push(FlowName { symbol: the_symbol(name.symbol), variable: index, view_bits: bits, view_signed: signed }); }
-    else { flow_name(the_symbol(name.symbol), index); }
+    // What the binding is known to be (B2.4): at least 0 for a constant lo
+    // of 0 or more, below a constant hi, or below a slice's length that the
+    // loop does not change (`for i in 0..s.len`).
+    var named = FlowName { symbol: the_symbol(name.symbol), variable: index };
+    if wbits != bits { named.view_bits = bits; named.view_signed = signed; }
+    if lc.op == IR_CONST && (!signed || (lc.constant as! i64) >= 0) {
+        named.ranged = true;
+        if hc.op == IR_CONST && (!signed || (hc.constant as! i64) >= 0) && hc.constant < 2147483648 { named.hi_const = hc.constant as! i64; }
+        let hn = ctx.nodes[the_node(if over.tag == N_RANGE { over.b } else { x.b })];
+        if hn.tag == N_MEMBER && hn.a.past > 0 && hn.field.past == 0 && ctx.tokens[hn.token].text == "len" && ctx.nodes[the_node(hn.a)].tag == N_NAME && ctx.nodes[the_node(hn.a)].symbol.past > 0 {
+            let sv = the_symbol(ctx.nodes[the_node(hn.a)].symbol);
+            let vmark0 = ctx.flow_variant.len;
+            flow_variants(some_node(n));
+            if !flow_is_variant(sv, vmark0) && flow_view_of(sv).kind == MEM_SLICE { named.hi_slice = some_symbol(sv); }
+            ctx.flow_variant.resize(vmark0);
+        }
+    }
+    ctx.flow_names.push(named);
     flow_write(index, ir_convert_to(ir_convert_to(the_value(lo), bits, signed), wbits, signed));
     // The bound: a constant, a variable nothing assigns (read where it is
     // compared), or a hidden variable.
@@ -1283,27 +1579,123 @@ recursive fn flow_for(n: NodeId) {
         let w = ctx.ir_vars[now.flow_vars + hv.index];
         // A hidden variable is an outer loop's, which nothing in this loop
         // assigns; a local, where nothing in this loop assigns it.
-        steady = w.bits == wbits && w.signed == signed && (w.symbol.past == 0 || !flow_is_variant(the_symbol(w.symbol), vmark));
+        steady = w.bits == wbits && w.signed == signed && (w.symbol.past == 0 || !flow_is_variant(the_symbol(w.symbol), vmark)) && !flow_var_variant(now.flow_vars + hv.index, vmark);
     }
     ctx.flow_variant.resize(vmark);
     if hv.op == IR_CONST { bound_is_constant = true; bound_constant = hv.constant; }
     else if steady { bound_variable = now.flow_vars + hv.index; }
     else { bound_variable = flow_hidden(wbits, signed); flow_write(bound_variable, h); }
-    let hoisted = flow_hoist(n, x.c, MaybeNode {});
+    let hmark = ctx.flow_hoists.len;
+        flow_hoist(n, x.c, MaybeNode {});
     let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
     ctx.ir_blocks[body].header = true;
+    ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
     flow_range_test(index, bound_variable, bound_is_constant, bound_constant, body, exit);
+    let cmark = ctx.flow_controls.len;
     ctx.flow_controls.push(FlowControl { again: latch, done: exit });
+    now.flow_depth++;
     flow_enter(body);
     flow_into(the_node(x.c), FLOW_DISCARD);
-    ctx.flow_controls.pop();
+    ctx.flow_controls.resize(cmark);
     flow_enter(latch);
     if flow_open() {
         flow_write(index, ir_value(IrValue { op: IR_ADD, bits: wbits, signed: signed, a: some_value(flow_read(index)), b: some_value(flow_constant(wbits, signed, 1)) }));
         flow_range_test(index, bound_variable, bound_is_constant, bound_constant, body, exit);
     }
-    flow_unhoist(hoisted);
+    now.flow_depth--;
+    ctx.flow_hoists.resize(hmark);
     flow_enter(exit);
+}
+// B2.4: `for x in s` and `for x, i in s` over a slice (a slice variable) or
+// a fixed array of scalars (a reference's, a local's, an element's or a
+// field's), as goose-goose's C runs it: an int64 index from 0, tested
+// against the length at each turn (a slice's read again each time, as the C
+// takes its view again), x the element at the index, unchecked (the test
+// holds the index below the length), i the index; unrolled whole where an
+// array's count is few trips (flow_unrollable).
+recursive fn flow_for_each(n: NodeId) {
+    let x = ctx.nodes[n];
+    now.flow_new = true;
+    let name = ctx.nodes[the_node(x.a)];
+    if name.symbol.past == 0 { flow_fail(); return; }
+    let xs = the_symbol(name.symbol);
+    var over = the_node(x.b);
+    while ctx.nodes[over].tag == N_UNARY && ctx.nodes[over].a.past > 0 && ctx.tokens[ctx.nodes[over].token].text == "(" { over = the_node(ctx.nodes[over].a); }
+    let ot = decay(value_of(over)).ty;
+    let t = ctx.types[ot];
+    let elem = the_type(t.element);
+    if mem_bits(elem) == 0 || symbol_type(xs) != elem || flow_has_call(some_node(over)) { flow_fail(); return; }
+    let array = t.kind == T_ARRAY;
+    if array && (t.flags != 0 || t.count <= 0) { flow_fail(); return; }
+    if !array && (ctx.nodes[over].tag != N_NAME || ctx.nodes[over].symbol.past == 0 || flow_view_of(the_symbol(ctx.nodes[over].symbol)).kind != MEM_SLICE) { flow_fail(); return; }
+    let counter = first_child(n);
+    var cs = MaybeSymbol {};
+    if counter.past > 0 {
+        cs = ctx.nodes[the_node(counter)].symbol;
+        if cs.past == 0 || ir_bits(symbol_type(the_symbol(cs))) == 0 { flow_fail(); return; }
+    }
+    if array && flow_unrollable(x.c, t.count as! u64) {
+        for k in t.count {
+            if !flow_open() || now.flow_failed { break; }
+            let v = mem_iterated(over, mem_constant64(k as! u64), elem);
+            if v.past == 0 || now.flow_failed { flow_fail(); return; }
+            let xv = flow_new_variable(name.symbol, elem);
+            flow_name(xs, xv); flow_write(xv, the_value(v));
+            if cs.past > 0 {
+                let ct = symbol_type(the_symbol(cs));
+                ctx.flow_names.push(FlowName { symbol: the_symbol(cs), variable: -1, kind: FLOW_CONSTANT, constant: wrapped(k as! u64, ir_bits(ct), ir_signed(ct)) });
+            }
+            flow_into(the_node(x.c), FLOW_DISCARD);
+        }
+        return;
+    }
+    let index = flow_hidden(64, true);
+    flow_write(index, mem_constant64(0));
+    let vmark = ctx.flow_variant.len;
+    flow_variants(some_node(n));
+    let steady = array || !flow_is_variant(the_symbol(ctx.nodes[over].symbol), vmark);
+    ctx.flow_variant.resize(vmark);
+    let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
+    ctx.ir_blocks[body].header = true;
+    ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
+    flow_each_test(over, array, t.count, index, body, exit);
+    let cmark = ctx.flow_controls.len;
+    ctx.flow_controls.push(FlowControl { again: latch, done: exit });
+    now.flow_depth++;
+    flow_enter(body);
+    let v = mem_iterated(over, flow_read(index), elem);
+    if v.past == 0 || now.flow_failed { flow_fail(); return; }
+    let xv = flow_new_variable(name.symbol, elem);
+    flow_name(xs, xv); flow_write(xv, the_value(v));
+    if cs.past > 0 {
+        let ct = symbol_type(the_symbol(cs));
+        let cv = flow_new_variable(cs, ct);
+        var named = FlowName { symbol: the_symbol(cs), variable: cv, ranged: steady };
+        if array { named.hi_const = t.count; } else if steady { named.hi_slice = ctx.nodes[over].symbol; }
+        ctx.flow_names.push(named);
+        flow_write(cv, ir_convert_to(flow_read(index), ir_bits(ct), ir_signed(ct)));
+    }
+    flow_into(the_node(x.c), FLOW_DISCARD);
+    ctx.flow_controls.resize(cmark);
+    flow_enter(latch);
+    if flow_open() {
+        flow_write(index, ir_value(IrValue { op: IR_ADD, bits: 64, signed: true, a: some_value(flow_read(index)), b: some_value(mem_constant64(1)) }));
+        flow_each_test(over, array, t.count, index, body, exit);
+    }
+    now.flow_depth--;
+    flow_enter(exit);
+}
+// The test of a for-each loop: the index below the iterable's length, a
+// slice's read now.
+fn flow_each_test(over: NodeId, array: bool, count: i64, index: i64, body: i64, exit: i64) {
+    var len = mem_constant64(count as! u64);
+    if !array {
+        let view = flow_view_of(the_symbol(ctx.nodes[over].symbol));
+        len = flow_read(view.len_var);
+    }
+    let c = flow_compare(IR_LT, flow_read(index), len);
+    if ctx.ir_values[c].op == IR_CONST { flow_jump(if ctx.ir_values[c].constant != 0 { body } else { exit }); return; }
+    flow_end(IR_BRANCH, some_value(c), body, exit);
 }
 fn flow_range_test(index: i64, bound_variable: i64, bound_is_constant: bool, bound_constant: u64, body: i64, exit: i64) {
     let x = ctx.ir_vars[index];
@@ -1332,30 +1724,31 @@ recursive fn flow_has_loop(part: MaybeNode) -> bool {
 fn flow_function(id: SpecId) -> bool {
     let spec = ctx.specializations[id];
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
-    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.result.past == 0 || spec.body.past == 0 { return false; }
+    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.result.past == 0 || spec.body.past == 0 { flow_why("foreign, nested or no body"); return false; }
     let result = the_type(spec.result);
     // An integer or a boolean, or (B2.3) a struct of them, or none.
     let struct_result = mem_kind(result) == MEM_STRUCT;
     let void_result = ctx.types[result].kind == T_VOID;
-    if (flow_bits(result) == 0 && !struct_result && !void_result) || ctx.types[result].size_class != 0 { return false; }
+    if (flow_bits(result) == 0 && !struct_result && !void_result) || ctx.types[result].size_class != 0 { flow_why("its result's type"); return false; }
     // Every name the body declares is an integer or boolean local, or a
     // reference, a slice or a struct value (memory.goose); a struct
     // literal's temporary is nothing the lowering keeps.
     for s in ctx.symbols {
         if s.scope == 0 || ctx.scopes[s.scope].function != some_spec(id) { continue; }
-        if s.ty.past == 0 { return false; }
+        if s.ty.past == 0 { flow_why("a local of no type"); return false; }
         let st = the_type(s.ty);
-        if s.kind == 4 && ctx.types[st].kind == T_STRUCT { continue; }
-        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE) { return false; }
+        if s.kind == 4 && (ctx.types[st].kind == T_STRUCT || ctx.types[st].kind == T_ARRAY) { continue; }
+        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE && !mem_local_array(st)) { flow_why("a local's type"); return false; }
     }
     now.flow_blocks = ctx.ir_blocks.len; now.flow_vars = ctx.ir_vars.len; now.flow_names = ctx.flow_names.len;
     now.flow_controls = ctx.flow_controls.len; now.flow_failed = false; now.flow_block = -1; now.flow_assigned = ctx.flow_assigned.len;
     ctx.flow_hoists.resize(0); ctx.flow_variant.resize(0);
-    ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0);
+    ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0); ctx.flow_call_slots.resize(0);
     now.flow_base_var = -1; now.flow_calls = 0; now.flow_divides = false; now.flow_helpers = 0; now.flow_max_args = 0;
     now.flow_fields = ctx.flow_fields.len; ctx.flow_struct_values.resize(0);
     now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false;
     now.flow_result_struct = MaybeType {}; now.flow_result_hidden = -1;
+    now.flow_spec = some_spec(id); ctx.flow_inlines.resize(0); now.flow_area = 0; now.flow_depth = 0; now.flow_new = false;
     now.flow_result_bits = flow_bits(result); now.flow_result_signed = flow_signed(result); now.flow_result_boolean = flow_boolean(result);
     now.flow_result_void = void_result;
     flow_mark_assigned(spec.body);
@@ -1379,15 +1772,17 @@ fn flow_function(id: SpecId) -> bool {
     var e = ctx.nodes[spec.parameters].first.past;
     while e > 0 {
         let symbol = ctx.nodes[ctx.edges[e - 1].value].symbol;
-        if symbol.past == 0 { return false; }
+        if symbol.past == 0 { flow_why("a parameter of no name"); return false; }
         let s = the_symbol(symbol);
         let ty = symbol_type(s);
         let kind = mem_kind(ty);
-        if flow_bits(ty) == 0 && kind == MEM_NONE { return false; }
-        if kind == MEM_STRUCT && !mem_in_registers(ty) { return false; }
+        if flow_bits(ty) == 0 && kind == MEM_NONE { flow_why("a parameter's type"); return false; }
+        // A struct of the MEMORY class (B2.4) arrives on the stack, its
+        // bytes in order, whatever registers are left.
+        let memory = kind == MEM_STRUCT && !mem_in_registers(ty);
         let words = if kind == MEM_SLICE { 2 } else if kind == MEM_STRUCT { mem_eightbytes(ty) } else { 1 };
         var slot = 0;
-        if gpr + words <= 6 { slot = gpr; gpr += words; } else { slot = 6 + stack; stack += words; now.flow_stack_args = true; }
+        if gpr + words <= 6 && !memory { slot = gpr; gpr += words; } else { slot = 6 + stack; stack += words; now.flow_stack_args = true; }
         if kind == MEM_NONE {
             let v = flow_new_variable(symbol, ty);
             ctx.ir_vars[v].parameter = slot;
@@ -1410,7 +1805,7 @@ fn flow_function(id: SpecId) -> bool {
                 if flow_is_assigned(s) { ctx.ir_vars[parts[0]].assigned = true; ctx.ir_vars[parts[1]].assigned = true; }
                 ctx.flow_names.push(FlowName { symbol: s, variable: parts[0], len_var: parts[1], kind: MEM_SLICE });
             }
-            if kind == MEM_STRUCT { ctx.flow_names.push(FlowName { symbol: s, variable: parts[0], len_var: if words == 2 { parts[1] } else { -1 }, kind: MEM_STRUCT }); }
+            if kind == MEM_STRUCT { ctx.flow_names.push(FlowName { symbol: s, variable: parts[0], len_var: if words == 2 { parts[1] } else { -1 }, kind: MEM_STRUCT, words: words }); }
         }
         index++; e = ctx.edges[e - 1].next.past;
     }
@@ -1418,15 +1813,22 @@ fn flow_function(id: SpecId) -> bool {
     now.flow_base_slot = if gpr < 6 { gpr } else { 6 + stack };
     let body = ctx.nodes[the_node(spec.body)];
     if body.tag != N_BLOCK { return false; }
-    // The eligibility rule's first part: a function with a loop stays in C,
-    // unless --all asks for it (the C compilers unroll, vectorize or close
-    // most loops, and win; README).
-    if !now.flow_all && flow_has_loop(spec.body) { return false; }
+    // The eligibility rule's first part, since B2.4 after the lowering (a
+    // loop of few trips is unrolled): x86.goose's flow_loops_kept.
     let entry = flow_new_block();
     flow_start(entry);
     // A struct argument's fields, each a variable, taken from its
     // eightbytes: its bits at its offset (memory.goose).
     if !mem_unpack_struct_parameters(spec) { return false; }
+    // The block a self tail call jumps back to (B2.4).
+    now.flow_tail_block = -1;
+    if flow_scalar_parameters(id) && !struct_result && flow_has_self_tail(spec.body, id) {
+        let start = flow_new_block();
+        ctx.ir_blocks[start].header = true;
+        flow_jump(start);
+        flow_start(start);
+        now.flow_tail_block = start;
+    }
     // The body's value, or a return on each path.
     if body.a.past > 0 && ctx.nodes[the_node(body.a)].tag == N_RETURN { return false; }
     // The body's value is the result, but of a function of no result (whose
@@ -1435,14 +1837,12 @@ fn flow_function(id: SpecId) -> bool {
     ctx.flow_controls.resize(now.flow_controls);
     // A function of no result returns at its end.
     if void_result && !now.flow_failed && flow_open() { flow_end(IR_RETURN, MaybeValue {}, -1, -1); }
-    if now.flow_failed || flow_open() { now.flow_block = -1; return false; }
+    if now.flow_failed || flow_open() { flow_why("a construct the lowering does not take"); now.flow_block = -1; return false; }
     return true;
 }
 
 // ---- The CFG: empty blocks, the layout, liveness ------------------------------
 
-// A variable's bit in a block's masks.
-fn flow_bit(v: i64) -> u64 { return (1 as u64) << (v - now.flow_vars); }
 // Where a jump to block b goes: past each empty block (no value but its
 // jump), but not round a loop of them.
 fn flow_follow(b: i64) -> i64 {
@@ -1487,12 +1887,12 @@ fn flow_analyze() {
     for k in now.flow_order..ctx.flow_order.len { ctx.ir_blocks[ctx.flow_order[k]].place = k - now.flow_order; }
     for b in first..limit {
         if !ctx.ir_blocks[b].reached { continue; }
-        var uses = 0 as u64; var defs = 0 as u64;
+        var uses = VarSet {}; var defs = VarSet {};
         var i = ctx.ir_blocks[b].first;
         while i <= ctx.ir_blocks[b].last {
             let x = ctx.ir_values[i];
-            if x.op == IR_GET { uses |= flow_bit(now.flow_vars + x.index); }
-            if x.op == IR_KEEP { defs |= flow_bit(now.flow_vars + x.index); }
+            if x.op == IR_GET { uses = vs_with(uses, now.flow_vars + x.index); }
+            if x.op == IR_KEEP { defs = vs_with(defs, now.flow_vars + x.index); }
             if x.op == IR_RETURN && x.a.past > 0 {
                 var r = ctx.ir_values[the_value(x.a)];
                 if r.op == IR_CONVERT { r = ctx.ir_values[the_value(r.a)]; }
@@ -1510,11 +1910,11 @@ fn flow_analyze() {
             b--;
             let k = ctx.ir_blocks[b];
             if !k.reached { continue; }
-            var out = 0 as u64;
-            if k.target >= 0 { out |= ctx.ir_blocks[k.target].live_in; }
-            if k.other >= 0 { out |= ctx.ir_blocks[k.other].live_in; }
-            let into = k.uses | (out & ~k.defs);
-            if into != k.live_in || out != k.live_out { changed = true; ctx.ir_blocks[b].live_in = into; ctx.ir_blocks[b].live_out = out; }
+            var out = VarSet {};
+            if k.target >= 0 { out = vs_union(out, ctx.ir_blocks[k.target].live_in); }
+            if k.other >= 0 { out = vs_union(out, ctx.ir_blocks[k.other].live_in); }
+            let into = vs_union(k.uses, vs_minus(out, k.defs));
+            if !vs_equal(into, k.live_in) || !vs_equal(out, k.live_out) { changed = true; ctx.ir_blocks[b].live_in = into; ctx.ir_blocks[b].live_out = out; }
         }
     }
 }
@@ -1608,36 +2008,76 @@ fn flow_needs_cl() -> bool {
 fn flow_color(cl: bool) -> bool {
     let count = ctx.ir_vars.len - now.flow_vars;
     // The variables live across a call, and whether any division is left.
-    var across = 0 as u64;
+    var across = VarSet {};
     var divides = false;
     for b in now.flow_blocks..ctx.ir_blocks.len {
         let blk = ctx.ir_blocks[b];
         if !blk.reached { continue; }
-        if ctx.ir_values[blk.last].op == IR_CALL && blk.target >= 0 { across |= ctx.ir_blocks[blk.target].live_in; }
+        if ctx.ir_values[blk.last].op == IR_CALL && blk.target >= 0 { across = vs_union(across, ctx.ir_blocks[blk.target].live_in); }
         var i = blk.first;
         while i <= blk.last { let op = ctx.ir_values[i].op; if op == IR_UDIV || op == IR_UMOD { divides = true; } i++; }
     }
     now.flow_slots = 0;
-    var k = 0;
-    while k < count {
+    // The order the variables take registers in: their own, unless more of
+    // them are live at once than there are registers (B2.4: ChaCha20's
+    // block, sixteen words of state, a counter, two pointers); then the
+    // most used first, a block's uses (its reads at the start, its result)
+    // counted eight times for each loop around it, so that what lives
+    // through a loop unread (the block's pointers) takes a slot first.
+    var order: i64[>..<] = [];
+    for q in 0..count { order.push(q); }
+    var crowded = false;
+    for b in now.flow_blocks..ctx.ir_blocks.len {
+        if !ctx.ir_blocks[b].reached { continue; }
+        var live = 0;
+        for w in 8 { live += popcount(ctx.ir_blocks[b].live_in.w[w] | ctx.ir_blocks[b].live_out.w[w]); }
+        if live > 14 { crowded = true; }
+    }
+    if crowded {
+        var weight: i64[>..<] = [];
+        for q in 0..count { weight.push(0); }
+        for b in now.flow_blocks..ctx.ir_blocks.len {
+            let blk = ctx.ir_blocks[b];
+            if !blk.reached { continue; }
+            var scale = 1;
+            for d in blk.depth { if d < 3 { scale = scale * 8; } }
+            var i = blk.first;
+            while i <= blk.last {
+                let x = ctx.ir_values[i];
+                if x.op == IR_GET || x.op == IR_KEEP { weight[x.index] += scale; }
+                i++;
+            }
+        }
+        // Insertion sort, heaviest first, ties in their own order.
+        var p = 1;
+        while p < count {
+            var q = p;
+            while q > 0 && weight[order[q - 1]] < weight[order[q]] { let t = order[q]; order[q] = order[q - 1]; order[q - 1] = t; q--; }
+            p++;
+        }
+    }
+    for q in 0..count {
+        let k = order[q];
         let v = now.flow_vars + k;
-        let bit = flow_bit(v);
         var taken = 0;
         var live = false;
         var prefer = 0;
         for b in now.flow_blocks..ctx.ir_blocks.len {
-            let blk = ctx.ir_blocks[b];
-            if !blk.reached { continue; }
-            if (blk.live_in | blk.live_out) & bit == 0 { continue; }
+            if !ctx.ir_blocks[b].reached { continue; }
+            let vin = live_into(b, v); let vout = live_out_of(b, v);
+            if !vin && !vout { continue; }
             live = true;
             var j = 0;
             while j < count {
                 let w = now.flow_vars + j;
-                let both = (blk.live_in & bit != 0 && blk.live_in & flow_bit(w) != 0) || (blk.live_out & bit != 0 && blk.live_out & flow_bit(w) != 0);
-                if j != k && both && ctx.ir_vars[w].register >= 0 { taken |= 1 << ctx.ir_vars[w].register; }
+                if j != k && ctx.ir_vars[w].register >= 0 {
+                    let both = (vin && live_into(b, w)) || (vout && live_out_of(b, w));
+                    if both { taken |= 1 << ctx.ir_vars[w].register; }
+                }
                 j++;
             }
-            if blk.live_out & bit != 0 && blk.defs & bit != 0 {
+            let blk = ctx.ir_blocks[b];
+            if vout && vs_has(blk.defs, v) {
                 var i = blk.first;
                 while i < blk.last {
                     let x = ctx.ir_values[i];
@@ -1645,7 +2085,7 @@ fn flow_color(cl: bool) -> bool {
                         var y = ctx.ir_values[the_value(x.a)];
                         var depth = 0;
                         while y.op != IR_GET && y.a.past > 0 && depth < 4 { y = ctx.ir_values[the_value(y.a)]; depth++; }
-                        if y.op == IR_GET && blk.live_out & flow_bit(now.flow_vars + y.index) == 0 && ctx.ir_vars[now.flow_vars + y.index].register >= 0 { prefer |= 1 << ctx.ir_vars[now.flow_vars + y.index].register; }
+                        if y.op == IR_GET && !live_out_of(b, now.flow_vars + y.index) && ctx.ir_vars[now.flow_vars + y.index].register >= 0 { prefer |= 1 << ctx.ir_vars[now.flow_vars + y.index].register; }
                     }
                     i++;
                 }
@@ -1655,7 +2095,7 @@ fn flow_color(cl: bool) -> bool {
         // read where it is read, as clang reads one: loaded on entry, the ten
         // arguments of calls' ten took two registers the callee saves more
         // than clang's code, which was 12% faster.
-        if live && ctx.ir_vars[v].stack_param >= 0 { k++; continue; }
+        if live && ctx.ir_vars[v].stack_param >= 0 { continue; }
         if live {
             let x = ctx.ir_vars[v];
             // The registers it may not take: rcx where a shift needs cl, those
@@ -1663,7 +2103,7 @@ fn flow_color(cl: bool) -> bool {
             // where the function divides.
             var barred = 0;
             if cl { barred |= 1 << RCX; }
-            if across & bit != 0 { barred |= (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << RSI) | (1 << RDI) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11); }
+            if vs_has(across, v) { barred |= (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << RSI) | (1 << RDI) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11); }
             if divides { barred |= (1 << RAX) | (1 << RDX); }
             let blocked = taken | barred;
             var pick = -1;
@@ -1698,9 +2138,13 @@ fn flow_color(cl: bool) -> bool {
                 now.flow_slots++;
             }
         }
-        k++;
     }
     return true;
+}
+fn popcount(x: u64) -> i64 {
+    var n = 0; var v = x;
+    while v != 0 { v = v & (v - 1); n++; }
+    return n;
 }
 // Whether variable v lives in memory: in a slot of its own, or in its
 // argument's slot of the caller's frame.

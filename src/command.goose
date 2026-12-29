@@ -10,7 +10,7 @@ fn run_commands() {
     var argument_storage: u8[>..] = [];
     let arguments = args(argument_storage);
     if arguments.len == 2 && arguments[1] == "--help" {
-        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all]]] input.goose");
+        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why]]] input.goose");
         return;
     }
     if arguments.len == 2 && arguments[1].len > 0 && arguments[1][0] != '-' {
@@ -24,12 +24,22 @@ fn run_commands() {
     if arguments.len == 6 && arguments[1] == "-o" && arguments[3] == "-s" {
         compile_command(COMMAND_ASSEMBLE, arguments[5], arguments[2], arguments[4]); return;
     }
-    // --all: also the functions the eligibility rules keep in C, since the
-    // C compilers' code for them is faster (README): loops, and booleans of
-    // several comparisons; for the tests and the gate's report.
-    if arguments.len == 7 && arguments[1] == "-o" && arguments[3] == "-s" && arguments[5] == "--all" {
-        now.flow_all = true;
-        compile_command(COMMAND_ASSEMBLE, arguments[6], arguments[2], arguments[4]); return;
+    // Flags after the directory, before the input: --all, also the functions
+    // the eligibility rules keep in C, since the C compilers' code for them
+    // is faster (README): loops, and booleans of several comparisons; for the
+    // tests and the gate's report. --leaves (B2.4): also a function whose
+    // callers in C would inline it, which the whole program would pay for
+    // (the per-function gate times it). --why: why each function the backend
+    // does not take stays in C, on stderr.
+    if arguments.len >= 7 && arguments[1] == "-o" && arguments[3] == "-s" {
+        var ok = true;
+        for k in 5..(arguments.len - 1) {
+            if arguments[k] == "--all" { now.flow_all = true; }
+            else if arguments[k] == "--leaves" { now.asm_leaves = true; }
+            else if arguments[k] == "--why" { now.flow_trace = true; }
+            else { ok = false; }
+        }
+        if ok { compile_command(COMMAND_ASSEMBLE, arguments[arguments.len - 1], arguments[2], arguments[4]); return; }
     }
     if arguments.len == 3 {
         var mode = -1;
@@ -38,6 +48,6 @@ fn run_commands() {
         if arguments[1] == "--tokens" { mode = COMMAND_TOKENS; }
         if mode >= 0 { compile_command(mode, arguments[2], "", ""); return; }
     }
-    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all]]] input.goose\n");
+    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why]]] input.goose\n");
     exit(2);
 }

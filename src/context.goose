@@ -50,6 +50,16 @@ root struct Compiler {
     mem_ops: ValueId[>..<] = [],
     asm_buffer_m: (const u8[:])[>..<] = [],
     asm_buffer_o: (const u8[:])[>..<] = [],
+    flow_inlines: FlowInline[>..<] = [],
+    spec_sites: i64[>..<] = [],
+    spec_est: i64[>..<] = [],
+    spec_recursive: i64[>..<] = [],
+    spec_shape: i64[>..<] = [],
+    spec_straight: i64[>..<] = [],
+    flow_memory_syms: SymbolId[>..<] = [],
+    flow_call_slots: i64[>..<] = [],
+    asm_candidates: AsmCandidate[>..<] = [],
+    asm_callees: SpecId[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -235,5 +245,16 @@ struct Progress {
     uop_total: i64 = 0,
     uop_jcc: i64 = 0,
     uop_last: i64 = 0,
+    flow_spec: MaybeSpec = MaybeSpec {},
+    flow_area: i64 = 0,
+    flow_sroa_retry: bool = false,
+    asm_leaves: bool = false,
+    flow_trace: bool = false,
+    flow_why: const u8[:] = "",
+    flow_depth: i64 = 0,
+    flow_new: bool = false,
+    flow_split_inline: bool = false,
+    opt_share_loads: bool = false,
+    flow_tail_block: i64 = -1,
 }
 var now = Progress {};

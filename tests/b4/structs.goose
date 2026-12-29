@@ -11,7 +11,7 @@
 // the memory behind each reference.
 // asm: lo_hi set_lo mixed_get mixed_set grow wide_sum by_value by_value16
 // asm: make_pair make_quad make_wide make_mixed make_three copy_pair
-// asm: swapped built mix
+// asm: swapped built mix flag_of
 
 struct Pair { lo: u32, hi: u32 }
 struct Mixed { a: u8, b: u32, c: u16, d: i8 }

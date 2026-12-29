@@ -10,7 +10,7 @@
 // asm: one two three four five six seven eight nine ten
 // asm: call_one call_six call_seven call_ten nested_args statement_call
 // asm: keeps_across mixed_widths call_c aligned_odd aligned_even aligned_args
-// asm: narrow_results small smaller flag pick_flag bool_args chain mix
+// asm: narrow_results small smaller flag pick_flag bool_args chain mix table
 
 fn one(a: u8) -> u32 { return (a as u32) * 3 + 1; }
 fn two(a: i8, b: u16) -> i32 { return (a as i32) * 5 - (b as i32); }

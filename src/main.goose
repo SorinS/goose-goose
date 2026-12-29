@@ -14,6 +14,7 @@ import .render;
 import .lower;
 import .flow;
 import .memory;
+import .inline;
 import .optimize;
 import .x86;
 
