@@ -191,8 +191,29 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
         if op == IR_SUB || op == IR_XOR { return constant(bits, signed, 0); }
         if op == IR_AND || op == IR_OR { return a; }
     }
+    // (p * q) * r, p a leaf (an argument, a variable's value) and q, r
+    // computed, q ready no sooner than r: p * (q * r), as deep, the leaf
+    // multiplied last, one product after it rather than two. fac_minus's
+    // (a * y) * y timed 50% slower in latency than GCC's a * (y * y).
+    if op == IR_MUL && p.op != IR_CONST && q.op != IR_CONST {
+        for k in 2 {
+            let outer = if k == 0 { a } else { b };
+            let other = if k == 0 { b } else { a };
+            let m = ctx.ir_values[outer];
+            if m.op != IR_MUL || m.bits != bits || m.signed != signed || is_leaf(other) || ctx.ir_values[other].op == IR_CONST { continue; }
+            let m1 = the_value(m.a); let m2 = the_value(m.b);
+            if ctx.ir_values[m1].op == IR_CONST || ctx.ir_values[m2].op == IR_CONST || is_leaf(m1) == is_leaf(m2) { continue; }
+            let leaf = if is_leaf(m1) { m1 } else { m2 };
+            let inner = if is_leaf(m1) { m2 } else { m1 };
+            if ctx.ir_values[inner].depth < ctx.ir_values[other].depth { continue; }
+            return operation(IR_MUL, bits, signed, leaf, some_value(operation(IR_MUL, bits, signed, inner, some_value(other))));
+        }
+    }
     return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(a), b: some_value(b) });
 }
+// A value no instruction computes: an argument, a variable's value at a
+// block's start.
+fn is_leaf(v: ValueId) -> bool { let op = ctx.ir_values[v].op; return op == IR_PARAM || op == IR_GET; }
 
 // The low 32 bits of a 64-bit value, as an unsigned 32-bit value: + - * &
 // | ^ ~ unary - and << by less than 32 of 64-bit values, whose low 32 bits
