@@ -397,7 +397,7 @@ recursive fn block_contents(t: TokenId) -> NodeId {
     while !at("}") {
         if take(";") { continue; }
         if at("let") || at("var") || at("const") || at("reusable") { child(n, binding()); continue; }
-        if at("fn") || at("recursive") { child(n, function_decl(true)); continue; }
+        if function_ahead() { child(n, function_decl(true)); continue; }
         if at("guard") { guard_statement(n); return n; }
         let e = expression(0, true, true);
         if assignment_op(ctx.tokens[here()].text) {
@@ -434,11 +434,88 @@ recursive fn generics(n: NodeId) {
     }
     close_angle();
 }
+// Whether a function declaration starts here: its qualifiers, in goose's
+// order (deprecated and its message; checkfree and trusted; export or
+// extern and its symbol; checkfree and trusted; simd, inline, recursive,
+// coro, pure), then `fn` or `thread_fn`. They are names elsewhere, so
+// `inline = 1;` is a statement.
+fn function_ahead() -> bool {
+    var p = now.cursor as i64;
+    let limit = now.parse_limit;
+    for word in ["deprecated", "checkfree", "trusted", "checkfree", "export", "extern", "checkfree", "trusted", "checkfree", "simd", "inline", "recursive", "coro", "pure"] {
+        if p < limit && ctx.tokens[p].kind == TK_NAME && ctx.tokens[p].text == word {
+            p++;
+            if (word == "deprecated" || word == "export" || word == "extern") && p < limit && ctx.tokens[p].kind == TK_STRING { p++; }
+        }
+    }
+    return p < limit && ctx.tokens[p].kind == TK_NAME && (ctx.tokens[p].text == "fn" || ctx.tokens[p].text == "thread_fn");
+}
+fn function_qualifiers(flags: i64) -> i64 {
+    var result = flags;
+    loop {
+        let t = here();
+        if take("checkfree") { if result & FN_CHECKFREE != 0 { error_at(t, "checkfree repeated in a function declaration"); } result |= FN_CHECKFREE; }
+        else if take("trusted") { if result & FN_TRUSTED != 0 { error_at(t, "trusted repeated in a function declaration"); } result |= FN_TRUSTED; }
+        else { return result; }
+    }
+    return result;
+}
 recursive fn function_decl(nested: bool) -> NodeId {
     var flags = 0;
     var foreign_name = MaybeToken {};
-    if take("extern") { flags |= 2; if ctx.tokens[here()].kind == TK_STRING { foreign_name = some_token(here()); now.cursor++; } }
-    if take("recursive") { flags |= 1; }
+    let t = here();
+    // The qualifiers and goose's rules for them. Some change nothing
+    // goose-goose compiles; the others are checked where the function is
+    // (FN_UNSUPPORTED).
+    if take("deprecated") { flags |= FN_DEPRECATED; if ctx.tokens[here()].kind == TK_STRING { now.cursor++; } }
+    flags = function_qualifiers(flags);
+    if take("export") {
+        flags |= FN_EXPORT;
+        if nested { error_at(t, "export fn must be declared at top level"); }
+        if ctx.tokens[here()].kind == TK_STRING { now.cursor++; }
+    }
+    if take("extern") {
+        if flags & FN_EXPORT != 0 { error_at(t, "export fn cannot be extern"); }
+        if nested { error_at(t, "extern fn must be declared at top level"); }
+        flags |= 2;
+        if ctx.tokens[here()].kind == TK_STRING { foreign_name = some_token(here()); now.cursor++; }
+    }
+    flags = function_qualifiers(flags);
+    let external = flags & 2 != 0;
+    if flags & FN_CHECKFREE != 0 && external { error_at(t, "extern fn cannot be checkfree: it has no body to check"); }
+    if flags & FN_TRUSTED != 0 && external { error_at(t, "extern fn cannot be trusted: its linear parameters and results are C's to account for already"); }
+    if take("simd") {
+        if external { error_at(t, "extern fn cannot be simd: it has no body to compile"); }
+        flags |= FN_SIMD;
+    }
+    if take("inline") {
+        if external { error_at(t, "extern fn cannot be inline: it has no body to copy"); }
+        if flags & FN_EXPORT != 0 { error_at(t, "export fn cannot be inline: its C wrapper calls it"); }
+        if flags & FN_SIMD != 0 { error_at(t, "simd fn cannot be inline: its callers would run the baseline only"); }
+        flags |= FN_INLINE;
+    }
+    if take("recursive") {
+        if flags & FN_INLINE != 0 { error_at(t, "recursive fn cannot be inline"); }
+        flags |= 1;
+    }
+    if take("coro") {
+        if flags & 1 != 0 { error_at(t, "coro fn cannot be recursive: its frame holds its whole call tree"); }
+        if external { error_at(t, "extern fn cannot be a coro fn: it has no body to suspend"); }
+        if flags & FN_EXPORT != 0 { error_at(t, "export fn cannot be a coro fn: C has no frame to resume it with"); }
+        if flags & FN_INLINE != 0 { error_at(t, "coro fn cannot be inline: what a resume runs is its body already"); }
+        if flags & FN_SIMD != 0 { error_at(t, "coro fn cannot be simd"); }
+        if flags & FN_TRUSTED != 0 { error_at(t, "coro fn cannot be trusted"); }
+        if nested { error_at(t, "coro fn must be declared at top level"); }
+        flags |= FN_CORO;
+    }
+    if at("pure") && ahead("fn") {
+        if !external { error_at(here(), "pure is for extern fn declarations: a Goose function's effects are inferred from its body"); }
+        now.cursor++; flags |= FN_PURE;
+    }
+    if at("thread_fn") {
+        if flags & FN_INLINE != 0 { error_at(t, "thread_fn cannot be inline"); }
+        if nested { error_at(t, "thread_fn must be declared at top level"); }
+    }
     if take("thread_fn") { flags |= 4; } else { expect("fn"); }
     let n = name_node(N_FUNCTION);
     if nested && ctx.nodes[n].flags & 1 != 0 { error_at(ctx.nodes[n].token, "a nested function cannot name a namespace"); }
@@ -509,7 +586,7 @@ fn parse(file: SourceId) {
             expect(";"); ctx.declarations.push(n); continue;
         }
         had_declaration = true;
-        if at("fn") || at("recursive") || at("thread_fn") || at("extern") { ctx.declarations.push(function_decl(false)); }
+        if function_ahead() { ctx.declarations.push(function_decl(false)); }
         else if at("struct") || at("enum") || (at("root") && ahead("struct")) {
             let root = take("root");
             var tag = N_ENUM; if !take("enum") { expect("struct"); tag = N_STRUCT; }

@@ -90,6 +90,19 @@ const NODE_ROOT = 2;
 // one declares a package, `import name from "source";` (its foreign_name
 // is the source's token).
 const IMPORT_SOURCED = 2;
+// Flags of a function's node besides 1 (recursive), 2 (extern) and 4
+// (thread_fn): its qualifiers. The first four change nothing goose-goose
+// compiles; the others it does not implement, and rejects where it checks
+// the function.
+const FN_DEPRECATED = 8;
+const FN_INLINE = 16;
+const FN_SIMD = 32;
+const FN_PURE = 64;
+const FN_TRUSTED = 128;
+const FN_CHECKFREE = 256;
+const FN_EXPORT = 512;
+const FN_CORO = 1024;
+const FN_UNSUPPORTED = 1920;
 
 struct Node {
     tag: i64,

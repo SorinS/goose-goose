@@ -807,6 +807,11 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
 recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: ScopeId) -> SpecId {
     let decl = the_node(ctx.symbols[symbol].decl);
     if ctx.nodes[decl].first.past > 0 { error_at(ctx.nodes[decl].token, "not implemented yet: generic functions"); }
+    let qualifiers = ctx.nodes[decl].flags & FN_UNSUPPORTED;
+    if qualifiers != 0 {
+        let word = if qualifiers & FN_TRUSTED != 0 { "trusted (linear handles)" } else if qualifiers & FN_CHECKFREE != 0 { "checkfree, which needs goose's bounds-check elimination" } else if qualifiers & FN_EXPORT != 0 { "export" } else { "coroutines" };
+        error_at(ctx.nodes[decl].token, str("not implemented yet: ", word));
+    }
     let params = the_node(ctx.nodes[decl].a);
     // Where there is no call, its flags are of no argument.
     var arguments = MaybeEdge {}; var call_flags = 0;
