@@ -53,7 +53,7 @@
 //
 // Usage, from the repository's root (`make bench`):
 //
-//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 7] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-work build/bench] [-tag name] programs...
+//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 7] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-override a.asm,b.asm] [-work build/bench] [-tag name] programs...
 //
 // On Linux, -cpu N pins every timed run to that CPU with taskset. The
 // results go to the work directory: <tag>-functions.tsv, <tag>-programs.tsv
@@ -65,7 +65,9 @@
 // "--target=x86_64-linux-gnu -O2 -isystem $(xcrun --show-sdk-path)/usr/include"`
 // has Apple's clang write the code clang writes on Linux, and `-cc
 // x86_64-elf-gcc -macarch= -copt "-O2 -isystem ..."` has a cross GCC
-// write GCC's.
+// write GCC's. -override times hand-written variants of functions in place
+// of the backend's: each file's `; goose-goose: name(` line names the
+// function it replaces.
 package main
 
 import (
@@ -103,6 +105,7 @@ var (
 	tag        = flag.String("tag", "", "the name of this run's result files (default: the C compiler's)")
 	codeOnly   = flag.Bool("code-only", false, "write the code listing and each function's instructions, and time nothing")
 	macArch    = flag.String("macarch", "x86_64", "on macOS, the -arch of the C; empty for a C compiler that writes x86-64 alone (a cross compiler, with -code-only)")
+	overrides  = flag.String("override", "", "comma-separated .asm files, each timed in place of the backend's file for the function its `; goose-goose: name(` line names: a variant tried by hand")
 	timeout    = flag.Duration("timeout", 10*time.Minute, "the limit for each command")
 )
 
@@ -524,6 +527,9 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		return nil, err
 	}
 	sort.Strings(files)
+	if err := applyOverrides(files); err != nil {
+		return nil, err
+	}
 	var objects, alignedObjects []string
 	for _, f := range files {
 		o := strings.TrimSuffix(f, ".asm") + ".o"
@@ -589,6 +595,33 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		return nil, err
 	}
 	return pb, listCode(pb, sigs, sDir, cObjects[0], code)
+}
+
+// -override: each variant replaces the backend's file of the function its
+// header names, with the variant's labels renamed to that file's symbol.
+func applyOverrides(files []string) error {
+	if *overrides == "" {
+		return nil
+	}
+	label := regexp.MustCompile(`gg_function_[0-9]+`)
+	for _, v := range strings.Split(*overrides, ",") {
+		text, err := os.ReadFile(v)
+		if err != nil {
+			return err
+		}
+		name := gooseName(v)
+		for _, f := range files {
+			if gooseName(f) != name {
+				continue
+			}
+			symbol := strings.TrimSuffix(filepath.Base(f), ".asm")
+			if err := os.WriteFile(f, []byte(label.ReplaceAllString(string(text), symbol)), 0o644); err != nil {
+				return err
+			}
+			fmt.Printf("  %s: %s timed from %s\n", filepath.Base(f), name, v)
+		}
+	}
+	return nil
 }
 
 // Fills in each function's instructions, in assembly and in its C version's
