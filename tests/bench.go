@@ -109,7 +109,7 @@ var (
 	macArch    = flag.String("macarch", "x86_64", "on macOS, the -arch of the C; empty for a C compiler that writes x86-64 alone (a cross compiler, with -code-only)")
 	overrides  = flag.String("override", "", "comma-separated .asm files, each timed in place of the backend's file for the function its `; goose-goose: name(` line names: a variant tried by hand")
 	timeout    = flag.Duration("timeout", 10*time.Minute, "the limit for each command")
-	ggFlags    = flag.String("ggflags", "", "flags for goose-goose's -s build, before the program (--loops: functions with loops too)")
+	ggFlags    = flag.String("ggflags", "", "flags for goose-goose's -s build, before the program (--all: also what the eligibility rules keep in C)")
 )
 
 func envOr(name, fallback string) string {

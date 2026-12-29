@@ -95,7 +95,7 @@ var (
 	keep      = flag.Bool("keep", false, "keep the work directory")
 	calls     = flag.Int("calls", 20000, "the random calls (d) makes of each function")
 	timeout   = flag.Duration("timeout", 2*time.Minute, "the limit for each command")
-	ggFlags   = flag.String("ggflags", "", "flags for goose-goose's -s build, before the program (--loops: functions with loops too)")
+	ggFlags   = flag.String("ggflags", "", "flags for goose-goose's -s build, before the program (--all: also what the eligibility rules keep in C)")
 )
 
 func envOr(name, fallback string) string {

@@ -10,7 +10,7 @@ fn run_commands() {
     var argument_storage: u8[>..] = [];
     let arguments = args(argument_storage);
     if arguments.len == 2 && arguments[1] == "--help" {
-        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--loops]]] input.goose");
+        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all]]] input.goose");
         return;
     }
     if arguments.len == 2 && arguments[1].len > 0 && arguments[1][0] != '-' {
@@ -24,11 +24,11 @@ fn run_commands() {
     if arguments.len == 6 && arguments[1] == "-o" && arguments[3] == "-s" {
         compile_command(COMMAND_ASSEMBLE, arguments[5], arguments[2], arguments[4]); return;
     }
-    // --loops: functions with loops too, which stay in C otherwise, since
-    // the C compilers' code for them is faster (README); for the tests and
-    // the gate's report.
-    if arguments.len == 7 && arguments[1] == "-o" && arguments[3] == "-s" && arguments[5] == "--loops" {
-        now.flow_loops = true;
+    // --all: also the functions the eligibility rules keep in C, since the
+    // C compilers' code for them is faster (README): loops, and booleans of
+    // several comparisons; for the tests and the gate's report.
+    if arguments.len == 7 && arguments[1] == "-o" && arguments[3] == "-s" && arguments[5] == "--all" {
+        now.flow_all = true;
         compile_command(COMMAND_ASSEMBLE, arguments[6], arguments[2], arguments[4]); return;
     }
     if arguments.len == 3 {
@@ -38,6 +38,6 @@ fn run_commands() {
         if arguments[1] == "--tokens" { mode = COMMAND_TOKENS; }
         if mode >= 0 { compile_command(mode, arguments[2], "", ""); return; }
     }
-    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--loops]]] input.goose\n");
+    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all]]] input.goose\n");
     exit(2);
 }

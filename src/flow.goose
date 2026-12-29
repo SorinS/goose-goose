@@ -10,8 +10,10 @@
 // line function with several results. Booleans are 8-bit unsigned values
 // that hold 0 or 1. A function the lowering does not take stays in C:
 // anything but integer and boolean locals, calls, memory, `/` and `%`
-// (which call the runtime), `match`, a range's counter; and, unless
-// --loops asks for them, loops, which the C compilers write faster.
+// (which call the runtime), `match`, a range's counter; and, unless --all
+// asks for them, what the eligibility rules keep in C because the C
+// compilers write it faster: loops, and booleans of several comparisons
+// (x86.goose).
 
 // A variable's value at the block's start: `index` is the variable (from
 // the function's first). A block's result: variable `index` holds a after
@@ -1061,10 +1063,10 @@ fn flow_function(id: SpecId) -> bool {
     }
     let body = ctx.nodes[the_node(spec.body)];
     if body.tag != N_BLOCK { return false; }
-    // The eligibility rule: a function with a loop stays in C, unless
-    // --loops asks for it (the C compilers unroll, vectorize or close most
-    // loops, and win; README).
-    if !now.flow_loops && flow_has_loop(spec.body) { return false; }
+    // The eligibility rule's first part: a function with a loop stays in C,
+    // unless --all asks for it (the C compilers unroll, vectorize or close
+    // most loops, and win; README).
+    if !now.flow_all && flow_has_loop(spec.body) { return false; }
     let entry = flow_new_block();
     flow_start(entry);
     // The body's value, or a return on each path.
