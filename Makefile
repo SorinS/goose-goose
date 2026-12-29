@@ -3,7 +3,7 @@
 # output, checks that they emit identical C, and has stage 2 check its own
 # sources. The generated compilers need a 64 MiB stack, as goose's own test
 # runner gives them: a link flag on macOS, a raised soft limit elsewhere.
-# `make difftest` runs tests/b1, tests/bench, tests/b2 and tests/b3 through the host goose,
+# `make difftest` runs tests/b1, tests/bench, tests/b2, tests/b3 and tests/b4 through the host goose,
 # stage 1's C, and stage 1's C with its assembly (tests/difftest.go, with
 # Go). `make goosetests` runs goose's own test suite (GOOSE_TESTS,
 # goose.git's test/) through stage 1 against tests/goosetests.baseline
@@ -25,7 +25,7 @@ GOOSE_TESTS ?= ../goose.git/test
 ASM   ?= nasm
 NASM  ?= nasm
 GOOSE_ASM ?= goose-asm
-BENCH_PROGRAMS ?= $(wildcard tests/b1/*.goose) $(wildcard tests/bench/*.goose) $(wildcard tests/b2/*.goose) $(wildcard tests/b3/*.goose)
+BENCH_PROGRAMS ?= $(wildcard tests/b1/*.goose) $(wildcard tests/bench/*.goose) $(wildcard tests/b2/*.goose) $(wildcard tests/b3/*.goose) $(wildcard tests/b4/*.goose)
 BENCH_FLAGS ?=
 BUILD := build
 MAIN  := src/main.goose
@@ -79,7 +79,7 @@ bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 	@out=$$($(RUN) $(BUILD)/stage2 --check $(MAIN)); echo "self-check: $$out"; echo "$$out" | grep -Eq '^checked [0-9]+ specializations, [0-9]+ types$$'
 
 difftest: $(BUILD)/stage1
-	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags --all tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose tests/b3/*.goose
+	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags --all tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose tests/b3/*.goose tests/b4/*.goose
 
 goosetests: $(BUILD)/stage1
 	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS)
