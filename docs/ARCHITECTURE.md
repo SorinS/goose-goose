@@ -60,7 +60,7 @@ whether it is right, and the same speed gate decides whether it ships.
 | goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 and B2.1 pushed, B2.2 ready, B2.3 in progress |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
-| goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM reader; the byte decoder; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1, with a check on Graviton4 under way |
+| goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM reader; the byte decoder; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
 | goose-asm | A NASM-compatible assembler in Goose: flat binaries, ELF64, win64 and win32 COFF | 0.3.x |
 | goose-debugger, goose-profiler | lldb integration with a DAP adapter written in Goose, and goose-pprof, a sampling CPU profiler | 0.6.0 |
 
@@ -286,7 +286,7 @@ the assembler.
 | macOS (Apple silicon) | goose-goose's C | x86-64 assembly runs only under Rosetta, for tests (nasm `-f macho64`); the AArch64 backend is later |
 | Windows x64 | goose-goose's C; goose-asm writes win64 COFF, linked by lld-link | Not yet run on Windows |
 | Bare metal | goose-asm `-f bin` | Builds the BareMetal kernel and the Pure64 bootloader byte-identically to nasm |
-| Linux arm64 | goose-goose's C | The AArch64 backend is later; DeepMind's model is its semantics, being checked on Graviton4 now |
+| Linux arm64 | goose-goose's C, which bootstraps there with clang and GCC | The AArch64 backend is later; DeepMind's model, checked on Graviton4, is its semantics |
 
 The proved code is the same bytes in every build: the byte check ties the
 object to the proof, and the link test runs the linked result.
@@ -357,7 +357,7 @@ optimize it as today, so the program can't get slower.
 | Each proof | Lean's kernel, then con-leche, con-ron and Doppio independently; standard axioms only |
 | What each theorem says | The statement audit, pinned in CI |
 | The x86-64 model (Kraken) | Kraken's tests and fuzzing against hardware (Sapphire Rapids), and nasm's encodings |
-| The AArch64 model (DeepMind) | Sail, Unicorn, LLVM and qemu (DeepMind's own tests); all 243 forms on an Apple M1, about 6 million cases, with no difference; Graviton4, with SVE2, next |
+| The AArch64 model (DeepMind) | Sail, Unicorn, LLVM and qemu (DeepMind's own tests); then 243 instruction forms on an Apple M1, and the same forms plus 462 SVE and SVE2 forms on Graviton4, millions of random cases with no difference. It decodes nine SVE2.2 forms Graviton4 lacks, so an allowed list for that processor must leave them out |
 | hiss's translation | Differential tests (Lean's evaluation against `goose run`), and review. The weakest link: hiss translates signed arithmetic as wrapping, which matches Goose's release builds only |
 | The assembler | Not trusted once the byte check covers the whole binary |
 | The byte decoder | Cross-checked against llvm-mc and GNU objdump |
