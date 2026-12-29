@@ -1,3 +1,9 @@
+// The number scanning (digit runs with `_` separators) and the byte-order
+// mark are ported from hiss 6077184 (frontend/lexer.goose: scan_number,
+// scan_digit_run, scan_exponent, tokenize_file; Apache-2.0, copyright
+// Lemon4ksan), re-expressed over goose-goose's tokens, which carry each
+// literal's decoded value.
+
 // Token kinds: end, identifier/keyword, integer, float, string, punctuation.
 const TK_END = 0;
 const TK_NAME = 1;
@@ -21,6 +27,8 @@ fn lex(file: SourceId) {
     var line = 1;
     var column = 1;
     ctx.sources[file].first = ctx.tokens.len as TokenEnd;
+    // A UTF-8 byte-order mark at the start is ignored (spec 2).
+    if input.len >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF { pos = 3; }
 
     fn peek(ahead: i64) -> u8 {
         if pos + ahead >= input.len { return 0; }
@@ -34,6 +42,31 @@ fn lex(file: SourceId) {
         return c;
     }
     fn fail(message: const u8[:]) { diagnostic(file, line, column, message); }
+    var number: u64 = 0;
+    var number_overflow = false;
+    // A run of digits of a base, an underscore allowed only between two of
+    // them (`1_000`; `1__0`, `1_` and `0x_1` are errors), the integer part's
+    // value accumulated. The digits it read.
+    fn digit_run(base: u64, accumulate: bool) -> i64 {
+        var digits = 0;
+        var underscore = false;
+        loop {
+            let d = peek(0);
+            if d == '_' {
+                if digits == 0 || underscore { fail("invalid numeric separator"); }
+                underscore = true; advance();
+            } else if hex_digit(d) >= 0 && (hex_digit(d) as u64) < base {
+                underscore = false; digits++;
+                let v = hex_digit(advance()) as u64;
+                if accumulate {
+                    if number > (18446744073709551615 - v) / base { number_overflow = true; }
+                    number = number * base + v;
+                }
+            } else { break; }
+        }
+        if underscore { fail("invalid numeric separator"); }
+        return digits;
+    }
     fn escape() -> u8 {
         if pos >= input.len { fail("unfinished escape"); }
         let c = advance();
@@ -83,22 +116,18 @@ fn lex(file: SourceId) {
             while alpha(peek(0)) || digit(peek(0)) { advance(); }
             kind = TK_NAME;
         } else if digit(c) {
+            // Decimal or 0x hex; a fraction only where a digit follows the
+            // point, so `1..2` is a range; a decimal exponent, or a hex
+            // float's mandatory binary one.
             kind = TK_INT;
             var base: u64 = 10;
             if c == '0' && (peek(1) == 'x' || peek(1) == 'X') { advance(); advance(); base = 16; }
-            let digits_start = pos;
-            var overflow = false;
-            while hex_digit(peek(0)) >= 0 && (hex_digit(peek(0)) as u64) < base {
-                let d = hex_digit(advance()) as u64;
-                if value > (18446744073709551615 - d) / base { overflow = true; }
-                value = value * base + d;
-            }
-            if pos == digits_start { fail("expected digits in number"); }
+            number = 0; number_overflow = false;
+            if digit_run(base, true) == 0 { fail("expected digits in number"); }
+            value = number;
             if peek(0) == '.' && hex_digit(peek(1)) >= 0 && (hex_digit(peek(1)) as u64) < base {
                 advance(); kind = TK_FLOAT;
-                while hex_digit(peek(0)) >= 0 && (hex_digit(peek(0)) as u64) < base {
-                    advance();
-                }
+                digit_run(base, false);
             }
             let e = peek(0);
             var exponent_seen = false;
@@ -106,10 +135,10 @@ fn lex(file: SourceId) {
                 advance(); kind = TK_FLOAT; exponent_seen = true;
                 if peek(0) == '+' || peek(0) == '-' { advance(); }
                 if !digit(peek(0)) { fail("expected exponent digits"); }
-                while digit(peek(0)) { advance(); }
+                digit_run(10, false);
             }
             if base == 16 && kind == TK_FLOAT && !exponent_seen { fail("hex float requires a binary exponent"); }
-            if kind == TK_INT && overflow { fail("integer literal exceeds u64"); }
+            if kind == TK_INT && number_overflow { fail("integer literal exceeds u64"); }
             if alpha(peek(0)) { fail("invalid number suffix"); }
         } else if c == '"' || c == '\'' {
             advance();
@@ -184,6 +213,17 @@ fn lex(file: SourceId) {
             for j in width { advance(); }
         }
         var spelling: const u8[:] = input[start..pos];
+        // The separators are not part of a number: its spelling, which the
+        // C reads for a float, leaves them out.
+        if kind == TK_INT || kind == TK_FLOAT {
+            var separated = false;
+            for b in spelling { if b == '_' { separated = true; } }
+            if separated {
+                decoded = ctx.text_storage.len;
+                for b in spelling { if b != '_' { ctx.text_storage.push(b); } }
+                decoded_end = ctx.text_storage.len;
+            }
+        }
         if decoded >= 0 { spelling = ctx.text_storage[decoded..decoded_end]; }
         ctx.tokens.push(Token { kind: kind, text: spelling, file: file, offset: start, line: start_line, column: start_column, integer: value });
     }
