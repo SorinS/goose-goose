@@ -168,13 +168,50 @@ recursive fn add_default_arguments(concrete: SymbolId, call: NodeId, caller_scop
             if call_flags & 512 == 0 && !(edge == ctx.nodes[call].first.past && call_flags & 256 != 0) { check_expression(arg, caller_scope, some_type(expected)); }
             a = ctx.edges[edge - 1].next.past;
         } else if index >= written {
+            let declared = ctx.edges[p - 1].value;
+            if ctx.nodes[declared].flags & PARAM_EXPANDING != 0 { error_at(ctx.nodes[call].token, str("the default of parameter ", ctx.tokens[param.token].text, " of ", ctx.tokens[decl.token].text, " leads to a call that takes it again")); }
             let value = clone_tree(the_node(param.b));
+            default_names(value, decl.token, param.token, params, scope);
             child(call, value);
+            ctx.nodes[declared].flags |= PARAM_EXPANDING;
             check_expression(value, scope, some_type(expected));
+            ctx.nodes[declared].flags &= ~PARAM_EXPANDING;
         }
         index++; p = ctx.edges[p - 1].next.past;
     }
     ctx.nodes[call].flags |= 512;
+}
+// What a default may name, as goose's rules have it (spec 7.1): what a
+// top-level declaration could. A name that means something else where the
+// function is declared is an error, rather than the global of that name: a
+// parameter of the function, a type parameter (a type, not a value), and
+// around a nested function a variable or a nested function.
+recursive fn default_names(n: NodeId, function: TokenId, param: TokenId, params: NodeId, scope: ScopeId) {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNVAL { return; }
+    if x.tag == N_NAME && x.flags & 1 == 0 {
+        let what = str("the default of parameter ", ctx.tokens[param].text, " of ", ctx.tokens[function].text, " names ");
+        var e = ctx.nodes[params].first.past;
+        while e > 0 {
+            if same_name(ctx.nodes[ctx.edges[e - 1].value].token, x.token) { error_at(x.token, str(what, "parameter ", ctx.tokens[x.token].text, ", which a default cannot: it names what a top-level declaration would")); }
+            e = ctx.edges[e - 1].next.past;
+        }
+        let ty = lookup(n, scope, 1).past;
+        if ty > 0 && ctx.symbols[ty - 1].decl.past == 0 && ctx.symbols[ty - 1].scope != 0 {
+            let bound = ctx.symbols[ty - 1].ty.past;
+            error_at(x.token, str("type parameter ", ctx.tokens[x.token].text, " is bound to ", if bound > 0 { "a type" } else { "no value" }, ", not a value"));
+        }
+        let found = lookup(n, scope, 0).past;
+        if found > 0 && ctx.symbols[found - 1].scope != 0 && (ctx.symbols[found - 1].kind == 2 || ctx.symbols[found - 1].kind == 3) {
+            let kind = if ctx.symbols[found - 1].kind == 3 { "a nested function" } else { "a local where it is declared" };
+            error_at(x.token, str(what, ctx.tokens[x.token].text, ", ", kind, ", which a default cannot: it names what a top-level declaration would"));
+        }
+    }
+    if x.a.past > 0 { default_names(the_node(x.a), function, param, params, scope); }
+    if x.b.past > 0 { default_names(the_node(x.b), function, param, params, scope); }
+    if x.c.past > 0 { default_names(the_node(x.c), function, param, params, scope); }
+    var e = x.first.past;
+    while e > 0 { default_names(ctx.edges[e - 1].value, function, param, params, scope); e = ctx.edges[e - 1].next.past; }
 }
 fn overload_member(candidate: SymbolId, selected: SymbolId) -> bool {
     let a = ctx.symbols[candidate]; let b = ctx.symbols[selected];

@@ -106,6 +106,9 @@ const FN_CHECKFREE = 256;
 const FN_EXPORT = 512;
 const FN_CORO = 1024;
 const FN_UNSUPPORTED = 1920;
+// Flags of a parameter's node besides 1 (var): its default is being added
+// to a call, which a default it leads to must not take again.
+const PARAM_EXPANDING = 2;
 
 struct Node {
     tag: i64,
