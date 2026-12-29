@@ -954,7 +954,101 @@ recursive fn rebuilt_memory(v: ValueId) -> ValueId {
         let disp = (y.constant as! i64) + k * y.index;
         if disp >= -2147483648 && disp <= 2147483647 { y.constant = disp as! u64; y.b = MaybeValue {}; }
     }
+    // A base that is p + q, of no index: [p+q], as a slice's moved pointer
+    // is read (slices' tail_first: movzx eax, byte [rdi+rdx], clang's); a
+    // base that is p + c: the displacement grows by c.
+    if (x.op == IR_MLOAD || x.op == IR_MSTORE) && y.a.past > 0 {
+        let base = ctx.ir_values[the_value(y.a)];
+        if base.op == IR_ADD && base.bits == 64 && base.b.past > 0 {
+            let q = ctx.ir_values[the_value(base.b)];
+            if q.op == IR_CONST {
+                let disp = (y.constant as! i64) + (q.constant as! i64);
+                if disp >= -2147483648 && disp <= 2147483647 { y.constant = disp as! u64; y.a = base.a; }
+            } else if y.b.past == 0 && ctx.ir_values[the_value(base.a)].op != IR_CONST {
+                y.a = base.a; y.b = base.b; y.index = 1;
+            }
+        }
+    }
+    // An index q << k: q at a scale 2^k times larger, up to 8 (from_array:
+    // [rdi+rsi*4]); an index q + c: q, the displacement c times the scale
+    // larger (last_byte: [rdi+rsi-1]), as the C compilers address them.
+    if (x.op == IR_MLOAD || x.op == IR_MSTORE) && y.b.past > 0 {
+        var more = true;
+        while more {
+            more = false;
+            let q = ctx.ir_values[the_value(y.b)];
+            // Through a change of signedness alone (a slice's offset).
+            if q.op == IR_CONVERT && q.bits == 64 && q.a.past > 0 && ctx.ir_values[the_value(q.a)].bits == 64 { y.b = q.a; more = true; continue; }
+            if q.bits != 64 || q.b.past == 0 || ctx.ir_values[the_value(q.b)].op != IR_CONST { break; }
+            let k = ctx.ir_values[the_value(q.b)].constant;
+            var shift = -1;
+            if q.op == IR_SHL && k <= 3 { shift = k as! i64; }
+            if q.op == IR_MUL && (k == 1 || k == 2 || k == 4 || k == 8) { shift = if k == 1 { 0 } else if k == 2 { 1 } else if k == 4 { 2 } else { 3 }; }
+            if shift >= 0 && (y.index << shift) <= 8 {
+                y.index = y.index << shift; y.b = q.a; more = true;
+            } else if q.op == IR_ADD && ctx.ir_values[the_value(q.a)].op != IR_CONST {
+                let c = k as! i64;
+                if c >= -2147483648 && c <= 2147483647 {
+                    let disp = (y.constant as! i64) + c * y.index;
+                    if disp >= -2147483648 && disp <= 2147483647 { y.constant = disp as! u64; y.b = q.a; more = true; }
+                }
+            }
+        }
+    }
+    // A check of x - c against x, for a constant 0 < c < 2^63: it panics
+    // where x < c, which is the check of c against x, `above` (last_byte's
+    // t = s[^1..] checks len - 1 > len: len == 0; cmp rsi, 1; jb .Lslice).
+    if x.op == IR_CHECK && y.a.past > 0 && y.b.past > 0 {
+        let d = ctx.ir_values[the_value(y.a)];
+        if d.op == IR_ADD && d.bits == 64 && d.a.past > 0 && the_value(d.a) == the_value(y.b) && d.b.past > 0 && ctx.ir_values[the_value(d.b)].op == IR_CONST {
+            let k = ctx.ir_values[the_value(d.b)].constant;
+            if k >= 9223372036854775809 {
+                y.a = some_value(constant(64, true, (~k) + 1)); y.constant = 1;
+            }
+        }
+    }
     if x.op == IR_CHECK && check_holds(the_value(y.a), the_value(y.b), y.constant != 0) { return constant(64, true, 0); }
+    // A check of c - x against a constant length, where a check earlier in
+    // the block holds x at most m: c - x is in c - m..c (for c >= m), under
+    // the length where c is (arrays' xor_pair: a[i] ^ a[3 - i], which clang
+    // checks once).
+    if x.op == IR_CHECK && ctx.ir_values[the_value(y.b)].op == IR_CONST {
+        let d = ctx.ir_values[the_value(y.a)];
+        let len = ctx.ir_values[the_value(y.b)].constant;
+        if d.op == IR_SUB && d.bits == 64 && d.a.past > 0 && d.b.past > 0 && ctx.ir_values[the_value(d.a)].op == IR_CONST {
+            let c = ctx.ir_values[the_value(d.a)].constant;
+            let under = if y.constant != 0 { c <= len } else { c < len };
+            var j = now.opt_first;
+            while under && c < 9223372036854775808 && j < ctx.ir_values.len {
+                let z = ctx.ir_values[j];
+                if z.op == IR_CHECK && z.seq < y.seq && z.a.past > 0 && the_value(z.a) == the_value(d.b) && ctx.ir_values[the_value(z.b)].op == IR_CONST {
+                    let l = ctx.ir_values[the_value(z.b)].constant;
+                    if l < 9223372036854775808 && (z.constant != 0 || l >= 1) {
+                        let m = if z.constant != 0 { l } else { l - 1 };
+                        if c >= m { return constant(64, true, 0); }
+                    }
+                }
+                j++;
+            }
+        }
+    }
+    // A load just after a store of the same place and width, with no store
+    // between: the value stored (arrays' bump32, a[i] += 1 then a[i], which
+    // clang returns from the register; read back through memory it timed
+    // 68% slower in latency).
+    if x.op == IR_MLOAD {
+        var j = ctx.ir_values.len;
+        while j > now.opt_first {
+            j--;
+            let z = ctx.ir_values[j];
+            if z.op != IR_MSTORE { continue; }
+            if z.epoch + 1 == y.epoch && z.bits == y.bits && z.boolean == y.boolean && z.a.past == y.a.past && z.b.past == y.b.past && z.constant == y.constant && z.index == y.index && z.c.past > 0 {
+                let v = the_value(z.c);
+                if ctx.ir_values[v].bits == y.bits && ctx.ir_values[v].signed == y.signed { return v; }
+            }
+            break;
+        }
+    }
     return numbered(y);
 }
 // Whether the bounds check of index a against length b, panicking where a
@@ -967,6 +1061,8 @@ fn check_holds(a: ValueId, b: ValueId, above: bool) -> bool {
         let z = ctx.ir_values[the_value(x.a)];
         if z.op == IR_AND && !z.signed && z.bits < 64 { x = z; }
     }
+    // index > itself, and 0 > anything, never.
+    if above && (a == b || (x.op == IR_CONST && x.constant == 0)) { return true; }
     if y.op != IR_CONST { return false; }
     let len = y.constant;
     if len >= 9223372036854775808 { return false; }
@@ -1144,6 +1240,14 @@ fn cl_orders(first: i64, last: i64) -> bool {
     return shifts >= 2 && changed;
 }
 
+// Whether value v reads a load, through its operands.
+recursive fn reads_load(v: ValueId, depth: i64) -> bool {
+    let x = ctx.ir_values[v];
+    if x.op == IR_MLOAD { return true; }
+    if depth > 12 { return true; }
+    for o in [x.a, x.b, x.c] { if o.past > 0 && reads_load(the_value(o), depth + 1) { return true; } }
+    return false;
+}
 // The simplified values first..last copied after them in the order the
 // result reads them, as `placed` orders them; now.opt_first is the new
 // first value. Returns the new IR_RETURN.
@@ -1320,7 +1424,41 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
             }
             p++;
         }
-        for k in 0..ctx.mem_ops.len { placed(ctx.mem_ops[k], order); }
+        // As clang orders ChaCha20's quarter round (chacha_state's quarter
+        // timed 15% to 19% slower than clang's code otherwise): the checks
+        // of a stretch between divisions first, where they read no load
+        // (a check reads no memory, and comes no later for it); then the
+        // loads and stores in order, a run of stores after the values all of
+        // them store; or, in the dry runs of `reverse`, each store after its
+        // value alone (structs' mixed_set: m.b = v, then v >> 16 in place, as
+        // clang writes it, where the other order copies v first).
+        var k = 0;
+        while k < ctx.mem_ops.len {
+            var end = k;
+            while end < ctx.mem_ops.len && ctx.ir_values[ctx.mem_ops[end]].op != IR_UDIV && ctx.ir_values[ctx.mem_ops[end]].op != IR_UMOD { end++; }
+            for q in k..end {
+                let v = ctx.mem_ops[q];
+                if ctx.ir_values[v].op == IR_CHECK && !reads_load(v, 0) { placed(v, order); }
+            }
+            var q = k;
+            while q < end {
+                let v = ctx.mem_ops[q];
+                if ctx.ir_values[v].op == IR_MSTORE {
+                    var r = q;
+                    while r < end && ctx.ir_values[ctx.mem_ops[r]].op == IR_MSTORE { r++; }
+                    if !reverse {
+                        for t in q..r {
+                            let w = ctx.ir_values[ctx.mem_ops[t]];
+                            if w.c.past > 0 { placed(the_value(w.c), order); }
+                        }
+                    }
+                    for t in q..r { placed(ctx.mem_ops[t], order); }
+                    q = r;
+                } else { placed(v, order); q++; }
+            }
+            if end < ctx.mem_ops.len { placed(ctx.mem_ops[end], order); }
+            k = end + 1;
+        }
     }
     var i = first;
     while i < last {

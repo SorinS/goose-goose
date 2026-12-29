@@ -1865,14 +1865,30 @@ fn fuse_memory(first: i64, last: i64) {
                 let l = the_value(operand);
                 let z = ctx.ir_values[l];
                 if z.op == IR_MLOAD && z.readers == 1 && !z.fused && !z.boolean && (z.bits == 32 || z.bits == 64) && x86_width(x) == z.bits && no_store_between(l, i) {
-                    // The other operand in a register (not a constant).
-                    let other = ctx.ir_values[the_value(if k == 0 { x.b } else { x.a })];
-                    if other.op != IR_CONST && !other.fused { ctx.ir_values[l].fused = true; break; }
+                    // The other operand in a register (not a constant), and,
+                    // where the operation commutes, read no later in the
+                    // block: else the load is the result's register and the
+                    // operation reads the other (chacha_state's quarter: mov
+                    // r9d, [rdi+rsi*4]; add r9d, eax, as clang writes it,
+                    // not a copy of eax and an add of memory).
+                    let o = the_value(if k == 0 { x.b } else { x.a });
+                    let other = ctx.ir_values[o];
+                    if other.op != IR_CONST && !other.fused && (x.op == IR_SUB || !read_after(o, i, last)) { ctx.ir_values[l].fused = true; break; }
                 }
             }
         }
         i++;
     }
+}
+// Whether value v is read after instruction i, up to last.
+fn read_after(v: ValueId, i: i64, last: i64) -> bool {
+    var j = i + 1;
+    while j <= last {
+        let y = ctx.ir_values[j];
+        if y.read && ((y.a.past > 0 && the_value(y.a) == v) || (y.b.past > 0 && the_value(y.b) == v) || (y.c.past > 0 && the_value(y.c) == v)) { return true; }
+        j++;
+    }
+    return false;
 }
 // The address of load or store j at instruction i, its registers kept busy.
 fn place_address_at(j: ValueId, i: i64) -> const u8[:] {

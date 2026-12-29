@@ -8,7 +8,7 @@
 // the edges among them, and random indices.
 // asm: at8 at_i8 at16 at_i16 at32 at_i32 at64 at_i64 at_bool set8 set_i16 set32
 // asm: set64 inc8 count pair_sum tail_first window narrowed from_array
-// asm: rebound last_byte two_slices fifth sixth mix
+// asm: rebound last_byte last_two two_slices fifth sixth mix
 
 fn at8(s: const u8[:], i: i64) -> u8 { return s[i]; }
 fn at_i8(s: const i8[:], i: u32) -> i8 { return s[i]; }
@@ -32,6 +32,7 @@ fn narrowed(s: const u32[:], k: i64) -> i64 { let t = s[..k]; let u = t[1..]; re
 fn from_array(a: u32[16]&, lo: i64, hi: i64) -> u32 { let t = a[lo..hi]; return t[0] + (t.len as! u32); }
 fn rebound(s: const u8[:], k: i64) -> u8 { var t = s; t = t[k..]; return t[0]; }
 fn last_byte(s: const u8[:]) -> u8 { let t = s[^1..]; return t[0]; }
+fn last_two(s: const u8[:]) -> u32 { let t = s[^2..]; return (t[0] as u32) + (t[1] as u32) * 256 + (t.len as! u32); }
 fn two_slices(a: const u8[:], b: const u8[:], i: i64) -> u32 { return (a[i] as u32) * (b[i] as u32); }
 fn fifth(a: u64, b: u64, c: u64, d: u64, e: u64, s: const u32[:], i: i64) -> u64 { return a + b + c + d + e + (s[i] as u64); }
 fn sixth(a: u64, b: u64, c: u64, d: u64, s: const u32[:], i: i64) -> u64 { return a ^ b ^ c ^ d ^ (s[i] as u64); }
@@ -70,6 +71,6 @@ fn main() {
         h = mix(h, fifth(1, 2, 3, 4, h, b32, k)); h = mix(h, sixth(5, 6, 7, h, b32, k));
         if i < 15 { h = mix(h, from_array(arr, k, 16)); }
     }
-    h = mix(h, count(b32) as! u64); h = mix(h, last_byte(b8));
+    h = mix(h, count(b32) as! u64); h = mix(h, last_byte(b8)); h = mix(h, last_two(b8[3..9]) as u64);
     print("slices ", h);
 }

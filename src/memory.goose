@@ -299,6 +299,7 @@ recursive fn mem_slice_value(n: NodeId) -> FlowSlice {
         }
         if hi.past == 0 { hi = len; }
         // `^` counts from the end: len - lo, len - hi.
+        let lo_count = lo;
         if x.flags & 1 != 0 { lo = some_value(ir_value(IrValue { op: IR_SUB, bits: 64, signed: true, a: len, b: lo })); }
         if x.flags & 2 != 0 && x.c.past > 0 { hi = some_value(ir_value(IrValue { op: IR_SUB, bits: 64, signed: true, a: len, b: hi })); }
         // gg_sub: lo < 0, hi < lo or hi > len panic; as unsigned, hi > len
@@ -308,7 +309,9 @@ recursive fn mem_slice_value(n: NodeId) -> FlowSlice {
         if now.flow_failed { return FlowSlice {}; }
         let offset = if size == 1 { the_value(lo) } else { ir_value(IrValue { op: IR_MUL, bits: 64, signed: true, a: lo, b: some_value(mem_constant64(size as! u64)) }) };
         let d = ir_value(IrValue { op: IR_ADD, bits: 64, signed: false, a: data, b: some_value(ir_convert_to(offset, 64, false)) });
-        let l = ir_value(IrValue { op: IR_SUB, bits: 64, signed: true, a: hi, b: lo });
+        // The length: hi - lo, or k for `^k..` to the end (len - (len - k)).
+        var l = ir_value(IrValue { op: IR_SUB, bits: 64, signed: true, a: hi, b: lo });
+        if x.flags & 1 != 0 && x.c.past == 0 && lo_count.past > 0 { l = ir_convert_to(the_value(lo_count), 64, true); }
         return FlowSlice { ok: true, data: some_value(d), len: some_value(l) };
     }
     return FlowSlice {};
