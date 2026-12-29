@@ -181,7 +181,7 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
     }
 }
 fn shrink_array(array: Value, scope: ScopeId, token: TokenId, balanced: bool) {
-    if array.root.past == 0 { error_at(token, "not implemented yet: shrink through an unknown root"); }
+    if array.root.past == 0 { error_at(token, "not supported by goose-goose yet: shrink through an unknown root"); }
     if now.checking_function.past == 0 && ctx.types[array.ty].flags == 3 { error_at(token, "cannot shrink a grow-only array in a global initializer"); }
     let element = the_type(element_type(array.ty));
     check_shrink(the_symbol(array.root), element, scope, token, balanced, false);
@@ -202,7 +202,7 @@ fn check_shrinks(callee: SpecId, call: NodeId, scope: ScopeId) {
     var e = ctx.specializations[callee].shrinks.past;
     while e > 0 {
         let shrink = ctx.shrinks[e - 1];
-        if !shrink.balanced && !ctx.nodes[call].standalone { error_at(ctx.nodes[call].token, "not implemented yet: call that shrinks within a larger expression"); }
+        if !shrink.balanced && !ctx.nodes[call].standalone { error_at(ctx.nodes[call].token, "not supported by goose-goose yet: call that shrinks within a larger expression"); }
         check_shrink(shrink.root, shrink.element, scope, ctx.nodes[call].token, shrink.balanced, true);
         e = ctx.shrinks[e - 1].next.past;
     }
@@ -349,7 +349,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     } else if tag == N_CAST {
         let a = decay(check_expression(the_node(x.a), scope, MaybeType {})); v.ty = resolve_type(the_node(x.b), scope);
         if !numeric(a.ty) || !numeric(v.ty) { error_at(x.token, "casts require numeric types"); }
-        if ctx.types[a.ty].kind == T_FLOAT && ctx.types[v.ty].kind == T_INTEGER { error_at(x.token, "not implemented yet: defined wrapping float-to-integer conversion"); }
+        if ctx.types[a.ty].kind == T_FLOAT && ctx.types[v.ty].kind == T_INTEGER { error_at(x.token, "not supported by goose-goose yet: defined wrapping float-to-integer conversion"); }
         if is_index(v.ty) {
             if ctx.types[a.ty].kind != T_INTEGER || x.flags & 1 != 0 { error_at(x.token, "an index type takes an integer, checked"); }
             if ctx.symbols[the_symbol(ctx.types[v.ty].owner)].state != 2 { error_at(x.token, "index conversion reads an uninitialized global"); }
@@ -420,17 +420,17 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     } else if tag == N_WHILE || tag == N_FOR || tag == N_LOOP || tag == N_EARLY { v = check_loop(n, scope); }
     else if tag == N_RETURN {
         if now.checking_function.past == 0 { error_at(x.token, "return outside a function"); }
-        if x.a.past > 0 { error_at(x.token, "not implemented yet: long-distance returns"); }
+        if x.a.past > 0 { error_at(x.token, "not supported by goose-goose yet: long-distance returns"); }
         let expected_result = ctx.specializations[the_spec(now.checking_function)].result;
         let e = first_child(n);
-        if child_count(n) > 1 { error_at(x.token, "not implemented yet: multiple results"); }
+        if child_count(n) > 1 { error_at(x.token, "not supported by goose-goose yet: multiple results"); }
         var result = Value {};
         if e.past > 0 { result = check_expression(the_node(e), scope, expected_result); }
         check_return(e, result, the_spec(now.checking_function), x.token);
         v.ty = bottom_type();
     } else if tag == N_BREAK || tag == N_CONTINUE {
         if now.loop_depth == 0 { error_at(x.token, "loop exit outside a loop or block"); }
-        if x.first.past > 0 { error_at(x.token, "not implemented yet: value-producing break"); }
+        if x.first.past > 0 { error_at(x.token, "not supported by goose-goose yet: value-producing break"); }
         v.ty = bottom_type();
     } else if tag == N_EXPR_STMT { let inner = check_expression(the_node(x.a), scope, MaybeType {}); if ctx.types[inner.ty].kind == T_BOTTOM { v = inner; } }
     else if tag == N_BIND { check_binding(n, scope); }
@@ -439,7 +439,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         let s = the_symbol(ctx.nodes[n].symbol);
         ctx.symbols[s].state = 2; ctx.symbols[s].capture_limit = ctx.symbols.len;
     }
-    else { error_at(x.token, str("not implemented yet: expression tag ", tag)); }
+    else { error_at(x.token, str("not supported by goose-goose yet: expression tag ", tag)); }
     let function_body = tag == N_BLOCK && now.checking_function.past > 0 && ctx.specializations[the_spec(now.checking_function)].body == some_node(n);
     if (tag == N_IF || tag == N_BLOCK) && !function_body && v.ty != 0 && ctx.types[v.ty].kind != T_BOTTOM {
         if expected.past > 0 && ctx.types[the_type(expected)].kind == T_REFERENCE {
@@ -494,7 +494,7 @@ recursive fn check_array(n: NodeId, scope: ScopeId, expected: MaybeType) -> Valu
 }
 recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
     let name = the_node(ctx.nodes[n].a);
-    if ctx.nodes[name].tag != N_NAME { error_at(ctx.nodes[name].token, "not implemented yet: variant constructors"); }
+    if ctx.nodes[name].tag != N_NAME { error_at(ctx.nodes[name].token, "not supported by goose-goose yet: variant constructors"); }
     if lookup(name, scope, 1).past == 0 { error_at(ctx.nodes[name].token, "unknown constructor"); }
     let type_name = node(N_TYPE, ctx.nodes[name].token);
     ctx.nodes[type_name].ns = ctx.nodes[name].ns; ctx.nodes[type_name].flags = ctx.nodes[name].flags;
@@ -547,7 +547,7 @@ recursive fn check_block(n: NodeId, parent: ScopeId, expected: MaybeType) -> Val
     return result;
 }
 recursive fn check_binding(n: NodeId, scope: ScopeId) {
-    if child_count(n) != 1 { error_at(ctx.nodes[n].token, "not implemented yet: multiple bindings"); }
+    if child_count(n) != 1 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: multiple bindings"); }
     let name = the_node(first_child(n));
     if scope != 0 { ctx.nodes[name].symbol = some_symbol(register_symbol(ctx.nodes[name].token, ctx.nodes[name].ns, 2, some_node(n), scope, ctx.nodes[n].flags)); }
     let s = the_symbol(ctx.nodes[name].symbol);
@@ -566,7 +566,7 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     else if ctx.nodes[n].flags & 16 != 0 || ((v.place.past > 0 || ctx.types[raw.ty].kind == T_REFERENCE) && ctx.types[v.ty].size_class > 0) || (ctx.nodes[init].tag == N_UNARY && ctx.tokens[ctx.nodes[init].token].text == "&") { declared = reference_type(v.ty, v.readonly); }
     if ctx.types[declared].kind == T_REFERENCE { v = raw; }
     if ctx.types[declared].size_class > 0 && (raw.place.past > 0 || ctx.types[raw.ty].kind == T_REFERENCE) { error_at(ctx.nodes[init].token, "nonfixed storage is not copied implicitly; use copy or bind by reference"); }
-    if ctx.types[declared].size_class == SIZE_ROOT && (scope != 0 || ctx.nodes[init].tag != N_CONSTRUCT) { error_at(ctx.nodes[n].token, "not implemented yet: a root struct other than a global made by a literal"); }
+    if ctx.types[declared].size_class == SIZE_ROOT && (scope != 0 || ctx.nodes[init].tag != N_CONSTRUCT) { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: a root struct other than a global made by a literal"); }
     require_fit(init, v, declared);
     ctx.symbols[s].ty = some_type(declared); ctx.symbols[s].state = 2; ctx.symbols[s].root = v.root;
     ctx.symbols[s].held = v.held;
@@ -597,9 +597,9 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     if ctx.types[dest.ty].size_class == 1 { error_at(x.token, "cannot replace a variable-size value"); }
     if ctx.tokens[x.token].text == ".=" {
         if ctx.types[raw.ty].kind != T_REFERENCE { error_at(x.token, ".= rebinds references only"); }
-        error_at(x.token, "not implemented yet: reference rebinding analysis");
+        error_at(x.token, "not supported by goose-goose yet: reference rebinding analysis");
     }
-    if ctx.types[dest.ty].size_class >= 2 { error_at(x.token, "not implemented yet: whole resizable assignment analysis"); }
+    if ctx.types[dest.ty].size_class >= 2 { error_at(x.token, "not supported by goose-goose yet: whole resizable assignment analysis"); }
     if is_index(dest.ty) && ctx.tokens[x.token].text != "=" { error_at(x.token, "an index cannot be computed in place; make one with `as`"); }
     if ctx.symbols[place].flags & 32 != 0 { error_at(x.token, "cannot write a by-value iteration binding"); }
     if tag == N_MEMBER && ctx.nodes[target].field.past > 0 && ctx.fielddefs[the_field(ctx.nodes[target].field)].flags & 1 != 0 { error_at(x.token, "cannot reassign a let field"); }
@@ -630,7 +630,7 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
         if ctx.nodes[over].tag == N_RANGE {
             let a = decay(check_expression(the_node(ctx.nodes[over].a), scope, MaybeType {}));
             let b = decay(check_expression(the_node(ctx.nodes[over].b), scope, MaybeType {}));
-            if is_index(a.ty) && is_index(b.ty) { error_at(x.token, "not implemented yet: a range of indices"); }
+            if is_index(a.ty) && is_index(b.ty) { error_at(x.token, "not supported by goose-goose yet: a range of indices"); }
             binding_type = merge_numeric(operand_of(a), operand_of(b), x.token);
             ctx.nodes[over].ty = some_type(binding_type);
         } else {
@@ -639,7 +639,7 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
             if element.past == 0 {
                 binding_type = iterable.ty;
                 if ctx.types[binding_type].kind != T_INTEGER { error_at(x.token, "for requires an integer or array"); }
-                if is_index(binding_type) { error_at(x.token, "not implemented yet: a range of indices"); }
+                if is_index(binding_type) { error_at(x.token, "not supported by goose-goose yet: a range of indices"); }
             } else {
                 binding_type = the_type(element);
                 if x.flags & 1 != 0 || ctx.types[binding_type].size_class > 0 { binding_type = reference_type(binding_type, iterable.readonly); }
@@ -680,7 +680,7 @@ fn check_return(n: MaybeNode, raw: Value, spec: SpecId, token: TokenId) {
     let bound = ctx.specializations[spec].result_root;
     if contains_view(target) && ctx.specializations[spec].result_used {
         if root_depth(root) > root_depth(bound) || (v.growshrink && !ctx.specializations[spec].result_growshrink) { error_at(token, "return weakens the provenance already used by a recursive call"); }
-        if root != bound && v.inexact && place > 0 && ctx.symbols[place - 1].scope != 0 && ctx.scopes[ctx.symbols[place - 1].scope].function != own { error_at(token, "not implemented yet: recursive result gains a captured inexact reference"); }
+        if root != bound && v.inexact && place > 0 && ctx.symbols[place - 1].scope != 0 && ctx.scopes[ctx.symbols[place - 1].scope].function != own { error_at(token, "not supported by goose-goose yet: recursive result gains a captured inexact reference"); }
     }
     // Each return must be safe on its own. A merged result is bounded by
     // the innermost owner, rather than forcing all paths to one arena.
@@ -717,7 +717,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     // Builtin arguments are checked with their construction destination.
     if array_method && element_type(receiver.ty).past > 0 {
         let array = decay(receiver); let element = the_type(element_type(array.ty));
-        if (name == "resize" || name == "clear" || name == "pop") && !ctx.nodes[n].standalone { error_at(token, "not implemented yet: shrinking within a larger expression"); }
+        if (name == "resize" || name == "clear" || name == "pop") && !ctx.nodes[n].standalone { error_at(token, "not supported by goose-goose yet: shrinking within a larger expression"); }
         if array.readonly { error_at(ctx.nodes[callee].token, "cannot mutate a read-only array"); }
         if ctx.types[array.ty].kind != T_ARRAY || ctx.types[array.ty].flags < 2 { error_at(ctx.nodes[callee].token, "operation requires a growable array"); }
         let count = child_count(n);
@@ -730,7 +730,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
             if count != 1 { error_at(token, "append takes one array or slice"); }
             let arg = the_node(first_child(n)); let v = decay(check_expression(arg, scope, array_type(element, 3, -1)));
             if element_type(v.ty) != some_type(element) { error_at(ctx.nodes[arg].token, "append element type mismatch"); }
-            if ctx.types[v.ty].size_class == 2 && v.place.past == 0 { error_at(ctx.nodes[arg].token, "not implemented yet: constructed append result analysis"); }
+            if ctx.types[v.ty].size_class == 2 && v.place.past == 0 { error_at(ctx.nodes[arg].token, "not supported by goose-goose yet: constructed append result analysis"); }
             store_in_array(Value { ty: element, root: v.held, held: v.held }, array, scope, token); ctx.nodes[n].builtin = 11;
         } else if name == "resize" {
             if count < 1 || count > 2 { error_at(token, "resize takes a length and optional fill"); }
@@ -807,11 +807,11 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
 }
 recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: ScopeId) -> SpecId {
     let decl = the_node(ctx.symbols[symbol].decl);
-    if ctx.nodes[decl].first.past > 0 { error_at(ctx.nodes[decl].token, "not implemented yet: generic functions"); }
+    if ctx.nodes[decl].first.past > 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: generic functions"); }
     let qualifiers = ctx.nodes[decl].flags & FN_UNSUPPORTED;
     if qualifiers != 0 {
         let word = if qualifiers & FN_TRUSTED != 0 { "trusted (linear handles)" } else if qualifiers & FN_CHECKFREE != 0 { "checkfree, which needs goose's bounds-check elimination" } else if qualifiers & FN_EXPORT != 0 { "export" } else { "coroutines" };
-        error_at(ctx.nodes[decl].token, str("not implemented yet: ", word));
+        error_at(ctx.nodes[decl].token, str("not supported by goose-goose yet: ", word));
     }
     let params = the_node(ctx.nodes[decl].a);
     // Where there is no call, its flags are of no argument.
@@ -825,7 +825,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     var p = ctx.nodes[params].first.past;
     while p > 0 {
         let parameter = ctx.edges[p - 1].value;
-        if ctx.nodes[parameter].a.past == 0 { error_at(ctx.nodes[parameter].token, "not implemented yet: inferred parameter types"); }
+        if ctx.nodes[parameter].a.past == 0 { error_at(ctx.nodes[parameter].token, "not supported by goose-goose yet: inferred parameter types"); }
         let expected = resolve_type(the_node(ctx.nodes[parameter].a), ctx.symbols[symbol].scope);
         if actual > 0 {
             let arg = ctx.edges[actual - 1].value;
@@ -860,7 +860,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
                 pe = ctx.edges[pe - 1].next.past; ae = ctx.edges[ae - 1].next.past;
             }
             if existing.state != 1 { if !same { continue; } return same_id; }
-            if !same { error_at(ctx.nodes[the_node(call)].token, "not implemented yet: recursive arguments broaden reference provenance"); }
+            if !same { error_at(ctx.nodes[the_node(call)].token, "not supported by goose-goose yet: recursive arguments broaden reference provenance"); }
             if ctx.nodes[decl].flags & 1 == 0 { error_at(ctx.nodes[decl].token, "recursive cycle requires recursive fn"); }
             var cycle = now.checking_function.past;
             while cycle > 0 {
@@ -872,7 +872,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
             }
             if existing.result.past == 0 { ctx.specializations[same_id].result = some_type(void_type()); }
             if contains_view(the_type(ctx.specializations[same_id].result)) {
-                if !existing.return_seen { error_at(ctx.nodes[the_node(call)].token, "not implemented yet: recursive reference result before a checked return"); }
+                if !existing.return_seen { error_at(ctx.nodes[the_node(call)].token, "not supported by goose-goose yet: recursive reference result before a checked return"); }
                 ctx.specializations[same_id].result_used = true;
             }
             return same_id;
@@ -881,7 +881,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     var result = MaybeType {};
     if ctx.nodes[decl].b.past > 0 {
         let results = the_node(ctx.nodes[decl].b);
-        if child_count(results) > 1 { error_at(ctx.nodes[decl].token, "not implemented yet: multiple return values"); }
+        if child_count(results) > 1 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: multiple return values"); }
         result = some_type(resolve_type(the_node(first_child(results)), ctx.symbols[symbol].scope));
     }
     let scope = scope_new(some_scope(ctx.symbols[symbol].scope), MaybeSpec {});
@@ -922,7 +922,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     return id;
 }
 fn check_program() {
-    for n in ctx.declarations { if ctx.nodes[n].tag == N_FUNCTION && ctx.tokens[ctx.nodes[n].token].text == "format" { error_at(ctx.nodes[n].token, "not implemented yet: custom formatting dispatch"); } }
+    for n in ctx.declarations { if ctx.nodes[n].tag == N_FUNCTION && ctx.tokens[ctx.nodes[n].token].text == "format" { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: custom formatting dispatch"); } }
     initialization_order(0 as SourceId);
     for n in ctx.global_order { check_binding(n, global_scope()); }
     var main_symbol = MaybeSymbol {};
@@ -944,7 +944,7 @@ fn check_program() {
         if s.scope != 0 || (s.kind != 1 && s.kind != 3) { continue; }
         let n = the_node(s.decl); let d = ctx.nodes[n];
         if d.tag == N_ALIAS { resolve_type(the_node(d.a), global_scope()); }
-        if d.tag == N_ENUM { error_at(d.token, "not implemented yet: enum type checking"); }
+        if d.tag == N_ENUM { error_at(d.token, "not supported by goose-goose yet: enum type checking"); }
         if d.tag == N_STRUCT && ctx.nodes[the_node(d.a)].first.past == 0 { struct_type(n, global_scope()); }
         if s.kind == 3 && d.first.past == 0 && d.flags & 2 == 0 {
             var typed = true;

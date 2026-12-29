@@ -70,7 +70,7 @@ recursive fn specialize_signature(symbol: SymbolId, call: NodeId, caller_scope: 
     var g = decl.first.past; var supplied = written.past;
     while g > 0 {
         let parameter = ctx.nodes[ctx.edges[g - 1].value];
-        if parameter.a.past > 0 { if probing { return MaybeSymbol {}; } error_at(parameter.token, "not implemented yet: constrained function type parameters"); }
+        if parameter.a.past > 0 { if probing { return MaybeSymbol {}; } error_at(parameter.token, "not supported by goose-goose yet: constrained function type parameters"); }
         let s = register_symbol(parameter.token, MaybeToken {}, 1, MaybeNode {}, bindings, 0);
         if supplied > 0 { ctx.symbols[s].ty = some_type(resolve_type(ctx.edges[supplied - 1].value, caller_scope)); supplied = ctx.edges[supplied - 1].next.past; }
         g = ctx.edges[g - 1].next.past;
@@ -160,7 +160,7 @@ recursive fn add_default_arguments(concrete: SymbolId, call: NodeId, caller_scop
     var index = 0;
     while p > 0 {
         let param = ctx.nodes[ctx.edges[p - 1].value];
-        if param.a.past == 0 { error_at(param.token, "not implemented yet: inferred parameter types"); }
+        if param.a.past == 0 { error_at(param.token, "not supported by goose-goose yet: inferred parameter types"); }
         let expected = resolve_type(the_node(param.a), scope);
         let edge = a;
         if index < written && edge > 0 {

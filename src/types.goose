@@ -297,13 +297,13 @@ recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) 
                 if syntax.first.past > 0 { error_at(syntax.token, "a type alias takes no type arguments"); }
                 ctx.symbols[s].state = 1; resolved = some_type(resolve_type_at(the_node(ctx.nodes[d].a), ctx.symbols[s].scope, reference_target)); ctx.symbols[s].state = 2;
             } else {
-                if ctx.nodes[d].tag == N_ENUM { error_at(syntax.token, "not implemented yet: enum type checking"); }
+                if ctx.nodes[d].tag == N_ENUM { error_at(syntax.token, "not supported by goose-goose yet: enum type checking"); }
                 resolved = some_type(instantiate_struct(d, syntax.first, scope, reference_target));
             }
         }
     } else if syntax.tag == N_TYPE_INDEX { resolved = some_type(index_type(n)); }
     else if syntax.tag == N_TYPE_ARRAY {
-        if syntax.flags & 15 == 1 || syntax.flags & 15 == 2 { error_at(syntax.token, "not implemented yet: variable and limited array storage"); }
+        if syntax.flags & 15 == 1 || syntax.flags & 15 == 2 { error_at(syntax.token, "not supported by goose-goose yet: variable and limited array storage"); }
         let element = resolve_type(the_node(syntax.a), scope);
         var count = -1;
         if syntax.b.past > 0 && ctx.nodes[the_node(syntax.b)].tag != N_TYPE {
@@ -318,8 +318,8 @@ recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) 
     } else if syntax.tag == N_TYPE_REF || syntax.tag == N_TYPE_OPTIONAL {
         let element = resolve_type_at(the_node(syntax.a), scope, true);
         resolved = some_type(reference_type(element, syntax.flags & 16 != 0));
-        if syntax.b.past > 0 || syntax.tag == N_TYPE_OPTIONAL { error_at(syntax.token, "not implemented yet: relative and optional references"); }
-    } else { error_at(syntax.token, "not implemented yet: this type form"); }
+        if syntax.b.past > 0 || syntax.tag == N_TYPE_OPTIONAL { error_at(syntax.token, "not supported by goose-goose yet: relative and optional references"); }
+    } else { error_at(syntax.token, "not supported by goose-goose yet: this type form"); }
     ctx.nodes[n].ty = resolved;
     return the_type(resolved);
 }
@@ -343,7 +343,7 @@ recursive fn instantiate_struct(decl: NodeId, written: MaybeEdge, caller_scope: 
     }
     var types = MaybeTypeEdge {}; var last = 0 as TypeEdgeEnd;
     while param > 0 && supplied > 0 {
-        if ctx.nodes[ctx.edges[param - 1].value].a.past > 0 { error_at(ctx.nodes[decl].token, "not implemented yet: constrained type parameters"); }
+        if ctx.nodes[ctx.edges[param - 1].value].a.past > 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: constrained type parameters"); }
         let ty = resolve_type(ctx.edges[supplied - 1].value, caller_scope);
         ctx.type_edges.push(TypeEdge { value: ty });
         let added = ctx.type_edges.len as TypeEdgeEnd;
@@ -397,10 +397,10 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
     var last = 0 as FieldEnd;
     while e > 0 {
         let field = ctx.nodes[ctx.edges[e - 1].value];
-        if field.tag == N_PAD { error_at(field.token, "not implemented yet: explicit padding"); }
+        if field.tag == N_PAD { error_at(field.token, "not supported by goose-goose yet: explicit padding"); }
         let ft = resolve_type(the_node(field.a), scope);
         let size_class = ctx.types[ft].size_class;
-        if size_class > 0 && !(root && size_class == 2) { error_at(field.token, "not implemented yet: nonfixed struct fields"); }
+        if size_class > 0 && !(root && size_class == 2) { error_at(field.token, "not supported by goose-goose yet: nonfixed struct fields"); }
         ctx.fielddefs.push(Field { token: field.token, ty: ft, initializer: field.b, flags: field.flags, slot: slots });
         if size_class == 2 { slots++; }
         let added = ctx.fielddefs.len as FieldEnd;

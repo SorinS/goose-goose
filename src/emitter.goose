@@ -151,9 +151,9 @@ recursive fn emit_type(ty: TypeId) {
         emit(str("#pragma pack(push, 1)\ntypedef struct { ", c_type(element), " data[", extent, "]; } ", c_type(ty), ";\n#pragma pack(pop)\n"));
     } else if t.kind == T_REFERENCE && ctx.types[the_type(t.element)].size_class != 2 {
         let element = the_type(t.element);
-        if ctx.types[element].size_class == SIZE_ROOT { error_at(ctx.nodes[the_node(ctx.types[element].decl)].token, "not implemented yet: a reference to a root struct"); }
+        if ctx.types[element].size_class == SIZE_ROOT { error_at(ctx.nodes[the_node(ctx.types[element].decl)].token, "not supported by goose-goose yet: a reference to a root struct"); }
         emit_type(element); emit(str("typedef ", c_type(element), " *", c_type(ty), ";\n"));
-    } else if t.kind == T_VARINT || (t.kind == T_ARRAY && (t.flags == 1 || t.flags == 2)) { abort("not implemented yet: packed variable/limited C layout"); }
+    } else if t.kind == T_VARINT || (t.kind == T_ARRAY && (t.flags == 1 || t.flags == 2)) { abort("not supported by goose-goose yet: packed variable/limited C layout"); }
 }
 // The length of the array an index or bound type names.
 fn c_named_length(ty: TypeId) -> const u8[:] {
@@ -605,7 +605,7 @@ fn prepare_emission() {
     }
     for s, i in ctx.symbols {
         if s.kind != 2 || s.ty.past == 0 { continue; }
-        if s.scope != 0 && ctx.scopes[s.scope].function.past == 0 { error_at(s.token, "not implemented yet: a local in a global's initializer"); }
+        if s.scope != 0 && ctx.scopes[s.scope].function.past == 0 { error_at(s.token, "not supported by goose-goose yet: a local in a global's initializer"); }
         let t = ctx.types[the_type(s.ty)];
         if s.scope == 0 {
             let slots = if t.size_class == 2 { 1 } else { t.slots };
