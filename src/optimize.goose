@@ -301,7 +301,8 @@ fn rotates(fam: i64, bits: i64, mark: i64) {
 // A chain's value: its terms gathered, the constants among them folded into
 // one, the terms that cancel left out, a term counted more than once
 // multiplied, and the rest combined ready soonest first: for + and -, those
-// added, then those subtracted; the constant comes last.
+// added, the constant among them, and those subtracted, summed, subtracted
+// from them once.
 recursive fn chain(v: ValueId) -> ValueId {
     let x = ctx.ir_values[v];
     let fam = family(x.op); let bits = x.bits; let signed = x.signed;
@@ -346,21 +347,24 @@ recursive fn chain(v: ValueId) -> ValueId {
     }
     if fam != IR_AND { rotates(fam, bits, mark); }
     let op = if fam == IR_ADD { IR_ADD } else { fam };
-    var result = combined(op, bits, signed, mark, 1);
+    // The constant is a term ready at once, so it joins the term ready
+    // soonest, off the path of the one ready last; one that changes nothing
+    // is left out.
+    let identity = if fam == IR_AND { all_ones(bits, signed) } else { 0 as u64 };
+    if total != identity { ctx.ir_terms.push(IrTerm { value: constant(bits, signed, total), count: 1 }); }
+    let positive = combined(op, bits, signed, mark, 1);
+    var result = positive;
     if fam == IR_ADD {
-        while true {
-            let j = soonest(mark, 2);
-            if j < 0 { break; }
-            ctx.ir_terms[j].count = 0;
-            let t = ctx.ir_terms[j].value;
-            if result.past > 0 { result = some_value(operation(IR_SUB, bits, signed, the_value(result), some_value(t))); }
-            else if total != 0 { result = some_value(operation(IR_SUB, bits, signed, constant(bits, signed, total), some_value(t))); total = 0; }
-            else { result = some_value(operation(IR_NEG, bits, signed, t, MaybeValue {})); }
+        // What is subtracted, summed first, then subtracted once.
+        let subtracted = combined(IR_ADD, bits, signed, mark, 2);
+        if subtracted.past > 0 {
+            if positive.past > 0 { result = some_value(operation(IR_SUB, bits, signed, the_value(positive), subtracted)); }
+            else { result = some_value(operation(IR_NEG, bits, signed, the_value(subtracted), MaybeValue {})); }
         }
     }
     ctx.ir_terms.resize(mark);
-    if result.past == 0 { return constant(bits, signed, total); }
-    return operation(op, bits, signed, the_value(result), some_value(constant(bits, signed, total)));
+    if result.past == 0 { return constant(bits, signed, identity); }
+    return the_value(result);
 }
 
 // Old value v's new value, rebuilt once.
@@ -394,9 +398,51 @@ fn copied_parameters(first: i64, last: ValueId) {
         i++;
     }
 }
+// A value of the order being scheduled, made there.
+fn placed_value(op: i64, bits: i64, signed: bool, a: ValueId, b: MaybeValue) -> ValueId { return ir_value(IrValue { op: op, bits: bits, signed: signed, a: some_value(a), b: b }); }
+fn placed_constant(bits: i64, signed: bool, c: u64) -> ValueId { return ir_value(IrValue { op: IR_CONST, bits: bits, signed: signed, constant: wrapped(c, bits, signed) }); }
+fn placed_shift(bits: i64, signed: bool, a: ValueId, k: u64) -> ValueId { return placed_value(IR_SHL, bits, signed, a, some_value(placed_constant(64, true, k))); }
+fn placed_times(bits: i64, signed: bool, a: ValueId, m: u64) -> ValueId { return placed_value(IR_MUL, bits, signed, a, some_value(placed_constant(bits, signed, m))); }
+fn power_of_two(v: i64) -> bool { return v > 0 && v & (v - 1) == 0; }
+// A product by a constant as shifts, sums and products by 3, 5 or 9, each
+// of which lea or a shift computes in a cycle, where clang and GCC write it
+// so (imul takes three cycles): 2^k * m and m * n for m and n of 3, 5 and
+// 9 (shifts and leas), 1 + 2^k * m (two leas), 2^k - 1 and 2^k + 1 (a shift
+// and a subtraction or a sum), -m (a lea and a negation) and 1 - 2^k; none
+// for any other, which imul computes.
+fn decomposed(x: ValueId, c: u64, bits: i64, signed: bool) -> MaybeValue {
+    let v = wrapped(c, bits, true) as! i64;
+    if v == -9223372036854775807 - 1 { return MaybeValue {}; }
+    let a = if v < 0 { 0 - v } else { v };
+    let small = a == 3 || a == 5 || a == 9;
+    if v < 0 {
+        if small { return some_value(placed_value(IR_NEG, bits, signed, placed_times(bits, signed, x, a as! u64), MaybeValue {})); }
+        if a >= 7 && power_of_two(a + 1) { return some_value(placed_value(IR_SUB, bits, signed, x, some_value(placed_shift(bits, signed, x, log2((a + 1) as! u64))))); }
+        return MaybeValue {};
+    }
+    if small { return MaybeValue {}; }
+    for m in [3, 5, 9] {
+        if a % m == 0 && power_of_two(a / m) && a / m >= 2 { return some_value(placed_times(bits, signed, placed_shift(bits, signed, x, log2((a / m) as! u64)), m as! u64)); }
+    }
+    for m in [3, 5, 9] {
+        for n in [3, 5, 9] {
+            if a == m * n { return some_value(placed_times(bits, signed, placed_times(bits, signed, x, m as! u64), n as! u64)); }
+        }
+    }
+    for m in [3, 5, 9] {
+        for k in [1, 2, 3] {
+            if a == 1 + (m << k) { return some_value(placed_value(IR_ADD, bits, signed, x, some_value(placed_shift(bits, signed, placed_times(bits, signed, x, m as! u64), k as! u64)))); }
+        }
+    }
+    if a >= 7 && power_of_two(a + 1) { return some_value(placed_value(IR_SUB, bits, signed, placed_shift(bits, signed, x, log2((a + 1) as! u64)), some_value(x))); }
+    if a >= 17 && power_of_two(a - 1) { return some_value(placed_value(IR_ADD, bits, signed, placed_shift(bits, signed, x, log2((a - 1) as! u64)), some_value(x))); }
+    return MaybeValue {};
+}
 // Old value v copied after the values being scheduled, its operands first,
 // the first operand's before the second's or, with `flip`, the second's
 // before the first's: each value lands just before the first that reads it.
+// A product by a constant is decomposed here, after the chains, which
+// would gather its parts into a product again.
 recursive fn placed(v: ValueId, flip: bool) -> ValueId {
     let x = ctx.ir_values[v];
     if x.map.past > 0 { return the_value(x.map); }
@@ -404,6 +450,10 @@ recursive fn placed(v: ValueId, flip: bool) -> ValueId {
     if flip && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), flip)); }
     if x.a.past > 0 { y.a = some_value(placed(the_value(x.a), flip)); }
     if !flip && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), flip)); }
+    if x.op == IR_MUL && ctx.ir_values[the_value(y.b)].op == IR_CONST {
+        let d = decomposed(the_value(y.a), ctx.ir_values[the_value(y.b)].constant, x.bits, x.signed);
+        if d.past > 0 { ctx.ir_values[v].map = d; return the_value(d); }
+    }
     y.map = MaybeValue {}; y.uses = 0; y.user = MaybeValue {};
     let n = ir_value(y);
     ctx.ir_values[v].map = some_value(n);
