@@ -261,8 +261,9 @@ fn flush_buffer() {
     paired_shifts();
     for k in 0..ctx.asm_buffer_m.len {
         let m = ctx.asm_buffer_m[k]; let o = ctx.asm_buffer_o[k];
+        // One nop either way: padded to 16 bytes, or kept off them.
         if m == "ret" && pad_to_sixteen(k) { uop_cache_count("nop", ""); format(ctx.asm_text, "\tnop\n"); }
-        if m == "ret" { ret_padding(); }
+        else if m == "ret" { ret_padding(); }
         uop_cache_count(m, o);
         if !now.asm_dry {
             if o.len == 0 { format(ctx.asm_text, "\t", m, "\n"); }
