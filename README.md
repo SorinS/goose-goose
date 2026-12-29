@@ -18,8 +18,8 @@ test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 ```bash
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
-make difftest           # tests/b1, tests/bench, tests/b2, tests/b3 and tests/b4 through goose run, goose-goose's C, and its C with assembly
-make goosetests         # goose's own test suite through stage 1, against tests/goosetests.baseline
+make difftest           # tests/b1 to tests/b5 and tests/bench through goose run, goose-goose's C, and its C with assembly
+make goosetests         # goose's own test suite through stage 1 (with --all), against tests/goosetests.baseline
 make bench              # each function in assembly timed against its C version: the speed gate
 make clean
 ```
@@ -31,7 +31,7 @@ The host compiler is `GOOSE` (default `goose` on the PATH), the C compiler
 --gprefix _` on macOS (`ASM_FLAGS`). The compiler itself:
 
 ```bash
-build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir [--all]]] input.goose
+build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose
 ```
 
 With `-s asmdir` (a directory that exists), each function the x86-64
@@ -40,11 +40,27 @@ it, src/x86.goose selects its instructions) is written as
 `asmdir/gg_function_<id>.asm`, NASM text in the form Graken's
 `asm_text_nasm` reads (`section .text`, `global`, the label, the
 instructions and `ret`), and the C declares it `extern` instead of defining
-it. In B1 that was a function of up to five integer parameters that
+it. With `--lines` each run of instructions that come from one Goose
+source line N is preceded by nasm's `%line N+0 file.goose`, so that an
+assembler's line tables (goose-asm's `-g`) point at the Goose source; the
+header, `section`, `global`, `extern` and labels take none. The file is
+the path the source was read by, exactly as given (an absolute path stays
+absolute), written bare where it has no blank, quote, backquote or `%`
+and in quotes otherwise; `--line-prefix=OLD=NEW` makes an OLD at its start
+NEW. Files kept elsewhere, as goose-lean keeps them, are to be generated
+from a relative path or with `--line-prefix`, so that they carry no local
+path. `--lines` is off by default, since only Graken's branch nasm-line
+reads `%line` so far, and without it the files are byte for byte what they
+were; nasm and goose-asm both assemble the files with it to the same bytes
+as without (all 1,520 of the tests' with `--all`). difftest's form check
+(which checks each `%line`'s shape), bench and scripts/nasm-bytes-check.sh
+leave `%line` lines out, and scripts/nasm-read-check.sh does unless
+`READ_LINES=1`. In B1 that was a
+function of up to five integer parameters that
 returns an integer, and whose body is `let` and `var` bindings and a
 return, of `+ - * & | ^ << >>`, unary `-` and `~`, and casts, fitting in the
-registers the caller saves; B2.1, B2.2 and B2.3 add what the next
-paragraphs say. Every instruction is of a form Doppio's
+registers the caller saves; B2.1 to B2.4 add what the next paragraphs
+say. Every instruction is of a form Doppio's
 allowed-instruction list marks `allowed`, and none is spelled the way nasm
 assembles as another instruction (`imul r, imm`, `mov r64, n` for
 n < 2^32, `movsxd rax, eax`, `movsx eax, ax`), so that the bytes are the
@@ -64,13 +80,18 @@ call it back (which its C would inline) or the runtime (a signed `/` or
 `%`), one that divides by a constant or in 8 or 16 bits, one some of whose
 variables live in stack slots, and one that reads an argument from the
 stack; `--all` after `-s asmdir` takes them too; since B2.3 also one of four or
-more products of two registers (B2.3's section). Such a function is
+more products of two registers (B2.3's section); since B2.4 also one that
+a caller in C would inline, one that reads or writes a global variable,
+one with a constant local table, one with a loop it unrolled and one that
+inlines a callee of 8- or 16-bit parameters or result (B2.4's section;
+`--leaves` takes the first, `--why` prints why each function stays in C). Such a function is
 lowered to basic blocks of the same IR, in which every local is a variable
 with one register for the whole function: a parameter in its argument's
 register where it can be, a returned one in rax, then the registers the
 caller saves, then rbx and r12 to r15, which the function pushes on entry
 and pops in the one epilogue every return reaches (rbp stays the frame
-pointer). Each block goes through the optimizer and the selector as a
+pointer, but in a function more of whose variables are live at once than
+the other registers hold: B2.4). Each block goes through the optimizer and the selector as a
 straight-line function with several results, the values its variables leave
 with, which move into their registers at its end. A comparison is `cmp` or
 `test` and a `jcc`; one kept as a value is `setcc` after its register is
@@ -118,8 +139,11 @@ compilers return goose's packed structs); and functions of no result. An
 element or a field is a place at the offsets goose's C gives (its structs
 are `#pragma pack(1)`); reads and writes are loads and stores of their
 width; an index is checked as goose-goose's C checks it (gg_index, gg_sub),
-with the C's panics. Calls with memory arguments or results, local arrays
-and globals are not taken yet. B2.3's section below has the details.
+with the C's panics. B2.3's section below has the details. Since B2.4 the
+backend also takes calls with memory arguments and results, inlines the
+callees the C would inline, makes tail calls, keeps local arrays in
+variables or in the frame, reads global constants, and takes `for x in`
+over slices and arrays; B2.4's section has those.
 
 Unsigned `/` and `%` are computed in the function, as gg_udiv and gg_umod
 compute them: the divisor tested (unless it is a constant or a value `|`
@@ -212,8 +236,9 @@ in one of its callers made the program die with SIGSEGV on the i7-8700).
 
 "We can't be slower than the C version": a function may move from the C
 file to assembly only if it is at least as fast as its C version. `make
-bench` (tests/bench.go) times each function the backend takes in tests/b1,
-tests/bench, tests/b2, tests/b3 and tests/b4 against its C version: a copy of
+bench` (tests/bench.go) times each function the backend takes in tests/b1
+to tests/b5 and tests/bench (built with `--leaves`: those the callers rule
+keeps in C too) against its C version: a copy of
 goose-goose's C for it, never inlined and in a file of its own, whose
 callees are the file's own, which the C compiler inlines into it where it
 would into the function, built by the same compiler with the same flags;
@@ -235,8 +260,10 @@ happened to put either decides nothing (Step A of B2.3 below has the
 data). A second copy of the C, timed the same way, measures the noise. The
 gate fails if a function's assembly is slower than its C by more than 5%
 after a recheck.
-bench also times each program built from its C alone and with the assembly;
-that is reported, not gated. On Linux, `BENCH_FLAGS=-cpu N` pins the timed
+bench also times each program built from its C alone and with the assembly
+as goose-goose ships it; since B2.4 the gate holds chacha20, fnv and mix
+to it (`-wholegate`): C and assembly may not run longer than C alone by
+more than 3% (`-wholenoise`); the other programs are reported. On Linux, `BENCH_FLAGS=-cpu N` pins the timed
 runs to a CPU, and `-report-only` reports without failing (CI does that,
 since a shared runner cannot hold a five-cycle call still enough to gate
 on).
@@ -718,6 +745,234 @@ faster in assembly (0.68x with both); chacha_state's double_round, in
 assembly only with `--all` (stack slots), is 2.0x (GCC) to 2.3x (clang)
 slower, where clang's 66 instructions use vector registers.
 
+### B2.4: call trees
+
+**Step 0: the gate green.** At the end of B2.3 one function per compiler
+timed slower than its C, both by their bytes: structs' mixed_set against
+clang (`add byte [rdi], 1` where clang writes `inc byte [rdi]`) and fold's
+mulp_u16 against GCC (15 bytes, where GCC's 16 end the ret at a 32-byte
+boundary from the starts where it is fastest). Graken's decoder reads
+`inc` and `dec` of memory and the one-byte `nop` since 040f6d0 (branch
+decoder-onebyte, now Graken's main; `66 90`, `F3 90` and `0F 1F` it
+refuses): a read-modify-write of +1 or -1 is `inc` or `dec` of memory
+(mixed_set even with clang's code), and the filler before a ret is `nop`,
+one byte, where it was `mov ecx, ecx` (85 functions timed both ways, all
+within 1.5%). A
+ret padded to end at a multiple of 16 bytes (`pad_to_sixteen`): the ret of
+a straight-line function of six or more instructions (no jcc, cmov or
+setcc) that would end at its 15th byte gets one `nop` before it, so that
+the function is 16 bytes as GCC writes it (mulp_u16 from 1.079 to 1.024
+against GCC and from 0.995 to 0.940 against clang; twice_u16 too). Padding
+every such function to 16 bytes made others slower (sum_u8 and sum_i16 13%
+to 16% against GCC, mask_down, window and cond_or up to 6% against clang),
+hence the narrow rule; a first version put two nops there, 17 bytes
+(twice_u16 12% slower than clang's code), and one goes there now.
+
+**What B2.4 takes.**
+
+- **Calls with memory**, as goose-goose's C passes it and SysV places it: a
+  reference, a pointer; a slice, its pointer and length in two eightbytes;
+  a struct by value of the INTEGER class in one or two registers, its
+  fields packed into its eightbytes as `#pragma pack(1)` lays them out, and
+  of the MEMORY class (more than 16 bytes, or a field off its alignment)
+  copied eightbyte by eightbyte to the outgoing stack arguments; a struct
+  result in rax and rdx, unpacked into its fields, or (MEMORY) in an area
+  of the caller's frame whose address goes in rdi as the hidden pointer.
+  More eightbytes than registers go on the stack, as the C's do.
+- **Inlining** (src/inline.goose): a call of a goose function the C
+  compilers would inline into its caller (estimated, not asked of them: not
+  recursive, or recursive where they make the recursion a loop, and called
+  from one place in the program or of at most 320 nodes, counting what it
+  inlines in turn) is lowered in place (not a recursive one), its
+  parameters and locals variables of the caller, eight deep at most; a
+  straight callee (no branch but selects, no loop, no call that ends a
+  block) stays in its caller's block, so that the values around it need no
+  variable. A constant argument is the constant in the body, an index into
+  a local array by it a constant index.
+- **The callers rule**: a function moves only if no caller that stays in C
+  would inline it (assembly cannot be inlined into C), and a function whose
+  callee its C would inline moves only if goose-goose inlined that callee:
+  a function moves when its callees are inlined or are themselves in
+  assembly. The C compilers make a recursion a loop where its calls are
+  tail calls or under + * & | ^ (an accumulator), and then inline it: with
+  the recursion a call, the gate timed the callers 1.07 to 2.2 times the
+  C's code (tests/b5's sums, fills, via, flag_of, wide32, ten, parity,
+  fibs), so such a callee counts as one the C inlines. `--leaves` lifts
+  the callers rule (bench times each function so), `--all` every rule;
+  `--why` prints why each function stays in C. A function that inlines a
+  callee of an 8- or 16-bit parameter or result stays in C too: the C
+  compilers fold the conversions at the call into the callee's arithmetic
+  (of twelve, five timed slower than clang's or GCC's code: calls'
+  nested_args, call_ten, call_six and narrow_results, inline's order; none
+  faster than both). As shipped, nothing of the tests moves: each function
+  is called from main, which stays in C (it prints), and main's C would
+  inline it; the per-function gate times each as if its callers had
+  moved.
+- **Tail calls**: a function that returns a call of itself jumps back to
+  the start of its body, its arguments the parameters' new values
+  (scalars, references, slices, structs); one that returns a call of
+  another that its C calls too (recursion) pops what it pushed and jumps,
+  `jmp gg_function_<id>`, the callee returning to its caller. Not of a
+  32-bit result (a C callee need not zero-extend it), nor with arguments on
+  the stack.
+- **Local arrays**: one variable for each element (at most 32) where every
+  index is a constant after inlining and unrolling; otherwise an area of
+  the frame, `[rsp+n]` past the outgoing stack arguments and the slots,
+  filled from a literal, a fill or a copy (each element's load beside its
+  store), its address `lea` where a callee or a slice takes it. A constant
+  table so placed keeps its function in C: the C compilers read it from
+  .rodata, where the frame is filled at each call (tests/b5/locals'
+  lookup timed 1.54 times clang's code and 1.31 times GCC's).
+- **Globals**: a global `let` or `const` whose value the checker knows is
+  that constant (the C now also initializes it in gg_globals' definition,
+  so that a function's C copy outside the program sees it). A global `var`
+  or a `let` the checker does not compute keeps its function in C: their
+  storage is the C's gg_globals, which no form Graken's reader takes
+  reaches (`[rel L]` only for a table of the file).
+- **Loops over memory**: `for x in s` and `for x, i in s` over a slice or a
+  fixed array of scalars; a loop of at most 16 trips (its bounds constants)
+  and 512 nodes counting what it inlines, with no break, continue, return
+  or inner loop, unrolled whole, its binding a constant in each copy; a
+  loop's range (lo to a constant, or to a slice's length) drops the checks
+  it makes redundant; a loop that never names its binding counts its trips
+  down to 0 (`add r, -1` or `dec`, and `jne`). A function with a loop so
+  unrolled stays in C: the C compilers unroll it too, then fold it to a
+  closed form, vectorize it or fold its loads into its operations (of the
+  nine such functions of the tests, five timed slower than clang's code,
+  kernels' const_trip 3.2 times, memloops' reverse8 1.8, loops' for_const
+  1.26, copy_sum 1.16, dot4 1.12, and none faster).
+- **Memory, optimized**: adjacent narrow loads of one place, shifted to
+  their places and combined by `|` or `+`, are one wider load (16, 32 and
+  64 bits); a store that a later store to the same place overwrites, with
+  no load of it between, is dropped; a load after a store of the same
+  place is the value stored, past stores to other bytes of the same base.
+- **Crowded functions**: where more variables are live at once than 14
+  registers hold, rbp is a 15th, pushed and popped; of the variables ranked
+  alike, the one its blocks read latest takes a slot first, its load
+  issued before it is needed; a register that still holds a slot's value
+  is read again instead of the slot; a count in a slot is decremented in
+  place (`dec qword [rsp+16]`, `jne`).
+- **Flags**: `==` or `!=` 0 of a 32- or 64-bit sum or difference just
+  computed reads the ZF of its add or sub, no `test`.
+- **`--lines`**: nasm's `%line N+0 file.goose` before each run of
+  instructions from Goose line N (each IR value carries its line through
+  the optimizer), for goose-asm's `-g` line tables; off by default, and
+  without it every file is byte for byte what it was (the paragraph on
+  `-s asmdir` above).
+
+**The eligibility rule, measured.** B2.4 let a loop of 64 values or more
+that indexes no memory with what the loop changes into assembly (each
+loop's own test is a branch, and the branch rule kept them out all the
+same), and timed such loops with `--all` (the median of eight layouts,
+best rule; throughput):
+
+| function | instructions: asm, clang, GCC | against clang | against GCC |
+|---|---|---|---|
+| chacha20's chacha_block | 180, 180, 189 | 1.04 (4 runs, 1.037 to 1.048) | 0.97 to 0.98 |
+| crowded's roomy (11 words in registers) | 82, 66, 73 | 1.07 | 1.12 |
+| crowded's crowd (17 words) | 140, 119, 120 | 1.16 | 0.95 |
+| crowded's blake_rounds (BLAKE2s) | 216, 229, 123 | 1.04 (latency 1.06) | 0.46 |
+
+They lose to clang's code, so every loop left after unrolling stays in C
+again (and a function with a loop it unrolled too, the loops' bullet
+above says why). What they lose by is the allocator's: roomy's variables come in
+from loads into other registers than theirs (13 moves before the loop),
+and two of them are computed outside their registers each turn (two moves
+and two lea where clang adds in place); crowd gets eight words in slots
+where three must be; chacha_block has clang's two words and count in
+slots, and the quarter rounds in another order. B3's.
+
+**ChaCha20, the number that decides.** chacha_block in assembly is
+B2.4's tree: its local copy of the state in sixteen variables, the eight
+quarter rounds and their steps inlined, the ten double rounds a loop that
+counts down (`dec qword [rsp+16]; jne .L1`), rbp a register, two words and
+the count in slots, 180 instructions to clang's 180 and GCC's 189. Whole
+programs, the median of 7 runs, C and assembly against C alone:
+
+| chacha20 | clang: C alone | C and assembly | GCC: C alone | C and assembly |
+|---|---|---|---|---|
+| B2.3 (its steps and quarter round in assembly) | | 7.0x | | 7.1x |
+| B2.4 `--all` (chacha_block and its steps; 4 runs) | 19.6 to 19.8 ms | 1.014x to 1.035x | 22.6 to 22.8 ms | 0.911x to 0.918x |
+| B2.4 as shipped (nothing moves: chacha_block has a loop; 2 runs) | 19.7 ms | 0.998x to 1.002x | 22.6 to 22.8 ms | 0.996x to 1.002x |
+
+With chacha_block in assembly chacha20 is 1.4% to 3.5% slower than clang's
+C alone (within the whole-program gate's 3% in three runs of four) and 9%
+faster than GCC's; the rule keeps the block in C, and the program is its
+C. fnv and mix ship nothing either: their leaves are called from main's
+loop, which the lowering does not take (it prints), and whose C inlines
+them. With `--all` they move and stay calls: fnv 1.87x (clang) and 1.99x
+(GCC), mix 1.28x and 1.36x.
+
+**Forms.** B2.4 adds nine forms (every program with `--all`, difftest's
+`-forms`), each `allowed` in the list: `incb m8`, `incw m16`, `incl m32`,
+`decw m16` and `decq m64` (X86WP's wpS_inc and wpS_dec, over a register
+or memory), `nop` (wpS_nop), `subq m64,r64` (wpS_sub), `testb r8,r8` and
+`testw r16,r16` (wpS_test); `addb imm,m8` is gone (`incb`). And forms of
+B2.3 at new places: rbp as a register (`push rbp`, `pop rbp`, arithmetic;
+wpS_push, wpS_pop and the rest as for any register), the frame at
+`[rsp+n]` (mov, lea, dec; the heap layer's RdM and WrM), and `jmp` to a
+function outside the file, a tail call (wpS_jmpH, through the callee's
+contract). Graken's `asm_text_nasm` reads every file of the 49 programs
+with `--all` (1,520 files, scripts/nasm-read-check.sh, tail jumps among
+the functions outside), and with `--leaves`, its default now (1,306);
+the decoder (040f6d0) reads every line of tests/b5's and chacha20's 160
+files with `--all` the same as the reader, 5,559 lines at nasm's default
+and at -O0, the tail jumps through their R_X86_64_PC32 relocations as the
+calls' (scripts/nasm-bytes-check.sh), and tests/b4's `incb` and `decw`.
+Gaps: mutable globals wait for a form the reader takes; `idiv`, `cdq` and
+`cqo` still have no step rule or semantics, so signed `/` and `%` stay
+calls of the runtime.
+
+**Tests.** tests/b5: inline and inline_panic (inlining, panics in the
+C's order), memcalls (calls with memory, both struct classes), locals
+(local arrays, in variables and in the frame, an index out of bounds),
+foreach (`for x in`, unrolling, checks a range drops), tails, combine
+(combined loads, dead stores, forwarding), globals, countdown (loops that
+count down, empty and reversed ranges, break, continue, return, nesting, a
+call, a bounds panic), flags (each case of the flags' reuse, and those that
+must test), crowded (rbp, slots, the in-place count, the shapes that stay
+in C). make difftest checks all 49 programs (with `--all`) on macOS under
+Rosetta and with clang 17 and GCC 14.1 on Linux; bootstrap gives the same
+C; make goosetests builds with `--all` now (goose's test programs call
+their functions from main, whose C would inline them, so the callers rule
+ships none of them): 15 programs through assembly, 30 functions.
+
+**The gate on B2.4.** Two consecutive full runs with each compiler, on
+efb299d (`scripts/goose-goose-bench-remote.sh 2`); the final commit keeps
+21 more of those functions in C (the unrolled-loop and narrow-inline
+rules, which the first runs gave the data for) and is otherwise byte for
+byte what they timed (`--lines` is off by default). Of the 1,306 functions
+the backend takes alone (`--leaves`; as shipped, none of the tests'
+functions moves), in the two runs:
+
+| | clang 17.0.6 -O2 | GCC 14.1 -O2 |
+|---|---|---|
+| functions slower than their C by more than 5% | 3, 3 | 2, 2 |
+| faster by more than 5% | 14, 14 | 68, 69 |
+| of the 1,234 of tests/b1 to tests/b4 and tests/bench, slower | 0, 0 | 1, 1 (spills' keep_params) |
+| whole-program gate (chacha20, fnv, mix; 3%) | all within | all within |
+
+Step 0's target, no function slower than either compiler's code in two
+consecutive runs, holds for tests/b1, tests/b2, tests/b4 and tests/bench
+with both compilers. The four functions still slower are B2.4's new
+shapes, the same in both runs: memcalls' quad_of against clang (1.07 to
+1.08 in throughput, 1.15 to 1.16 in latency: it packs a struct from its
+argument's own bit fields, and clang sees that the first eightbyte is the
+argument, `mov rax, rdi`), combine's be16 against both (1.10 to 1.12 in
+latency: a big-endian 16-bit load, which both compilers write as `movzx`
+of a word and `rol ax, 8`), inline_panic's index_first against clang
+(1.08 to 1.10: the inlined division's dividend moved twice where clang
+moves it once), and spills' keep_params against GCC (1.10 to 1.12: its
+inlined leaf's two 64-bit constants loaded apart, where GCC derives one
+from the other, and its products by 7 and 13 decomposed otherwise). They
+are the optimizer's and the allocator's (B3), and none of them ships while
+its callers stay in C. Before the two rules the runs counted 11 functions
+slower than clang's code and 7 and 6 slower than GCC's; the 21 the rules
+keep in C are the difference. A confirmation run on the final commit, once with each compiler, counted
+the same four, and against clang one more at the gate's line: spills'
+across_call, 1.061 in throughput (1.047 in both final runs; 0.88 in
+latency), which B2.4's inlining of its leaf brought into assembly too.
+
 ## goose's test suite
 
 `make goosetests` runs goose's own test programs (goose.git's `test/`, at
@@ -741,7 +996,11 @@ assembly path prints the C path's panic, which differs from goose's
 wording). It accepts 98 of the 2,663
 rejection tests. The commonest reasons it rejects a
 program are an import of goose's standard library (222), references (83)
-and variable-size arrays (77).
+and variable-size arrays (77). Since B2.4 make goosetests builds with
+`--all`, as make difftest does: goose's test programs call their functions
+from main, once each, and main's C would inline them, so B2.4's callers
+rule ships none of them. With `--all` 15 programs match through assembly,
+30 functions (with `--leaves`, the 9 programs and 19 functions above).
 
 ## Plan
 
@@ -783,12 +1042,27 @@ and variable-size arrays (77).
      or fewer of naturally aligned fields, else through a hidden pointer,
      as clang and GCC classify a `#pragma pack(1)` struct). Proof pilot: a
      loop over a slice through X86WP's separation logic.
-   - **B2.4 call trees:** goose-goose's own inlining of small assembly
-     callees, so that moving a tree costs no call the C compiler would not
-     make; ChaCha20's block and its quarter rounds wholly in assembly; a
-     whole-program gate, C and assembly at least as fast as C alone.
+   - **B2.4 call trees** (done, but no loop moves): goose-goose's own
+     inlining of the callees the C would inline, so that moving a tree
+     costs no call the C compiler would not make, and the callers rule;
+     calls with memory arguments and results (both struct classes), tail
+     calls, local arrays, global constants, `for x in` over slices and
+     arrays, unrolling, combined loads, dead stores; ChaCha20's block and
+     its quarter rounds wholly in assembly (with `--all`: 4% slower than
+     clang's code, the whole program 1.4% to 3.5%; 2% and 9% faster than
+     GCC's); a whole-program gate, C and assembly at least as fast as C
+     alone (chacha20, fnv, mix). Tests: tests/b5. Open from it: loops
+     (every loop stays in C: the allocator's moves and slots lose to
+     clang's), mutable globals (a form Graken's reader takes), and the
+     loops clang vectorizes (B4).
 3. **B3:** goose-goose compiles its own tests, then itself, through the
-   assembly backend.
+   assembly backend. With `--all` B2.4 takes 1,520 functions of the tests;
+   what stays in C is main (printing and strings in 38 programs, global
+   variables in 10, a local's type in one), 28 other functions of global
+   variables (most of them the tests' next_random), three of a local's
+   type it does not take, a nested function, and a block of eight quarter
+   rounds over memory that does not fit the registers
+   (tests/b4/chacha_state's chacha_block).
 4. **B4:** a real register allocator and IR optimizations, and AArch64.
 
 ## License

@@ -57,7 +57,7 @@ whether it is right, and the same speed gate decides whether it ships.
 | Repository | What it is | State |
 |---|---|---|
 | goose (upstream) | Goose's compiler: Goose to C, `goose check`, `goose run` (in-process), `goose build` | v2026.7; `-g` debug info and `goose run -g` backtraces merged |
-| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1, B2.1, B2.2 and B2.3 done; B2.4 next |
+| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.4 done; loops stay in C; B3 next |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
 | goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM reader; the byte decoder; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
@@ -91,8 +91,11 @@ whether it is right, and the same speed gate decides whether it ships.
 ### 2. Compile
 
 ```
-build/stage1 -o out.c -s asmdir prog.goose        # C, plus one NASM file per eligible function
-build/stage1 -o out.c -s asmdir --all prog.goose  # also the functions the eligibility rules keep in C
+build/stage1 -o out.c -s asmdir prog.goose           # C, plus one NASM file per function that moves
+build/stage1 -o out.c -s asmdir --leaves prog.goose  # also those a caller in C would inline (what the gate times)
+build/stage1 -o out.c -s asmdir --all prog.goose     # also the functions the eligibility rules keep in C
+build/stage1 -o out.c -s asmdir --why prog.goose     # why each function stays in C, on stderr
+build/stage1 -o out.c -s asmdir --lines prog.goose   # %line before the instructions of each Goose line
 ```
 
 Each NASM file holds one function, in the form Graken reads: a header comment
@@ -110,21 +113,46 @@ functions `extern` and calls them.
   offsets, loads and stores of every width, and bounds checks that fail
   as the C's do, in the same order;
 - struct results, in `rax:rdx` or through the hidden pointer, as the
-  System V ABI classifies them.
+  System V ABI classifies them;
+- calls with memory arguments and results, structs of both System V
+  classes among them;
+- goose-goose's own inlining of the callees the C compilers would inline,
+  and tail calls;
+- local arrays (in registers, or in the frame), global constants,
+  `for x in` over slices and arrays, short loops unrolled;
+- adjacent narrow loads combined, dead stores dropped.
 
 For example, ChaCha20's quarter round over a `u32[16]` state compiles to 29
-instructions, against clang's 30.
+instructions, against clang's 30, and its whole block function, quarter
+rounds inlined, to 180, against clang's 180 (with `--all`: it has a loop).
+
+**The callers rule:** assembly can't be inlined into C, so a function
+moves only if no caller that stays in C would inline it, and only once
+its own callees are inlined or in assembly too. As shipped, none of
+goose-goose's test functions moves today: each is called from `main`,
+which stays in C. `--leaves` lifts this rule alone, and the speed gate
+times every function that way.
 
 **Eligibility rules** keep a function in C when measurement shows the C
 compilers win:
-- loops (clang closes, unrolls or vectorizes them);
-- calls the C would inline;
+- loops, and short loops unrolled (the C compilers close, unroll or
+  vectorize them);
+- calls the C would inline, recursion the C turns into a loop among them;
+- inlined callees of 8- or 16-bit types;
+- constant local tables (the C reads them from `.rodata`);
+- global variables (no form Graken reads reaches the C's globals);
 - division by a constant;
 - several comparisons kept as values;
 - stack slots;
 - and a few more, each backed by timings in goose-goose's README.
 
 `--all` lifts them, so difftest still checks that code.
+
+**`--lines`** puts nasm's `%line N+0 file.goose` before each run of
+instructions from Goose line N, for goose-asm's line tables. It is off by
+default; without it the files are byte for byte the same. The file name is
+the source path as given, so files kept elsewhere should be generated
+from a relative path, or with `--line-prefix=OLD=NEW`.
 
 **Conventions,** stated in goose-goose's README and assumed by the proofs'
 contracts:
@@ -239,9 +267,9 @@ the assembler.
   byte to its source line. In a debugger, an assembly function shows as its
   label (`gg_function_N`). Both are known gaps:
   - **No debug information** (DWARF line tables, CFI) is written for
-    assembly functions yet. They're leaf or frame-light functions,
-    which most unwinders step over, but goose-asm should emit line and
-    unwind information.
+    assembly functions yet. goose-goose's `--lines` writes the `%line`
+    directives that goose-asm's `-g` line tables will read (Graken's reader
+    takes them); unwind information is still to come.
   - **Labels** should be derived from the Goose name (`gg_<name>_<id>`),
     so that debuggers, profilers and linkers show what they are.
 - **When difftest fails,** step (d) prints the function and the inputs
@@ -281,9 +309,12 @@ the assembler.
   for Sapphire Rapids (AVX-512) and Graviton4 (SVE2), started only for a
   run, and an Apple M1 for macOS.
 - **Whole programs:** the C-only build against the C-and-assembly build of
-  real programs (chacha20, fnv, mix). That is where inlining shows: today
-  chacha20 runs about 7 times slower with its small steps in assembly,
-  because C can inline them and the assembly is a call each time.
+  real programs (chacha20, fnv, mix), gated since B2.4 to 3%. That is where
+  inlining shows: with its small steps in assembly chacha20 ran about 7
+  times slower, a call each time where C inlines them; the callers rule
+  now keeps such leaves in C. With its block function wholly in assembly
+  (`--all`), chacha20 is 1.4–3.5% slower than clang's C and 9% faster than
+  GCC's, so the loop stays in C.
 
 ## Binary generation
 
@@ -326,10 +357,11 @@ optimize it as today, so the program can't get slower.
 1. **Measurement first.** The gate already resists placement (B2.3).
    Next, time it per target as well. Every other optimization is judged
    by it.
-2. **Inlining and call trees (B2.4).** goose-goose inlines small assembly
-   callees, and whole call trees (ChaCha20's block with its quarter rounds)
-   move to assembly together; tail calls too. This is the 7× whole-program
-   gap. No instruction tuning closes it.
+2. **Inlining and call trees (B2.4, done).** goose-goose inlines the
+   callees the C would inline, and whole call trees (ChaCha20's block with
+   its quarter rounds) compile together; tail calls too. The callers rule
+   closed the 7× whole-program gap; what keeps the trees in C now is the
+   allocator in loops (item 7).
 3. **A scheduler with a machine model per target.** A list scheduler over
    the dependency graph with per-microarchitecture latencies and ports.
    uiCA-style tables are accurate on Intel up to Rocket Lake, and serve as
@@ -382,11 +414,11 @@ proved through hiss.
 
 - **B2.3 (done):** a placement-robust gate; memory (arrays, slices,
   structs, bounds checks); struct results.
-- **B2.4:**
-  - inlining and call trees; calls with memory arguments and results;
-  - local arrays and globals; loops over memory;
-  - ChaCha20 wholly in assembly;
-  - a gate on whole programs.
+- **B2.4 (done):** inlining and call trees, the callers rule; calls with
+  memory arguments and results; tail calls; local arrays and global
+  constants; loops over memory; ChaCha20's block wholly in assembly (with
+  `--all`); a gate on whole programs; `--lines`. Loops still lose to the C
+  compilers and stay in C.
 - **B3:** goose-goose compiles its own tests, then itself, through the
   assembly backend.
 - **B4:** a real register allocator and scheduler; AArch64.
