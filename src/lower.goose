@@ -69,6 +69,9 @@ struct IrValue {
     epoch: i64 = 0,
     seq: i64 = 0,
     rmw: bool = false,
+    // The Goose source line the value comes from, its file's index above
+    // bit 32 (src_pos); 0 for none. Only `--lines` reads it (%line).
+    pos: i64 = 0,
 }
 // A parameter's or local's value in the function being lowered.
 struct IrName { symbol: SymbolId, value: ValueId }
@@ -92,9 +95,14 @@ fn wrapped(value: u64, bits: i64, signed: bool) -> u64 {
     return low;
 }
 fn ir_value(v: IrValue) -> ValueId {
-    ctx.ir_values.push(v);
+    var w = v;
+    if w.pos == 0 { w.pos = now.ir_pos; }
+    ctx.ir_values.push(w);
     return (ctx.ir_values.len - 1) as ValueId;
 }
+// A token's place in the source, as a value's `pos` holds it: its file's
+// index above bit 32, its line below.
+fn src_pos(t: TokenId) -> i64 { let k = ctx.tokens[t]; return ((k.file as i64) << 32) | k.line; }
 fn ir_operation(op: i64, ty: TypeId, a: ValueId, b: MaybeValue) -> ValueId {
     return ir_value(IrValue { op: op, bits: ir_bits(ty), signed: ir_signed(ty), a: some_value(a), b: b });
 }
@@ -203,6 +211,7 @@ fn lower_function(id: SpecId) -> MaybeValue {
         if s.kind != 2 || s.ty.past == 0 || ir_bits(the_type(s.ty)) == 0 { return MaybeValue {}; }
     }
     now.lower_names = ctx.ir_names.len;
+    now.ir_pos = src_pos(ctx.symbols[spec.symbol].token);
     // The sixth argument register holds `base`, which nothing here reads.
     var index = 0;
     var e = ctx.nodes[spec.parameters].first.past;
@@ -221,6 +230,7 @@ fn lower_function(id: SpecId) -> MaybeValue {
     while e > 0 {
         let statement = ctx.edges[e - 1].value; let next = ctx.edges[e - 1].next.past;
         let x = ctx.nodes[statement];
+        now.ir_pos = src_pos(x.token);
         if x.tag == N_BIND {
             if !lower_binding(statement) { return MaybeValue {}; }
         } else if x.tag == N_EXPR_STMT && next == 0 && body.a.past == 0 && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_RETURN {

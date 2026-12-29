@@ -453,7 +453,8 @@ func asmInstructions(asmFile string) (int, string) {
 			code = code[:i]
 		}
 		code = strings.TrimSpace(code)
-		if code == "" {
+		// goose-goose's --lines writes `%line N+0 file`: no instruction.
+		if code == "" || strings.HasPrefix(code, "%line") {
 			continue
 		}
 		if strings.HasSuffix(code, ":") {

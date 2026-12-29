@@ -1313,7 +1313,15 @@ fn flow_done() -> i64 {
     return ctx.flow_controls[ctx.flow_controls.len - 1].done;
 }
 
+// A statement, its values at its line (`--lines`), and what follows it in
+// the enclosing statement at that one's again (a loop's latch at the loop's).
 recursive fn flow_statement(n: NodeId) {
+    let outer = now.ir_pos;
+    now.ir_pos = src_pos(ctx.nodes[n].token);
+    flow_statement_at(n);
+    now.ir_pos = outer;
+}
+recursive fn flow_statement_at(n: NodeId) {
     if !flow_open() || now.flow_failed { return; }
     let x = ctx.nodes[n];
     if x.tag == N_BIND {
@@ -1781,6 +1789,7 @@ recursive fn flow_has_loop(part: MaybeNode) -> bool {
 // now.flow_vars on, the parameters first.
 fn flow_function(id: SpecId) -> bool {
     let spec = ctx.specializations[id];
+    now.ir_pos = src_pos(ctx.symbols[spec.symbol].token);
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
     if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.result.past == 0 || spec.body.past == 0 { flow_why("foreign, nested or no body"); return false; }
     let result = the_type(spec.result);

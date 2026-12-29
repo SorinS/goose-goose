@@ -100,16 +100,28 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     // A straight-line function's instructions wait in a buffer for the
     // pairing pass (paired_shifts) before they are counted and written.
     if now.asm_buffering {
-        ctx.asm_buffer_m.push(save_text(mnemonic)); ctx.asm_buffer_o.push(save_text(operands));
+        ctx.asm_buffer_m.push(save_text(mnemonic)); ctx.asm_buffer_o.push(save_text(operands)); ctx.asm_buffer_p.push(now.asm_pos);
         if now.asm_dry { now.asm_count++; }
         return;
     }
     if mnemonic == "ret" { ret_padding(); }
     uop_cache_count(save_text(mnemonic), save_text(operands));
     if now.asm_dry { now.asm_count++; return; }
+    line_mark(now.asm_pos);
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
 }
+// `--lines`: nasm's `%line N+0 file` before an instruction from Goose line N
+// of file where the last one written was from another (a value's `pos`; 0,
+// none, keeps the last). goose-asm's -g line tables point at the Goose
+// source by it. Fillers and labels take none. Off, nothing is written.
+fn line_mark(pos: i64) {
+    if !now.asm_lines || now.asm_dry || pos == 0 || pos == now.asm_pos_written { return; }
+    format(ctx.asm_text, "%line ", pos & 4294967295, "+0 ", ctx.sources[pos >> 32].path, "\n");
+    now.asm_pos_written = pos;
+}
+// The position of a value about to be selected, where it has one.
+fn at_value(i: i64) { let p = ctx.ir_values[i].pos; if p != 0 { now.asm_pos = p; } }
 // Before a ret that would end at a multiple of 16 bytes from the
 // function's start, where from a start at 0 or at 16 of a 32-byte window it
 // ends at a window's boundary (Intel's JCC erratum keeps that window out of
@@ -227,10 +239,10 @@ fn paired_shifts() {
             if (now.insn_writes & (jr | jw)) != 0 || (now.insn_reads & jw) != 0 { free = false; }
         }
         if free {
-            let m = ctx.asm_buffer_m[j]; let o = ctx.asm_buffer_o[j];
+            let m = ctx.asm_buffer_m[j]; let o = ctx.asm_buffer_o[j]; let p = ctx.asm_buffer_p[j];
             var q = j;
-            while q > i + 1 { ctx.asm_buffer_m[q] = ctx.asm_buffer_m[q - 1]; ctx.asm_buffer_o[q] = ctx.asm_buffer_o[q - 1]; q--; }
-            ctx.asm_buffer_m[i + 1] = m; ctx.asm_buffer_o[i + 1] = o;
+            while q > i + 1 { ctx.asm_buffer_m[q] = ctx.asm_buffer_m[q - 1]; ctx.asm_buffer_o[q] = ctx.asm_buffer_o[q - 1]; ctx.asm_buffer_p[q] = ctx.asm_buffer_p[q - 1]; q--; }
+            ctx.asm_buffer_m[i + 1] = m; ctx.asm_buffer_o[i + 1] = o; ctx.asm_buffer_p[i + 1] = p;
             i = i + 2;
         } else { i++; }
     }
@@ -262,9 +274,10 @@ fn early_copies() {
             to--;
         }
         if to < i {
+            let p = ctx.asm_buffer_p[i];
             var q = i;
-            while q > to { ctx.asm_buffer_m[q] = ctx.asm_buffer_m[q - 1]; ctx.asm_buffer_o[q] = ctx.asm_buffer_o[q - 1]; q--; }
-            ctx.asm_buffer_m[to] = m; ctx.asm_buffer_o[to] = o;
+            while q > to { ctx.asm_buffer_m[q] = ctx.asm_buffer_m[q - 1]; ctx.asm_buffer_o[q] = ctx.asm_buffer_o[q - 1]; ctx.asm_buffer_p[q] = ctx.asm_buffer_p[q - 1]; q--; }
+            ctx.asm_buffer_m[to] = m; ctx.asm_buffer_o[to] = o; ctx.asm_buffer_p[to] = p;
         }
         i++;
     }
@@ -282,11 +295,12 @@ fn flush_buffer() {
         else if m == "ret" { ret_padding(); }
         uop_cache_count(m, o);
         if !now.asm_dry {
+            line_mark(ctx.asm_buffer_p[k]);
             if o.len == 0 { format(ctx.asm_text, "\t", m, "\n"); }
             else { format(ctx.asm_text, "\t", m, "\t", o, "\n"); }
         }
     }
-    ctx.asm_buffer_m.resize(0); ctx.asm_buffer_o.resize(0);
+    ctx.asm_buffer_m.resize(0); ctx.asm_buffer_o.resize(0); ctx.asm_buffer_p.resize(0);
 }
 
 // ---- The µop cache ----------------------------------------------------------
@@ -1322,6 +1336,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         format(ctx.asm_text, ") -> ", type_name(ctx.ir_values[last].bits, ctx.ir_values[last].signed), ", line ", token.line, ", specialization ", id, "\n");
         format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
     }
+    now.asm_pos_written = -1; now.asm_pos = src_pos(ctx.symbols[ctx.specializations[id].symbol].token);
     hints(first, last, parameters);
     now.asm_buffering = true;
     // Each argument where it arrives: an 8- or 16-bit one extended to 32
@@ -1379,6 +1394,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         let x = ctx.ir_values[i];
         now.asm_scratch = 0;
         if !x.read || x.fused || x.op == IR_CONST { i++; continue; }
+        at_value(i);
         if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR { select_binary(i); }
         else if x.op == IR_NEG || x.op == IR_NOT { select_unary(i); }
         else if x.op == IR_SHL || x.op == IR_SHR { select_shift(i); }
@@ -1390,6 +1406,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     // above them; a 32-bit one zero-extended, which a 32-bit mov does where
     // the register is not known to be; a 64-bit one whole.
     now.asm_scratch = 0;
+    at_value(last);
     let r = ctx.ir_values[the_value(ctx.ir_values[last].a)];
     if r.op == IR_CONST { load_constant(if r.bits <= 32 { r.constant & 4294967295 } else { r.constant }, RAX); }
     else if r.bits == 64 { if r.home != RAX { x86("mov", str("rax, ", x86_register(r.home, 64))); } }
@@ -1438,6 +1455,7 @@ fn assemble_program(directory: const u8[:]) {
         let id = i as SpecId;
         let first = ctx.ir_values.len;
         let returned = lower_function(id);
+        now.ir_pos = 0;
         if returned.past == 0 {
             // B2.1: a function with control flow, or booleans, or anything
             // else flow.goose takes.
@@ -2677,6 +2695,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     while i < last {
         let x = ctx.ir_values[i];
         now.asm_scratch = 0;
+        at_value(i);
         // A variable in memory: stored where its value is computed.
         if x.op == IR_KEEP && variable_register(x.index) < 0 && in_memory(now.flow_vars + x.index) {
             let y = ctx.ir_values[the_value(x.a)];
@@ -2770,6 +2789,7 @@ fn emit_jump(b: i64, t: i64) {
 // its terminator.
 fn block_exit(b: i64, first: i64, last: i64) {
     now.asm_scratch = 0;
+    at_value(last);
     let t = ctx.ir_values[last];
     let blk = ctx.ir_blocks[b];
     now.flow_falls = false;
@@ -3137,6 +3157,7 @@ fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
 }
 fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let lowered = flow_function(id);
+    now.ir_pos = 0;
     if !lowered { return false; }
     flow_constants();
     flow_analyze();
@@ -3310,6 +3331,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     for c in called { format(ctx.asm_text, "extern ", if c >= 0 { save_text(str("gg_function_", c)) } else { helper_name(-1 - c) }, "\n"); }
     format(ctx.asm_text, name, ":\n");
     uop_cache_reset();
+    now.asm_pos_written = -1; now.asm_pos = src_pos(ctx.symbols[spec.symbol].token);
     for r in [RBX, R12, R13, R14, R15, RBP] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
     if now.flow_frame > 0 { x86("sub", str("rsp, ", now.flow_frame)); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }

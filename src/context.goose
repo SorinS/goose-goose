@@ -61,6 +61,7 @@ root struct Compiler {
     asm_candidates: AsmCandidate[>..<] = [],
     asm_callees: SpecId[>..<] = [],
     slot_held: i64[>..<] = [],
+    asm_buffer_p: i64[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -261,5 +262,10 @@ struct Progress {
     flags_arith: i64 = -1,
     flags_arith_width: i64 = 0,
     flow_rodata: bool = false,
+    // `--lines`: %line before each run of instructions from one Goose line.
+    asm_lines: bool = false,
+    ir_pos: i64 = 0,
+    asm_pos: i64 = 0,
+    asm_pos_written: i64 = -1,
 }
 var now = Progress {};

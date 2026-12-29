@@ -10,7 +10,7 @@ fn run_commands() {
     var argument_storage: u8[>..] = [];
     let arguments = args(argument_storage);
     if arguments.len == 2 && arguments[1] == "--help" {
-        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why]]] input.goose");
+        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines]]] input.goose");
         return;
     }
     if arguments.len == 2 && arguments[1].len > 0 && arguments[1][0] != '-' {
@@ -30,13 +30,17 @@ fn run_commands() {
     // tests and the gate's report. --leaves (B2.4): also a function whose
     // callers in C would inline it, which the whole program would pay for
     // (the per-function gate times it). --why: why each function the backend
-    // does not take stays in C, on stderr.
+    // does not take stays in C, on stderr. --lines: nasm's `%line N+0 file`
+    // before each run of instructions from Goose line N (goose-asm's -g line
+    // tables then point at the Goose source); off by default, since Graken's
+    // NASM reader does not take %line yet.
     if arguments.len >= 7 && arguments[1] == "-o" && arguments[3] == "-s" {
         var ok = true;
         for k in 5..(arguments.len - 1) {
             if arguments[k] == "--all" { now.flow_all = true; }
             else if arguments[k] == "--leaves" { now.asm_leaves = true; }
             else if arguments[k] == "--why" { now.flow_trace = true; }
+            else if arguments[k] == "--lines" { now.asm_lines = true; }
             else { ok = false; }
         }
         if ok { compile_command(COMMAND_ASSEMBLE, arguments[arguments.len - 1], arguments[2], arguments[4]); return; }
@@ -48,6 +52,6 @@ fn run_commands() {
         if arguments[1] == "--tokens" { mode = COMMAND_TOKENS; }
         if mode >= 0 { compile_command(mode, arguments[2], "", ""); return; }
     }
-    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why]]] input.goose\n");
+    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines]]] input.goose\n");
     exit(2);
 }

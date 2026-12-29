@@ -938,6 +938,8 @@ recursive fn rebuilt(v: ValueId) -> ValueId {
     // A division keeps its place in the block's order (memory.goose): its
     // panic and a bounds check's come in the order the C reaches them.
     if (x.op == IR_UDIV || x.op == IR_UMOD) && ctx.ir_values[n].op == x.op && ctx.ir_values[n].seq == 0 { ctx.ir_values[n].seq = x.seq; }
+    // Its source line (`--lines`), where the value is a new one.
+    if ctx.ir_values[n].pos == 0 { ctx.ir_values[n].pos = x.pos; }
     ctx.ir_values[v].map = some_value(n);
     return n;
 }
@@ -1290,7 +1292,7 @@ recursive fn placed(v: ValueId, order: i64) -> ValueId {
     // A variable in a stack slot of its own is loaded again for each reader,
     // just before it, rather than held in a register from its first reader
     // to its last (an argument on the stack is loaded once in a block).
-    if x.op == IR_LOAD && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 && !now.opt_share_loads { return ir_value(IrValue { op: IR_LOAD, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index }); }
+    if x.op == IR_LOAD && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 && !now.opt_share_loads { return ir_value(IrValue { op: IR_LOAD, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index, pos: x.pos }); }
     if x.map.past > 0 { return the_value(x.map); }
     var y = x;
     var second_first = order == 2;
