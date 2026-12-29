@@ -928,7 +928,13 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         return check_call(n, scope);
     }
     let found = lookup(callee, scope, 3);
-    if found.past == 0 { error_at(ctx.nodes[callee].token, str("unknown function '", name, "'")); }
+    if found.past == 0 {
+        // goose's builtins (src/builtins.h) that goose-goose lacks.
+        for builtin in ["hardware_threads", "thread_spawn", "thread_spawn_contained", "thread_wait", "qput", "qget", "qpoll", "qlimit", "move_from", "to_bytes", "bytes_of", "from_bytes", "embed_shader", "embed_file", "src_file", "src_line", "index_of", "range_index", "check_length", "chunk", "chunk_at", "pop_n", "alloc_index", "alloc_ref", "free", "alloc_slice", "realloc_slice", "free_slice", "take", "replace", "resume", "result"] {
+            if name == builtin && !member { error_at(ctx.nodes[callee].token, str("not supported by goose-goose yet: the builtin ", name)); }
+        }
+        error_at(ctx.nodes[callee].token, str("unknown function '", name, "'"));
+    }
     let s = the_symbol(found);
     if ctx.symbols[s].scope != 0 && ctx.symbols[s].state != 2 { error_at(ctx.nodes[callee].token, "nested function called before its declaration is reached"); }
     let concrete = resolve_overload(s, n, scope);
