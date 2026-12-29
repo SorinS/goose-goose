@@ -621,6 +621,23 @@ fn of_outcomes(m: i64) -> i64 {
 fn combined_compare(op: i64, first: ValueId, second: ValueId) -> MaybeValue {
     let x = ctx.ir_values[first]; let y = ctx.ir_values[second];
     if !is_compare(x.op) || !is_compare(y.op) { return MaybeValue {}; }
+    // Two values of one type tested against 0 alike: x < 0 || y < 0 is
+    // (x | y) < 0, x < 0 && y < 0 is (x & y) < 0, x >= 0 && y >= 0 is
+    // (x | y) >= 0, x == 0 && y == 0 is (x | y) == 0, x != 0 || y != 0 is
+    // (x | y) != 0, as clang writes them.
+    let p = ctx.ir_values[the_value(x.a)]; let q = ctx.ir_values[the_value(y.a)];
+    let xz = ctx.ir_values[the_value(x.b)]; let yz = ctx.ir_values[the_value(y.b)];
+    if x.op == y.op && xz.op == IR_CONST && xz.constant == 0 && yz.op == IR_CONST && yz.constant == 0 && p.bits == q.bits && p.signed == q.signed && x.a.past != y.a.past {
+        var joined = -1;
+        if p.signed && x.op == IR_LT { joined = if op == IR_OR { IR_OR } else { IR_AND }; }
+        if p.signed && x.op == IR_GE && op == IR_AND { joined = IR_OR; }
+        if x.op == IR_EQ && op == IR_AND { joined = IR_OR; }
+        if x.op == IR_NE && op == IR_OR { joined = IR_OR; }
+        if joined >= 0 {
+            let v = operation(joined, p.bits, p.signed, the_value(x.a), y.a);
+            return some_value(comparison(x.op, v, the_value(x.b)));
+        }
+    }
     var yo = y.op;
     if x.a.past == y.b.past && x.b.past == y.a.past { yo = swapped_compare(yo); }
     else if x.a.past != y.a.past || x.b.past != y.b.past { return MaybeValue {}; }
