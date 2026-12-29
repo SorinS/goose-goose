@@ -2079,6 +2079,12 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // And a function some of whose variables live in stack slots: the C
     // compilers' allocators spill better, or not at all (README).
     if !now.flow_all && now.flow_slots > 0 { now.flow_mode = false; return false; }
+    // And one that reads a declared argument from the stack (a seventh or
+    // later): the C compilers read it within the instruction that uses it
+    // (an add, a cmp of memory), which the backend's forms do not, and
+    // calls' seven, nine and ten timed 5% to 12% slower than their C
+    // (README).
+    if !now.flow_all && now.flow_params > 6 { now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.
