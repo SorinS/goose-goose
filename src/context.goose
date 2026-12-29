@@ -196,5 +196,7 @@ struct Progress {
     asm_last: i64 = 0,
     asm_pair_value: i64 = -1,
     asm_pair_register: i64 = -1,
+    asm_eliminable: bool = false,
+    asm_inplace: i64 = 0,
 }
 var now = Progress {};

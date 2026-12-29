@@ -277,13 +277,14 @@ fn in_place(a: ValueId, ra: i64, i: i64, width: i64) -> i64 {
 fn extend(i: i64, s: i64, d: i64, bits: i64, signed: bool, to: i64) -> i64 {
     let from = x86_register(s, bits);
     if !signed {
-        if bits == 32 { x86("mov", str(x86_register(d, 32), ", ", from)); copied(d, s, 32); }
+        if bits == 32 { x86("mov", str(x86_register(d, 32), ", ", from)); copied(d, s, 32); if d == s { now.asm_inplace++; } return d; }
         // An 8- or 16-bit value whose register is zero through bit 31 (an
         // argument, as callers extend it) is extended to 64 bits by a 32-bit
         // mov, which the renamer eliminates where movzx of 16 bits costs a
         // cycle (conv_two, 20% in latency against clang's mov on the i7-8700).
         else if zero_above(s, bits, 32) { x86("mov", str(x86_register(d, 32), ", ", x86_register(s, 32))); set_bits(d, RegisterBits { zero_from: bits }); }
         else { x86("movzx", str(x86_register(d, 32), ", ", from)); set_bits(d, RegisterBits { zero_from: bits }); }
+        if d == s && (bits == 8 || bits == 32 || zero_above(s, bits, 32)) { now.asm_inplace++; }
         return d;
     }
     let width = if bits == 32 { 64 } else { to };
@@ -293,6 +294,27 @@ fn extend(i: i64, s: i64, d: i64, bits: i64, signed: bool, to: i64) -> i64 {
     if width == 64 { set_bits(e, RegisterBits { zero_from: 64, sign32_from: if bits < 32 { bits } else { 32 }, sign64_from: bits }); }
     else { set_bits(e, RegisterBits { zero_from: 32, sign32_from: bits }); }
     return e;
+}
+// Where an extension of register ra's low `bits` at instruction i would be
+// written in place, a free register the caller saves to write it into
+// instead, where the extension is one the renamer eliminates between two
+// registers and not within one: a zero extension by movzx of 8 bits or by
+// mov of 32 (Intel's move elimination; once_u8's two movzx in place timed
+// 11% slower in throughput than GCC's code and 6% in latency than clang's,
+// and even or faster with each into another register). -1 where it is not
+// one, where no such register is free, or in the variants that extend in
+// place (now.asm_eliminable false): the dry runs keep, of the variants with
+// the fewest instructions, the one with the fewest extensions in place.
+fn eliminable_target(ra: i64, i: i64, bits: i64, signed: bool) -> i64 {
+    if signed || !(bits == 8 || bits == 32 || zero_above(ra, bits, 32)) { return -1; }
+    if !now.asm_eliminable { return -1; }
+    let hint = ctx.ir_values[i].hint;
+    if hint >= 0 && hint != ra && !(hint == RCX && now.asm_cl) && register_free(hint, i) { now.flow_used |= 1 << hint; return hint; }
+    for r in [RDX, RSI, RDI, R8, R9, R10, R11, RCX, RAX] {
+        if r == ra || (r == RCX && now.asm_cl) { continue; }
+        if register_free(r, i) { now.flow_used |= 1 << r; return r; }
+    }
+    return -1;
 }
 // The immediate a 32- or 64-bit operation takes for a constant of its type,
 // as AsmRead checks it: a 32-bit one any constant of 32 bits or fewer, a
@@ -581,12 +603,14 @@ fn select_shift(i: i64) {
     if wide { width = 64; }
     var extended = if x.signed { sign_above(ra, x.bits, if wide { 64 } else { 32 }) } else { zero_above(ra, x.bits, 32) };
     if x.op == IR_SHR && x.bits < 32 && !extended && extend_once(a, i) {
-        let e = extend(i, ra, ra, x.bits, x.signed, if x.signed && (wide || ctx.ir_values[a].wide) { 64 } else { 32 });
+        let other = eliminable_target(ra, i, x.bits, x.signed);
+        let e = extend(i, ra, if other >= 0 { other } else { ra }, x.bits, x.signed, if x.signed && (wide || ctx.ir_values[a].wide) { 64 } else { 32 });
         ctx.ir_values[a].home = e; ra = e; extended = true;
     }
     if x.op == IR_SHR && x.bits < 32 && !extended {
         var target = if dies(a, i) && (ctx.ir_values[a].op == IR_CONST || extensible(a, i)) { ra } else { free_register(i) };
         if target == ra && ctx.ir_values[i].hint >= 0 && ctx.ir_values[i].hint != ra && register_free(ctx.ir_values[i].hint, i) { target = ctx.ir_values[i].hint; }
+        if target == ra && ctx.ir_values[a].op != IR_CONST { let other = eliminable_target(ra, i, x.bits, x.signed); if other >= 0 { target = other; } }
         d = extend(i, ra, target, x.bits, x.signed, width);
     } else { d = in_place(a, ra, i, width); }
     let before = ctx.asm_bits[d];
@@ -649,7 +673,8 @@ fn select_convert(i: i64) {
         define(i, ra); return;
     }
     if extend_once(a, i) {
-        ra = extend(i, ra, ra, source.bits, source.signed, if source.signed && source.wide { 64 } else { to });
+        let other = eliminable_target(ra, i, source.bits, source.signed);
+        ra = extend(i, ra, if other >= 0 { other } else { ra }, source.bits, source.signed, if source.signed && source.wide { 64 } else { to });
         ctx.ir_values[a].home = ra;
         if (!source.signed && zero_above(ra, source.bits, to)) || (source.signed && sign_above(ra, source.bits, to)) { define(i, ra); return; }
     }
@@ -663,6 +688,7 @@ fn select_convert(i: i64) {
     }
     var target = if dies(a, i) && extensible(a, i) { ra } else { free_register(i) };
     if target == ra && x.hint >= 0 && x.hint != ra && register_free(x.hint, i) { target = x.hint; }
+    if target == ra { let other = eliminable_target(ra, i, source.bits, source.signed); if other >= 0 { target = other; } }
     define(i, extend(i, ra, target, source.bits, source.signed, to));
 }
 
@@ -863,18 +889,19 @@ fn assemble_program(directory: const u8[:]) {
         // Each on the function simplified twice: chains combined as before,
         // and with a leaf combined first with a term that does not read it
         // (soonest_apart), kept only where it is shorter.
-        var best = -1; var fewest = 0;
+        var best = -1; var fewest = 0; var least_inplace = 0;
         var simplified = 0 as ValueId; var simple_first = 0;
         for apart in 2 {
             now.opt_apart = apart == 1;
             let s = optimize_function(first, the_value(returned));
             let sf = now.opt_first;
-            for strategy in 36 {
+            for strategy in 72 {
                 let ret = scheduled(sf, s, strategy % 3);
-                now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+                now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+                now.asm_eliminable = strategy >= 36;
                 let fits = assemble_function(id, now.opt_first, ret);
                 now.asm_dry = false;
-                if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; simplified = s; simple_first = sf; }
+                if fits && (best < 0 || now.asm_count < fewest || (now.asm_count == fewest && now.asm_inplace < least_inplace)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; simplified = s; simple_first = sf; }
             }
         }
         now.opt_apart = false;
@@ -889,9 +916,10 @@ fn assemble_program(directory: const u8[:]) {
             continue;
         }
         let ret = scheduled(simple_first, simplified, best % 3);
-        now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = (best / 9) % 2 == 1; now.asm_hoist = best < 18;
+        now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = (best / 9) % 2 == 1; now.asm_hoist = best % 36 < 18; now.asm_eliminable = best >= 36;
         let start = ctx.asm_text.len;
         let fits = assemble_function(id, now.opt_first, ret);
+        now.asm_eliminable = false;
         if !fits { continue; }
         if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[id].assembly = true;
@@ -1230,7 +1258,8 @@ fn select_udiv(i: i64) {
     } else {
         rb = y.home;
         if x.bits < 32 && !zero_above(rb, x.bits, 32) {
-            let d = if dies(b, i) && extensible(b, i) { rb } else { free_register(i) };
+            var d = if dies(b, i) && extensible(b, i) { rb } else { free_register(i) };
+            if d == rb { let other = eliminable_target(rb, i, x.bits, false); if other >= 0 { d = other; } }
             extend(i, rb, d, x.bits, false, 32);
             rb = d;
         }
@@ -1813,14 +1842,15 @@ fn callee_saved(mask: i64) -> i64 {
 fn flow_choose(entry: i64) -> bool {
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
-        var best = -1; var fewest = 0;
-        for strategy in 72 {
-            let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy >= 36);
-            now.asm_dry = true; now.asm_count = 0; now.asm_failed = false;
+        var best = -1; var fewest = 0; var least_inplace = 0;
+        for strategy in 144 {
+            let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy % 72 >= 36);
+            now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
             now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+            now.asm_eliminable = strategy >= 72;
             let fits = assemble_block(b, now.opt_first, ret, b == entry);
             now.asm_dry = false;
-            if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
+            if fits && (best < 0 || now.asm_count < fewest || (now.asm_count == fewest && now.asm_inplace < least_inplace)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; }
         }
         if best < 0 { return false; }
         ctx.ir_blocks[b].strategy = best;
@@ -1836,13 +1866,14 @@ fn flow_dry_run(entry: i64) -> bool {
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
         let strategy = ctx.ir_blocks[b].strategy;
-        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy >= 36);
+        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy % 72 >= 36);
         now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+        now.asm_eliminable = strategy >= 72;
         now.asm_failed = false;
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
     }
-    now.asm_dry = false;
+    now.asm_dry = false; now.asm_eliminable = false;
     return ok;
 }
 // The specializations a function's body calls (no builtin), pushed on
@@ -2086,12 +2117,14 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         if !ctx.ir_blocks[b].labeled && !now.flow_falls { continue; }
         if ctx.ir_blocks[b].labeled { format(ctx.asm_text, block_label(b), ":\n"); }
         let strategy = ctx.ir_blocks[b].strategy;
-        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy >= 36);
+        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy % 72 >= 36);
         now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+        now.asm_eliminable = strategy >= 72;
         now.asm_failed = false;
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
     }
+    now.asm_eliminable = false;
     if has_epilogue() {
         format(ctx.asm_text, ".Lret:\n");
         if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
