@@ -4,7 +4,9 @@
 // others with their branches, loops and early returns as blocks of the
 // caller; nested inlining; a parameter of a constant argument; a reference
 // and a slice handed on; a void callee of memory. fib is recursive and stays
-// a call. Panics in inlined callees keep the C's order (inline_panic.goose).
+// a call (and its caller fibs stays in C without --all: GCC makes fib's
+// second call a loop, 1.12 times faster). Panics in inlined callees keep
+// the C's order (inline_panic.goose).
 // main runs each over many arguments and prints a checksum; difftest's (d)
 // calls each with random arguments.
 // asm: add3 twice rot clamp pick sum_to early nested uses_nested with_clamp

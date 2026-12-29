@@ -5,7 +5,10 @@
 // returns to the caller (even_odd's pair, mutually recursive; via, of a
 // 64-bit result; flag_of, a boolean). A 32-bit result is no tail call (a C
 // callee need not leave it zero-extended), nor is a call with arguments on
-// the stack. main prints a checksum.
+// the stack. The C compilers make such recursion (a tail call, or one
+// under + * & | ^) a loop and inline it, so the eligibility rule keeps
+// parity, via, flag_of, wide32 and ten in C without --all (the gate timed
+// them 1.07 to 2.06 times the C's code). main prints a checksum.
 // asm: gcd count_bits walk is_even is_odd parity via deep flag_of flag
 // asm: wide32 half ten tenth mix
 

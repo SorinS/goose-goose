@@ -16,7 +16,10 @@ struct Quad { w: u16, x: u16, y: u32, z: u64 }
 struct Wide { p: u64, q: u64, r: u64 }
 struct Mixed { a: u8, b: u32, c: u16, d: i8 }
 
-// Recursive, so a call in the C too: a slice and a reference handed on.
+// Recursive: a slice and a reference handed on. The C compilers make
+// their recursion a loop and inline it, so the eligibility rule keeps sums
+// and fills in C without --all (the gate timed them 1.2 to 2.2 times the
+// C's code with the recursion a call).
 recursive fn rsum(s: u32[:], n: i64) -> u64 {
     if n <= 0 || n > s.len { return 0; }
     return (s[n - 1] as u64) + rsum(s, n - 1);

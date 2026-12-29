@@ -119,9 +119,93 @@ recursive fn c_inlines(id: SpecId) -> bool {
     let spec = ctx.specializations[id];
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
     if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.body.past == 0 { return false; }
-    if recursive_spec(id) { return false; }
+    if recursive_spec(id) && tre_body(spec.body, id) <= 0 { return false; }
     if call_sites(id) <= 1 { return true; }
     return estimate(id) <= C_INLINE_LIMIT;
+}
+// B2.4: a recursive function whose recursive calls are where the C
+// compilers' tail-recursion elimination makes them a loop (`return f(...)`,
+// or `return f(...) op e` with op one of + * & | ^, an accumulator, the
+// other operand what it may be; a function of no result's last statement),
+// a call of another recursive function in such a place too (they inline
+// the one into the other first: mutual recursion), is one they inline as
+// any other once it is a loop. Timed with the recursion a call in the
+// assembly: tests/b5/memcalls' sums 2.2 times clang's code, fills 1.5
+// times clang's and 1.17 times GCC's; tests/b5/tails' via, wide32 and ten
+// 1.27 to 2.06 times clang's and GCC's, flag_of 1.07 and 1.34 times,
+// parity (is_even and is_odd) 1.07 times GCC's; tests/b5/inline's fibs
+// (fib(n - 1) + fib(n - 2)) 1.12 times GCC's. The number of such calls in
+// part, or -1 where a call of a recursive function is anywhere else.
+recursive fn tre_calls(part: MaybeNode, id: SpecId) -> i64 {
+    if part.past == 0 { return 0; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_FUNCTION { return 0; }
+    if x.tag == N_RETURN && child_count(the_node(part)) == 1 {
+        let r = tre_strip(the_node(first_child(the_node(part))));
+        if tre_self(r, id) { return tre_join(1, tre_arguments(r, id)); }
+        let y = ctx.nodes[r];
+        if y.tag == N_BINARY && y.a.past > 0 && y.b.past > 0 {
+            let op = ctx.tokens[y.token].text;
+            if op == "+" || op == "*" || op == "&" || op == "|" || op == "^" {
+                let a = tre_strip(the_node(y.a)); let b = tre_strip(the_node(y.b));
+                if tre_self(b, id) { return tre_join(tre_join(1, tre_arguments(b, id)), tre_other(y.a, id)); }
+                if tre_self(a, id) { return tre_join(tre_join(1, tre_arguments(a, id)), tre_other(y.b, id)); }
+            }
+        }
+    }
+    if x.tag == N_CALL && x.builtin == 0 && x.callee.past > 0 {
+        let c = the_spec(x.callee);
+        if c == id || recursive_spec(c) { return -1; }
+    }
+    var n = tre_join(tre_join(tre_calls(x.a, id), tre_calls(x.b, id)), tre_calls(x.c, id));
+    var e = x.first.past;
+    while e > 0 { n = tre_join(n, tre_calls(some_node(ctx.edges[e - 1].value), id)); e = ctx.edges[e - 1].next.past; }
+    return n;
+}
+// A body's calls as tre_calls counts them, its last statement a call of
+// the function (a function of no result) one more such call.
+fn tre_body(body: MaybeNode, id: SpecId) -> i64 {
+    if body.past == 0 { return 0; }
+    let x = ctx.nodes[the_node(body)];
+    if x.tag != N_BLOCK { return tre_calls(body, id); }
+    var n = 0;
+    var e = x.first.past;
+    while e > 0 {
+        let st = ctx.edges[e - 1].value;
+        let next = ctx.edges[e - 1].next.past;
+        let y = ctx.nodes[st];
+        if next == 0 && y.tag == N_EXPR_STMT && y.a.past > 0 && tre_self(tre_strip(the_node(y.a)), id) {
+            n = tre_join(n, tre_join(1, tre_arguments(tre_strip(the_node(y.a)), id)));
+        } else { n = tre_join(n, tre_calls(some_node(st), id)); }
+        e = next;
+    }
+    return n;
+}
+fn tre_join(a: i64, b: i64) -> i64 { if a < 0 || b < 0 { return -1; } return a + b; }
+fn tre_strip(n: NodeId) -> NodeId {
+    var r = n;
+    while ctx.nodes[r].tag == N_UNARY && ctx.nodes[r].a.past > 0 && ctx.tokens[ctx.nodes[r].token].text == "(" { r = the_node(ctx.nodes[r].a); }
+    return r;
+}
+// A call of the function, or of another recursive one.
+fn tre_self(n: NodeId, id: SpecId) -> bool {
+    let y = ctx.nodes[n];
+    if y.tag != N_CALL || y.builtin != 0 || y.callee.past == 0 { return false; }
+    let c = the_spec(y.callee);
+    return c == id || recursive_spec(c);
+}
+// An accumulator's other operand: its recursive calls are calls (fib's
+// first), the rest as anywhere.
+recursive fn tre_other(part: MaybeNode, id: SpecId) -> i64 {
+    let k = tre_calls(part, id);
+    return if k < 0 { 0 } else { k };
+}
+// The calls in a call's arguments.
+recursive fn tre_arguments(n: NodeId, id: SpecId) -> i64 {
+    var k = 0;
+    var e = ctx.nodes[n].first.past;
+    while e > 0 { k = tre_join(k, tre_calls(some_node(ctx.edges[e - 1].value), id)); e = ctx.edges[e - 1].next.past; }
+    return k;
 }
 
 // ---- What goose-goose inlines ---------------------------------------------
@@ -215,7 +299,7 @@ recursive fn inline_straight(id: SpecId) -> bool {
     if ctx.spec_straight[id] >= 0 { return ctx.spec_straight[id] == 1; }
     // In progress (a cycle): not straight.
     ctx.spec_straight[id] = 0;
-    let ok = c_inlines(id) && inline_shape(id) && straight_body(the_node(ctx.specializations[id].body));
+    let ok = !recursive_spec(id) && c_inlines(id) && inline_shape(id) && straight_body(the_node(ctx.specializations[id].body));
     ctx.spec_straight[id] = if ok { 1 } else { 0 };
     return ok;
 }
@@ -224,7 +308,7 @@ recursive fn inline_straight(id: SpecId) -> bool {
 fn flow_inlinable(id: SpecId) -> bool {
     if ctx.flow_inlines.len >= INLINE_DEPTH || some_spec(id).past == now.flow_spec.past { return false; }
     for f in ctx.flow_inlines { if f.spec == id { return false; } }
-    return c_inlines(id) && inline_shape(id);
+    return !recursive_spec(id) && c_inlines(id) && inline_shape(id);
 }
 
 // ---- The arguments ----------------------------------------------------------
