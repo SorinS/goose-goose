@@ -200,6 +200,20 @@ func expectedAssembly(path string) (map[string]bool, bool, error) {
 	return names, found, s.Err()
 }
 
+// The exit status a program's `// exit:` line names, 0 without one.
+func expectedExit(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "// exit:"); ok {
+			return strconv.Atoi(strings.TrimSpace(rest))
+		}
+	}
+	return 0, nil
+}
+
 // ---- The form asm_text_nasm reads ------------------------------------------
 
 // The rows of the allowed list marked `allowed`, keyed as AsmRead's
@@ -271,6 +285,17 @@ func init() {
 	}
 }
 var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
+
+// What an assembly function may call (B2.2): another goose function, or
+// one of the runtime's helpers the C defines with external linkage. The
+// panic of a zero divisor does not return, and may end the file.
+var externNamePattern = regexp.MustCompile(`^(gg_function_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero)$`)
+
+const panicHelper = "gg_asm_division_by_zero"
+
+// A stack slot as goose-goose writes one: [rsp] or [rsp+n], n a multiple of
+// 8 below 2^31, with a size (`dword`, `qword`) where no register gives it.
+var stackSlotPattern = regexp.MustCompile(`^(?:(dword|qword) )?\[rsp(?:\+([0-9]+))?\]$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // A number as goose-goose writes one, in decimal (or 0x hex), which nasm
@@ -360,6 +385,7 @@ type operand struct {
 	text  string
 	reg   bool
 	mem   bool
+	slot  bool
 	label bool
 	bits  int
 	imm   *bigInt
@@ -371,7 +397,7 @@ type operand struct {
 // displacement in a signed 32-bit field. An index of scale 1 or 2 with no
 // base is refused, since nasm writes `[r*2]` as `[r+r]` and `[r*1]` as
 // `[r]` (Graken's README), so that the bytes would not be the text's.
-func parseAddress(o string) error {
+func parseAddress(o string, saved map[string]bool) error {
 	inner := strings.TrimSuffix(strings.TrimPrefix(o, "["), "]")
 	if inner == "" || strings.ContainsAny(inner, " \t[]") {
 		return fmt.Errorf("%s: not an address", o)
@@ -390,8 +416,8 @@ func parseAddress(o string) error {
 		t = strings.TrimPrefix(strings.TrimPrefix(t, "+"), "-")
 		reg, factor, scaled := strings.Cut(t, "*")
 		if bits, ok := registerBits[reg]; ok {
-			if negative || bits != 64 || !callerSaved[reg] {
-				return fmt.Errorf("%s: %s is not a 64-bit register the caller saves, added", o, reg)
+			if negative || bits != 64 || !(callerSaved[reg] || saved[reg]) {
+				return fmt.Errorf("%s: %s is not a 64-bit register the caller saves or the function pushes, added", o, reg)
 			}
 			n := 1
 			if scaled {
@@ -473,12 +499,36 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 			return "", nil, fmt.Errorf("only a jump takes a label")
 		}
 	}
+	// A stack slot (B2.2): read or written by mov, of 32 or 64 bits, the
+	// width a register gives or the size written; or a store of an
+	// immediate of the size written.
+	if mnemonic == "mov" && len(ops) == 2 && (ops[0].slot || ops[1].slot) {
+		switch {
+		case ops[0].reg && ops[1].slot && ops[1].bits == 0 && ops[0].bits >= 32:
+			return "mov" + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[0].bits)}, kinds(ops[0])}, nil
+		case ops[0].slot && ops[0].bits == 0 && ops[1].reg && ops[1].bits >= 32:
+			return "mov" + suffix(ops[1].bits), [][]string{kinds(ops[1]), {"m" + strconv.Itoa(ops[1].bits)}}, nil
+		case ops[0].slot && ops[0].bits >= 32 && ops[1].imm != nil:
+			return "mov" + suffix(ops[0].bits), [][]string{{"imm"}, {"m" + strconv.Itoa(ops[0].bits)}}, nil
+		}
+		return "", nil, fmt.Errorf("a stack slot moves to or from a 32- or 64-bit register, or takes a sized immediate")
+	}
+	for _, o := range ops {
+		if o.slot {
+			return "", nil, fmt.Errorf("only mov reads or writes a stack slot")
+		}
+	}
 	switch mnemonic {
 	case "ret":
 		if len(ops) != 0 {
 			return "", nil, fmt.Errorf("ret takes nothing")
 		}
 		return "retq", nil, nil
+	case "div":
+		if len(ops) != 1 || !ops[0].reg || ops[0].bits < 32 {
+			return "", nil, fmt.Errorf("div takes a 32- or 64-bit register here")
+		}
+		return "div" + suffix(ops[0].bits), [][]string{kinds(ops[0])}, nil
 	case "push", "pop":
 		if len(ops) != 1 || !ops[0].reg || ops[0].bits != 64 {
 			return "", nil, fmt.Errorf("%s takes a 64-bit register here", mnemonic)
@@ -570,16 +620,35 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 	if len(lines) < 4 {
 		return "", nil, fmt.Errorf("%s: too short", path)
 	}
-	head := []string{"section .text", "global " + symbol, symbol + ":"}
+	head := []string{"section .text", "global " + symbol}
 	for i, want := range head {
 		if lines[i] != want {
 			return "", nil, fmt.Errorf("%s: line %d of the code is %q, not %q", path, i+1, lines[i], want)
 		}
 	}
-	body := lines[3:]
+	// The functions it calls: `extern` lines before its label (Graken's
+	// reader takes them after `section .text`), each another goose function
+	// or one of the runtime's helpers the C defines for the assembly.
+	externs := map[string]bool{symbol: true}
+	at := 2
+	for at < len(lines) && strings.HasPrefix(lines[at], "extern ") {
+		name := strings.TrimPrefix(lines[at], "extern ")
+		if !externNamePattern.MatchString(name) || externs[name] {
+			return "", nil, fmt.Errorf("%s: %q: an extern names another gg_function_<id> or a gg_asm_ helper, once", path, lines[at])
+		}
+		externs[name] = true
+		at++
+	}
+	if at >= len(lines) || lines[at] != symbol+":" {
+		return "", nil, fmt.Errorf("%s: no label %s: after the externs", path, symbol)
+	}
+	body := lines[at+1:]
+	if len(body) == 0 {
+		return "", nil, fmt.Errorf("%s: too short", path)
+	}
 	last := body[len(body)-1]
-	if last != "ret" && !strings.HasPrefix(last, "jmp ") {
-		return "", nil, fmt.Errorf("%s: the last line is %q, not ret or jmp", path, last)
+	if last != "ret" && !strings.HasPrefix(last, "jmp ") && last != "call "+panicHelper {
+		return "", nil, fmt.Errorf("%s: the last line is %q, not ret, jmp or the call of the panic path", path, last)
 	}
 	// The local labels, each defined once; the callee-saved registers the
 	// function pushes first, which each ret must have popped just before,
@@ -632,10 +701,49 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 		if !mnemonicPattern.MatchString(mnemonic) {
 			return "", nil, fmt.Errorf("%s: %q: bad mnemonic", path, line)
 		}
+			// A call: of a name the file declares extern, or of its own.
+		if mnemonic == "call" {
+			if !externs[rest] {
+				return "", nil, fmt.Errorf("%s: %q: a call of a name no extern line declares", path, line)
+			}
+			if !allowedForms["callq\tlabel"] {
+				return "", nil, fmt.Errorf("%s: %q: the form (callq label) is not allowed", path, line)
+			}
+			forms = append(forms, "callq label")
+			continue
+		}
+		// The frame: `sub rsp, n` and `add rsp, n`, n a multiple of 8.
+		if (mnemonic == "sub" || mnemonic == "add") && strings.HasPrefix(rest, "rsp, ") {
+			v, ok := parseImmediate(strings.TrimPrefix(rest, "rsp, "))
+			if !ok || v.neg || v.mag%8 != 0 || v.mag >= 1<<31 {
+				return "", nil, fmt.Errorf("%s: %q: the frame changes by a multiple of 8", path, line)
+			}
+			if !allowedForms[mnemonic+"q\timm,r64"] {
+				return "", nil, fmt.Errorf("%s: %q: the form (%sq imm,r64) is not allowed", path, line, mnemonic)
+			}
+			forms = append(forms, mnemonic+"q imm,r64")
+			continue
+		}
 		var ops []operand
 		if rest != "" {
 			for _, o := range strings.Split(rest, ",") {
 				o = strings.TrimSpace(o)
+				if m := stackSlotPattern.FindStringSubmatch(o); m != nil {
+					if m[2] != "" {
+						n, err := strconv.ParseUint(m[2], 10, 64)
+						if err != nil || n%8 != 0 || n >= 1<<31 {
+							return "", nil, fmt.Errorf("%s: %q: a stack slot at a multiple of 8", path, line)
+						}
+					}
+					bits := 0
+					if m[1] == "dword" {
+						bits = 32
+					} else if m[1] == "qword" {
+						bits = 64
+					}
+					ops = append(ops, operand{text: o, mem: true, slot: true, bits: bits})
+					continue
+				}
 				if bits, ok := registerBits[o]; ok {
 					if !callerSaved[o] && !saved[calleeSavedOf[o]] {
 						return "", nil, fmt.Errorf("%s: %q: %s is not a register the caller saves, nor one the function pushes", path, line, o)
@@ -651,7 +759,7 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 					continue
 				}
 				if strings.HasPrefix(o, "[") && strings.HasSuffix(o, "]") {
-					if err := parseAddress(o); err != nil {
+					if err := parseAddress(o, saved); err != nil {
 						return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
 					}
 					ops = append(ops, operand{text: o, mem: true})
@@ -803,22 +911,38 @@ func gooseParams(asmFile string) []string {
 	return out
 }
 
-// goose-goose's C for a program with its functions in sigs renamed with a
-// prefix, defined outside the file and never inlined, and main renamed, so
-// that it links beside another main and the assembly functions.
+// goose-goose's C for a program, with a copy of each function in sigs
+// under a prefix, defined outside the file and never inlined, and main
+// renamed, so that it links beside another main and the assembly
+// functions. The originals stay as they are: a function the copy calls is
+// the file's own, which the C compiler inlines into the copy as it would
+// into its caller (B2.2: a function in assembly that calls another is
+// timed and checked against its C with the callee inlined where the C
+// compiler inlines it).
 func renamedC(cFile, prefix string, sigs []signature) (string, error) {
 	data, err := os.ReadFile(cFile)
 	if err != nil {
 		return "", err
 	}
-	text := string(data)
+	return renamedText(string(data), prefix, sigs)
+}
+
+func renamedText(text, prefix string, sigs []signature) (string, error) {
+	var copies strings.Builder
 	for _, sig := range sigs {
-		name := regexp.MustCompile(`\bgg_function_` + sig.id + `\b`)
-		text = name.ReplaceAllString(text, prefix+"gg_function_"+sig.id)
-		decl := regexp.MustCompile(`(?m)^static ([a-z0-9_]+ ` + prefix + `gg_function_` + sig.id + `\()`)
-		text = decl.ReplaceAllString(text, "__attribute__((noinline)) $1")
+		start := regexp.MustCompile(`(?m)^static [a-z0-9_]+ gg_function_` + sig.id + `\(.*\) \{$`).FindStringIndex(text)
+		if start == nil {
+			return "", fmt.Errorf("no definition of gg_function_%s in the C", sig.id)
+		}
+		end := strings.Index(text[start[0]:], "\n}\n")
+		if end < 0 {
+			return "", fmt.Errorf("gg_function_%s's definition has no end", sig.id)
+		}
+		body := text[start[0] : start[0]+end+3]
+		name := regexp.MustCompile(`^static ([a-z0-9_]+) gg_function_` + sig.id + `\(`)
+		copies.WriteString(name.ReplaceAllString(body, "__attribute__((noinline)) $1 "+prefix+"gg_function_"+sig.id+"("))
 	}
-	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + text, nil
+	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + text + copies.String(), nil
 }
 
 // The bits of rax the backend's convention promises for a result of a C
@@ -849,6 +973,11 @@ func abiProgram(sigs []signature) string {
 	b.WriteString(`#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <setjmp.h>
+/* A panic (gg_fail's exit, renamed so in the C and the program's C) returns here, where a check runs. */
+static jmp_buf jump;
+static int checking;
+_Noreturn void gg_test_exit(int code) { if (checking) longjmp(jump, 1); exit(code); }
 static uint64_t state = 0x9E3779B97F4A7C15u;
 static uint64_t next(void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; }
 /* An argument: random, or one whose low 8, 16, 32 or 64 bits are at an edge of a range and whose other bits are random. */
@@ -880,6 +1009,20 @@ static uint64_t ext_bool(uint64_t a) { return HIGH(a) | (a & 1); }
 		fmt.Fprintf(&b, "static int check_%s(long calls) {\n\tint bad = 0;\n\tfor (long k = 0; k < calls; k++) {\n", sig.id)
 		var args, typed, format, show []string
 		for k := 0; k < n; k++ {
+			// An argument past the sixth (the stack base counted) is on the
+			// stack, where callers need not extend it: its bits above its
+			// type random.
+			if k >= 6 {
+				fmt.Fprintf(&b, "\t\tuint64_t a%d = pick();\n", k)
+				if k < len(sig.goose) && sig.goose[k] == "bool" {
+					fmt.Fprintf(&b, "\t\ta%d = HIGH(a%d) | (a%d & 1);\n", k, k, k)
+				}
+				args = append(args, fmt.Sprintf("a%d", k))
+				typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
+				format = append(format, "%#llx")
+				show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
+				continue
+			}
 			if k < len(sig.goose) && sig.goose[k] == "bool" {
 				fmt.Fprintf(&b, "\t\tuint64_t a%d = ext_bool(pick());\n", k)
 				args = append(args, fmt.Sprintf("a%d", k))
@@ -899,11 +1042,14 @@ static uint64_t ext_bool(uint64_t a) { return HIGH(a) | (a & 1); }
 			format = append(format, "%#llx")
 			show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
 		}
-		args = append(args, "next()")
-		typed = append(typed, "0")
-		fmt.Fprintf(&b, "\t\tuint64_t got = gg_function_%s(%s) & %s;\n", sig.id, strings.Join(args, ", "), resultMask(sig.result))
-		fmt.Fprintf(&b, "\t\tuint64_t want = %s;\n", modelResult(sig.result, fmt.Sprintf("c_gg_function_%s(%s)", sig.id, strings.Join(typed, ", "))))
-		fmt.Fprintf(&b, "\t\tif (got != want && bad++ < 3) printf(\"gg_function_%s(%s) gives %%#llx in the bits of rax it promises, its C %%#llx\\n\"%s, (unsigned long long)got, (unsigned long long)want);\n",
+		// The stack base: a valid one, which a callee in C may use.
+		args = append(args, "64")
+		typed = append(typed, "64")
+		b.WriteString("\t\tvolatile uint64_t got = 0, want = 0; volatile int got_panic = 0, want_panic = 0;\n\t\tchecking = 1;\n")
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) got = gg_function_%s(%s) & %s; else got_panic = 1;\n", sig.id, strings.Join(args, ", "), resultMask(sig.result))
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) want = %s; else want_panic = 1;\n", modelResult(sig.result, fmt.Sprintf("c_gg_function_%s(%s)", sig.id, strings.Join(typed, ", "))))
+		b.WriteString("\t\tchecking = 0;\n")
+		fmt.Fprintf(&b, "\t\tif ((got_panic != want_panic || (!got_panic && got != want)) && bad++ < 3) printf(\"gg_function_%s(%s) gives %%#llx%%s in the bits of rax it promises, its C %%#llx%%s\\n\"%s, (unsigned long long)got, got_panic ? \" (a panic)\" : \"\", (unsigned long long)want, want_panic ? \" (a panic)\" : \"\");\n",
 			sig.id, strings.Join(format, ", "), strings.Join(show, ""))
 		b.WriteString("\t}\n\treturn bad;\n}\n")
 	}
@@ -918,6 +1064,16 @@ static uint64_t ext_bool(uint64_t a) { return HIGH(a) | (a & 1); }
 // (d) for a program whose C is cFile and whose assembly objects h.c
 // declares.
 func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
+	// The program's C with the assembly (h.c), main renamed: the functions
+	// the assembly calls that stay in C, and the runtime's helpers.
+	hText, err := os.ReadFile(hFile)
+	if err != nil {
+		return err
+	}
+	hRenamed := filepath.Join(dir, "hfuncs.c")
+	if err := os.WriteFile(hRenamed, append([]byte("#define main gg_program_main_h\n"), hText...), 0o644); err != nil {
+		return err
+	}
 	sigs, err := externs(hFile)
 	if err != nil {
 		return err
@@ -939,7 +1095,14 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 	if err := os.WriteFile(abiFile, []byte(abiProgram(sigs)), 0o644); err != nil {
 		return err
 	}
-	link := append([]string{"-O2", "-w", "-o", abiExe, abiFile, cFuncs}, objects...)
+	// gg_fail's exit, in both C files, returns to the check that panicked.
+	hObj, cObj := filepath.Join(dir, "hfuncs.o"), filepath.Join(dir, "cfuncs.o")
+	for _, unit := range [][2]string{{hRenamed, hObj}, {cFuncs, cObj}} {
+		if err := build(*cc, linkFlags(mode, []string{"-O2", "-w", "-Dexit=gg_test_exit", "-c", "-o", unit[1], unit[0]})...); err != nil {
+			return err
+		}
+	}
+	link := append([]string{"-O2", "-w", "-o", abiExe, abiFile, cObj, hObj}, objects...)
 	if err := build(*cc, append(linkFlags(mode, link), libraries()...)...); err != nil {
 		return err
 	}
@@ -965,8 +1128,15 @@ func testProgram(program, work, mode string, allowedForms map[string]bool) (repo
 	if err != nil {
 		return rep, fmt.Errorf("goose run: %v", err)
 	}
-	if host.code != 0 {
-		return rep, fmt.Errorf("goose run: exit status %d\n%s", host.code, tail(host.stderr, 20))
+	// A program that ends in a panic says so (`// exit: 1`); goose's
+	// message is its own, so only goose-goose's C and its C with assembly
+	// are compared on stderr.
+	want, err := expectedExit(program)
+	if err != nil {
+		return rep, err
+	}
+	if host.code != want {
+		return rep, fmt.Errorf("goose run: exit status %d, not %d\n%s", host.code, want, tail(host.stderr, 20))
 	}
 	rep.lines = bytes.Count(host.stdout, []byte("\n"))
 	// (b) goose-goose's C.
@@ -1050,6 +1220,9 @@ func testProgram(program, work, mode string, allowedForms map[string]bool) (repo
 	}
 	if hybrid.code != host.code || !bytes.Equal(hybrid.stdout, host.stdout) {
 		return rep, fmt.Errorf("goose-goose's C and assembly (exit %d) differ from goose run (exit %d): %s", hybrid.code, host.code, firstDifference(host.stdout, hybrid.stdout))
+	}
+	if !bytes.Equal(hybrid.stderr, cOnly.stderr) {
+		return rep, fmt.Errorf("goose-goose's C and assembly print another error than its C: %s", firstDifference(cOnly.stderr, hybrid.stderr))
 	}
 	// (d) Each function against its C.
 	if err := abiCheck(dir, cFile, hFile, objects, mode); err != nil {
