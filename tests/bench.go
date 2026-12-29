@@ -542,6 +542,7 @@ type programBench struct {
 	cOnlyMs   float64
 	hybridMs  float64
 	outputsOK bool
+	exit      int // the exit status the program's `// exit:` line names (a panic), 0 without one
 }
 
 func median(xs []float64) float64 {
@@ -569,6 +570,13 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		return nil, err
 	}
 	pb := &programBench{name: name, dir: dir, byID: map[string]*function{}}
+	if data, err := os.ReadFile(program); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "// exit:"); ok {
+				pb.exit, _ = strconv.Atoi(strings.TrimSpace(rest))
+			}
+		}
+	}
 	cFile, hFile := filepath.Join(dir, "c.c"), filepath.Join(dir, "h.c")
 	if err := build(*gg, "-o", cFile, program); err != nil {
 		return nil, err
@@ -801,8 +809,8 @@ func timeWhole(pb *programBench) error {
 			if err != nil {
 				return err
 			}
-			if r.code != 0 {
-				return fmt.Errorf("%s: exit status %d", exe, r.code)
+			if r.code != pb.exit {
+				return fmt.Errorf("%s: exit status %d, not %d", exe, r.code, pb.exit)
 			}
 			if which == 0 {
 				cOnly, outC = append(cOnly, ms), r.stdout
