@@ -72,6 +72,7 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     // reuse of a comparison by a second cmov, setcc or jcc).
     if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
+    if mnemonic[0] == 'j' && mnemonic != "jmp" { now.flow_branches++; }
     if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
@@ -1600,7 +1601,7 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
-    now.flow_setcc = 0;
+    now.flow_setcc = 0; now.flow_branches = 0;
     let measured = flow_dry_run(entry);
     if !measured { now.flow_mode = false; return false; }
     // The eligibility rule's second part: a function that keeps two or more
@@ -1609,6 +1610,12 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // backend does not write, and its zeroing costs it two instructions to
     // their five, 17% on the i7-8700 (README).
     if now.flow_setcc >= 2 && !now.flow_all { now.flow_mode = false; return false; }
+    // And the third: a function whose code keeps a conditional branch, the
+    // ifs that are not selects, stays in C. Its branches meet the C
+    // compilers' layout and their choice of a branch or a cmov, which the
+    // backend's do not match yet: three of tests/b2's five such functions
+    // timed slower than clang's or GCC's code (README).
+    if now.flow_branches > 0 && !now.flow_all { now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The file.
     let start = ctx.asm_text.len;
