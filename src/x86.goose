@@ -1310,7 +1310,7 @@ fn block_busy(first: i64, last: i64) -> i64 {
 // only returns a variable or a constant, the return itself, as clang
 // duplicates it (a jump to the epilogue where the function pushes).
 fn emit_jump(b: i64, t: i64) {
-    if flow_next(b) == t { return; }
+    if flow_next(b) == t { now.flow_falls = true; return; }
     let k = ctx.ir_blocks[t];
     if k.sfirst >= 0 {
         let r = ctx.ir_values[k.slast];
@@ -1340,6 +1340,7 @@ fn block_exit(b: i64, first: i64, last: i64) {
     now.asm_scratch = 0;
     let t = ctx.ir_values[last];
     let blk = ctx.ir_blocks[b];
+    now.flow_falls = false;
     if t.op == IR_RETURN {
         // The result in rax as the convention has it, as assemble_function
         // leaves it; then the epilogue.
@@ -1349,6 +1350,7 @@ fn block_exit(b: i64, first: i64, last: i64) {
         else if r.home != RAX || (t.bits == 32 && !zero_above(r.home, 32, 64)) { x86("mov", str("eax, ", x86_register(r.home, 32))); }
         if now.flow_pushed == 0 { x86("ret", ""); }
         else if flow_next(b) >= 0 { x86("jmp", ".Lret"); }
+        else { now.flow_falls = true; }
         return;
     }
     block_moves(first, last);
@@ -1386,8 +1388,8 @@ fn block_exit(b: i64, first: i64, last: i64) {
     }
     block_seen(first, last);
     let next = flow_next(b);
-    if next == blk.other { x86(save_text(str("j", cc)), block_label(blk.target)); ctx.ir_blocks[blk.target].labeled = true; return; }
-    if next == blk.target { x86(save_text(str("j", inverse_code(cc))), block_label(blk.other)); ctx.ir_blocks[blk.other].labeled = true; return; }
+    if next == blk.other { x86(save_text(str("j", cc)), block_label(blk.target)); ctx.ir_blocks[blk.target].labeled = true; now.flow_falls = true; return; }
+    if next == blk.target { x86(save_text(str("j", inverse_code(cc))), block_label(blk.other)); ctx.ir_blocks[blk.other].labeled = true; now.flow_falls = true; return; }
     x86(save_text(str("j", cc)), block_label(blk.target));
     ctx.ir_blocks[blk.target].labeled = true;
     emit_jump(b, blk.other);
@@ -1579,8 +1581,12 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     entry_moves();
+    now.flow_falls = true;
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
+        // A block no jump names and the one before does not fall into (every
+        // jump to it became the return it holds) is no code.
+        if !ctx.ir_blocks[b].labeled && !now.flow_falls { continue; }
         if ctx.ir_blocks[b].labeled { format(ctx.asm_text, block_label(b), ":\n"); }
         let strategy = ctx.ir_blocks[b].strategy;
         let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy >= 36);
