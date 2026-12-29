@@ -175,8 +175,8 @@ fn destination(a: ValueId, ra: i64, i: i64) -> i64 {
 // rax for the result, and for each value computed in place, the same for
 // the operand it is computed from where that operand is read last there,
 // either operand where the operation commutes, one that an instruction
-// computes before one that arrives as an argument, and of two the first,
-// or with now.asm_later_hint the one computed later.
+// computes before one that arrives as an argument, and of two the first
+// (now.asm_hint_rule 0), the one computed later (1) or the second (2).
 fn hints(first: i64, last: i64, parameters: i64) {
     var i = first;
     while i <= last { ctx.ir_values[i].hint = -1; i++; }
@@ -190,9 +190,9 @@ fn hints(first: i64, last: i64, parameters: i64) {
             let fixed_a = ctx.ir_values[a].op == IR_PARAM || ctx.ir_values[a].op == IR_CONST;
             if ctx.ir_values[a].last_use == i && !fixed_a && !ctx.ir_values[a].fused { pick = a; }
             let commutes = x.op == IR_ADD || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
-            if commutes && x.b.past > 0 && (pick < 0 || now.asm_later_hint) {
+            if commutes && x.b.past > 0 && (pick < 0 || now.asm_hint_rule > 0) {
                 let b = the_value(x.b);
-                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_PARAM && ctx.ir_values[b].op != IR_CONST && !ctx.ir_values[b].fused && (pick < 0 || b > a) { pick = b; }
+                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_PARAM && ctx.ir_values[b].op != IR_CONST && !ctx.ir_values[b].fused && (pick < 0 || now.asm_hint_rule == 2 || b > a) { pick = b; }
             }
             if pick >= 0 && ctx.ir_values[pick].hint < 0 { ctx.ir_values[pick].hint = x.hint; }
         }
@@ -375,6 +375,13 @@ fn select_binary(i: i64) {
             x86(mnemonic, str(x86_register(d, width), ", ", x86_register(ra, width), ", ", arithmetic_immediate(right, width)));
             wrote(d, width); define(i, d); return;
         }
+        // ^ of the sign bit of an 8-, 16- or 32-bit value is + of it, which
+        // lea writes into another register.
+        if x.op == IR_XOR && x.bits <= 32 && right.constant & width_mask(x.bits) == ((1 as u64) << (x.bits - 1)) && (!dies(a, i) || hint_writable(i, ra, -1) >= 0) {
+            let d = if hint_writable(i, ra, -1) >= 0 { hint_writable(i, ra, -1) } else { free_register(i) };
+            lea(d, width, ra, -1, 1, displacement(right.constant, x.bits, width));
+            define(i, d); return;
+        }
         let d = in_place(a, ra, i, width);
         let before = ctx.asm_bits[d];
         x86(mnemonic, str(x86_register(d, width), ", ", if logic { immediate(right, width) } else { arithmetic_immediate(right, width) }));
@@ -550,6 +557,14 @@ fn select_convert(i: i64) {
     let ra = source.home;
     let to = if x.bits == 64 { 64 } else { 32 };
     if x.bits <= source.bits || (!source.signed && zero_above(ra, source.bits)) || (source.signed && sign_above(ra, source.bits, to)) { define(i, ra); return; }
+    // Another conversion of a, read at i or later, whose register holds a
+    // extended so.
+    var j = now.asm_first;
+    while j < i {
+        let y = ctx.ir_values[j];
+        if y.op == IR_CONVERT && y.a.past == x.a.past && y.home >= 0 && y.last_use >= i && ((!source.signed && zero_above(y.home, source.bits)) || (source.signed && sign_above(y.home, source.bits, to))) { define(i, y.home); return; }
+        j++;
+    }
     var target = if dies(a, i) && extensible(a, i) { ra } else { free_register(i) };
     if target == ra && x.hint >= 0 && x.hint != ra && register_free(x.hint, i) { target = x.hint; }
     define(i, extend(i, ra, target, source.bits, source.signed, to));
@@ -709,16 +724,16 @@ fn assemble_program(directory: const u8[:]) {
         // register, each tried in a dry run that counts the instructions:
         // the fewest wins, the first of those alike.
         var best = -1; var fewest = 0;
-        for strategy in 4 {
+        for strategy in 6 {
             let ret = scheduled(simple_first, simplified, strategy & 1 != 0);
-            now.asm_dry = true; now.asm_count = 0; now.asm_later_hint = strategy >= 2;
+            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = strategy >> 1;
             let fits = assemble_function(id, now.opt_first, ret);
             now.asm_dry = false;
             if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
         }
         if best < 0 { continue; }
         let ret = scheduled(simple_first, simplified, best & 1 != 0);
-        now.asm_later_hint = best >= 2;
+        now.asm_hint_rule = best >> 1;
         let start = ctx.asm_text.len;
         let fits = assemble_function(id, now.opt_first, ret);
         if !fits { continue; }

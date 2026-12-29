@@ -141,6 +141,10 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
     if q.op == IR_CONST {
         let c = q.constant;
         if c == 0 && (op == IR_ADD || op == IR_SUB || op == IR_OR || op == IR_XOR) { return a; }
+        // (z op c1) op c2 is z op (c1 op c2), for + ^ & |.
+        if (op == IR_ADD || op == IR_XOR || op == IR_AND || op == IR_OR) && p.op == op && p.bits == bits && p.signed == signed && ctx.ir_values[the_value(p.b)].op == IR_CONST {
+            return operation(op, bits, signed, the_value(p.a), some_value(constant(bits, signed, folded(op, bits, signed, ctx.ir_values[the_value(p.b)].constant, c))));
+        }
         if c == 0 && (op == IR_MUL || op == IR_AND) { return b; }
         // x - c as x + -c, which an immediate holds more often.
         if op == IR_SUB { return operation(IR_ADD, bits, signed, a, some_value(constant(bits, signed, 0 - c))); }
@@ -221,6 +225,42 @@ recursive fn gather(v: ValueId, count: u64, fam: i64, root: bool, mark: i64) {
         i++;
     }
     ctx.ir_terms.push(IrTerm { value: n, count: k });
+}
+// x * y + c * x as x * (y + c), among the terms after `mark` (x * y counted
+// once), where y + c is a value already there, so that the sum costs no
+// instruction: vars' x * x - x, x = a + 1, is x * a.
+fn factored(bits: i64, signed: bool, mark: i64) {
+    var i = mark;
+    while i < ctx.ir_terms.len {
+        let p = ctx.ir_values[ctx.ir_terms[i].value];
+        if ctx.ir_terms[i].count == 1 && p.op == IR_MUL && ctx.ir_values[the_value(p.b)].op != IR_CONST {
+            var j = mark;
+            while j < ctx.ir_terms.len {
+                let t = ctx.ir_terms[j];
+                if j != i && t.count != 0 && (t.value == the_value(p.a) || t.value == the_value(p.b)) {
+                    let other = if t.value == the_value(p.a) { the_value(p.b) } else { the_value(p.a) };
+                    let before = ctx.ir_values.len;
+                    let sum = operation(IR_ADD, bits, signed, other, some_value(constant(bits, signed, t.count)));
+                    if sum < before && ctx.ir_values[sum].op != IR_CONST {
+                        ctx.ir_terms[i].value = operation(IR_MUL, bits, signed, t.value, some_value(sum));
+                        ctx.ir_terms[j].count = 0;
+                        break;
+                    }
+                }
+                j++;
+            }
+        }
+        i++;
+    }
+}
+// Whether a term counted k times (k reduced to the width) is better
+// subtracted, counted -k times: where -k is smaller and a product by it
+// costs less than imul (1, a power of two, 3, 5, 9), as a subtraction or a
+// shift or a lea; a product by any other is imul either way.
+fn subtracted(k: u64, bits: i64) -> bool {
+    let n = wrapped(0 - k, bits, false);
+    let cheap = n == 3 || n == 5 || n == 9 || (n != 0 && n & (n - 1) == 0);
+    return n < k && cheap;
 }
 // The term after `mark` still to combine, of the kind (1 added, 2
 // subtracted) that is ready soonest, the first of those ready alike; -1 for
@@ -377,9 +417,34 @@ recursive fn chain(v: ValueId) -> ValueId {
         else if fam == IR_ADD {
             // A coefficient, reduced to the width: 0 drops the term.
             ctx.ir_terms[i].count = wrapped(t.count, bits, false);
-            if ctx.ir_terms[i].count != 0 && wrapped(0 - ctx.ir_terms[i].count, bits, false) >= ctx.ir_terms[i].count { added++; }
+            if ctx.ir_terms[i].count != 0 && !subtracted(ctx.ir_terms[i].count, bits) { added++; }
         } else { ctx.ir_terms[i].count = 1; }
         i++;
+    }
+    if fam == IR_ADD {
+        factored(bits, signed, mark);
+        // A term z + c counted k times is z counted k times and k * c.
+        added = 0;
+        i = mark;
+        while i < ctx.ir_terms.len {
+            let k = ctx.ir_terms[i].count;
+            let y = ctx.ir_values[ctx.ir_terms[i].value];
+            if k != 0 && y.op == IR_ADD && y.bits == bits && y.signed == signed && ctx.ir_values[the_value(y.b)].op == IR_CONST {
+                total = wrapped(total + k * ctx.ir_values[the_value(y.b)].constant, bits, signed);
+                ctx.ir_terms[i].value = the_value(y.a);
+                var j = mark;
+                while j < i {
+                    if ctx.ir_terms[j].count != 0 && ctx.ir_terms[j].value == ctx.ir_terms[i].value { ctx.ir_terms[j].count = wrapped(ctx.ir_terms[j].count + k, bits, false); ctx.ir_terms[i].count = 0; break; }
+                    j++;
+                }
+            }
+            i++;
+        }
+        i = mark;
+        while i < ctx.ir_terms.len {
+            if ctx.ir_terms[i].count != 0 && !subtracted(ctx.ir_terms[i].count, bits) { added++; }
+            i++;
+        }
     }
     // A coefficient whose negation is the smaller is subtracted, as the
     // product by its negation; but with nothing to subtract it from, the
@@ -389,7 +454,7 @@ recursive fn chain(v: ValueId) -> ValueId {
         while i < ctx.ir_terms.len {
             let k = ctx.ir_terms[i].count;
             if k != 0 {
-                var negative = wrapped(0 - k, bits, false) < k;
+                var negative = subtracted(k, bits);
                 if negative && added == 0 && total == 0 && wrapped(0 - k, bits, false) != 1 { negative = false; added++; }
                 let magnitude = if negative { wrapped(0 - k, bits, false) } else { k };
                 if magnitude != 1 { ctx.ir_terms[i].value = operation(IR_MUL, bits, signed, ctx.ir_terms[i].value, some_value(constant(bits, signed, magnitude))); }
