@@ -11,13 +11,14 @@
 // edge where it can be and past it; a mask a right shift makes redundant;
 // (z + c) << k as (z << k) + (c << k); a signed 8- or 16-bit value shifted
 // right for a conversion to 64 bits, extended to 64 first; one value that
-// several readers extend, extended once. main runs each over every 8-bit
+// several readers extend, extended once; -(a * b + a) as a * ~b; 7b in a
+// sum as 8b - b. main runs each over every 8-bit
 // argument, the 16-bit ones over every value, the rest over random
 // arguments, and prints a checksum of each group.
 // asm: coef_u32 coef_i64 coef_neg sub_two nest_add nest_xor nest_and nest_or
 // asm: fac_vars fac_plus fac_minus fac_none sign_u8 sign_i16 sign_u32 sign_keep
 // asm: conv_reuse conv_two shl_shr_u8 shl_shr_i16 low_byte low_edge low_past
-// asm: low_add kept_u32 kept_u8 shl_add wide_i8 wide_i16 once_i8 mix
+// asm: low_add kept_u32 kept_u8 shl_add wide_i8 wide_i16 once_i8 neg_fac sum7 shared mix
 
 // Coefficients: 2654435761 is -1640531535 at 32 bits, which imul takes
 // either way; -1 and -4 are cheaper subtracted.
@@ -63,6 +64,11 @@ fn shl_add(a: i32, b: i32) -> i32 { return (a * b + 3) << 2; }
 // Shifted right for a conversion to 64 bits.
 fn wide_i8(a: i8, b: i8) -> i64 { let s = (a + b) >> 2; return s; }
 fn wide_i16(a: i16) -> u64 { let s = (a * 3) >> 5; return s as! u64; }
+// -(a * b + a) is a * ~b; 7b beside another term is 8b - b; a term read
+// elsewhere keeps its constant.
+fn neg_fac(a: i32, b: i32) -> i32 { return -(a * b + a); }
+fn sum7(a: u64, b: u64) -> u64 { return a * 17 + b * 7; }
+fn shared(a: u16) -> u16 { let t = a + 1; let u = t * t; return (u ^ t) - t; }
 // Extended once for several readers.
 fn once_i8(a: i8) -> i64 { let b = a ^ 0x55; let x: i64 = b; let y: i64 = b >> 1; let z: i64 = b >> 3; return x + y - z; }
 
@@ -86,7 +92,7 @@ fn main() {
     for i in 0..65536 {
         h16 = mix(h16, nest_add(i as! u16)); h16 = mix(h16, sign_i16(i as! i16) as! u64); h16 = mix(h16, conv_two(i as! u16));
         h16 = mix(h16, fac_minus(i as! i16, (i * 31) as! i16) as! u64); h16 = mix(h16, shl_shr_i16(i as! i16, (i >> 4) as! i16) as! u64);
-        h16 = mix(h16, wide_i16(i as! i16));
+        h16 = mix(h16, wide_i16(i as! i16)); h16 = mix(h16, shared(i as! u16));
     }
     for k in 0..20000 {
         let r = next_random(); let q = next_random(); let s = next_random();
@@ -96,6 +102,7 @@ fn main() {
         h = mix(h, sign_u32(r as! u32)); h = mix(h, sign_keep(r as! i32) as! u64); h = mix(h, conv_reuse(r as! i64));
         h = mix(h, low_byte(r)); h = mix(h, low_edge(r)); h = mix(h, low_past(r)); h = mix(h, low_add(r, q));
         h = mix(h, kept_u32(r as! u32)); h = mix(h, shl_add(r as! i32, q as! i32) as! u64);
+        h = mix(h, neg_fac(r as! i32, q as! i32) as! u64); h = mix(h, sum7(r, q));
     }
     print("8-bit ", h8, " 16-bit ", h16, " wide ", h);
 }

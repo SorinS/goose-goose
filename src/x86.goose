@@ -752,16 +752,16 @@ fn assemble_program(directory: const u8[:]) {
         // once, each tried in a dry run that counts the instructions: the
         // fewest wins, the first of those alike.
         var best = -1; var fewest = 0;
-        for strategy in 12 {
-            let ret = scheduled(simple_first, simplified, strategy & 1 != 0);
-            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy >> 1) % 3; now.asm_extend_once = strategy >= 6;
+        for strategy in 18 {
+            let ret = scheduled(simple_first, simplified, strategy % 3);
+            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = strategy >= 9;
             let fits = assemble_function(id, now.opt_first, ret);
             now.asm_dry = false;
             if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
         }
         if best < 0 { continue; }
-        let ret = scheduled(simple_first, simplified, best & 1 != 0);
-        now.asm_hint_rule = (best >> 1) % 3; now.asm_extend_once = best >= 6;
+        let ret = scheduled(simple_first, simplified, best % 3);
+        now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = best >= 9;
         let start = ctx.asm_text.len;
         let fits = assemble_function(id, now.opt_first, ret);
         if !fits { continue; }
