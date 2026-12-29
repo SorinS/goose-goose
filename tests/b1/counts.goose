@@ -16,9 +16,9 @@ fn mask_up(a: u32, n: u8) -> u32 { let z = (a as! u8) << n; let y = (a as! u16) 
 fn neg_after(a: u32, n: u32) -> u32 { return (a >> n) + ((a as i64) << (64 - n)) as! u32; }
 fn neg_masked(a: i8, n: u8) -> i8 { return (a >> n) ^ (a << (8 - n)); }
 fn neg_wide(a: u64, n: i32) -> u64 { return (a >> n) - (a << (0 - n)) + (a << (128 - n)); }
-// The fourth argument, in cl as it arrives, kept there while it serves as
-// the count: masked for an 8-bit shift and then read whole, negated at its
-// last read and before it, shifted itself, and n + 1 beside n.
+// The fourth argument, which arrives in cl: masked for an 8-bit shift and
+// then read whole, negated at its last read and before it, shifted
+// itself, and n + 1 and n + 2 beside n.
 fn rcx_masked(a: u32, b: u8, c: u32, n: u32) -> u32 { return (b << n) ^ (a >> n) ^ (c << n) ^ n; }
 fn rcx_negated(a: u64, b: u64, c: u64, n: u32) -> u64 { return (a >> n) ^ (b << (64 - n)) ^ (c >> n); }
 fn rcx_shifted(a: u32, b: u32, c: u32, n: u32) -> u32 { return (n << a) + (b >> n) + (n << c); }
