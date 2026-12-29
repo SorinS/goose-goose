@@ -203,7 +203,7 @@ fn converted(v: CValue, target: TypeId) -> CValue {
 fn c_render(out: CValue, v: CValue) {
     let a = c_decay(v); let t = ctx.types[a.ty]; let dst = c_reference(out);
     if t.kind == T_INTEGER { emit(str("  ", if t.flags & INT_UNSIGNED != 0 { "gg_unsigned" } else { "gg_integer" }, "(", dst, ", ", a.code, ");\n")); }
-    else if t.kind == T_FLOAT { emit(str("  gg_float(", dst, ", ", a.code, ");\n")); }
+    else if t.kind == T_FLOAT { emit(str("  gg_float", if t.bytes == 4 { "32" } else { "" }, "(", dst, ", ", a.code, ");\n")); }
     else if t.kind == T_BOOL { emit(str("  gg_bool(", dst, ", ", a.code, ");\n")); }
     else if element_type(a.ty) == some_type(byte_type()) { emit(str("  gg_text(", dst, ", ", c_view(a), ");\n")); }
     else { emit(str("  gg_render_", a.ty, "(", dst, ",", a.code, ");\n")); }

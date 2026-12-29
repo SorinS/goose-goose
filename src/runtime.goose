@@ -100,7 +100,56 @@ fn runtime_source() -> const u8[:] {
     static void gg_text(gg_reference out, gg_slice v) { gg_append(out,v.data,v.len,1); }
     static void gg_integer(gg_reference out,int64_t n) { char b[32]; int k=snprintf(b,sizeof b,"%lld",(long long)n);gg_append(out,b,k,1); }
     static void gg_unsigned(gg_reference out,uint64_t n) { char b[32]; int k=snprintf(b,sizeof b,"%llu",(unsigned long long)n);gg_append(out,b,k,1); }
-    static void gg_float(gg_reference out,double n) { char b[64];int k=snprintf(b,sizeof b,"%.15g",n);if(strtod(b,NULL)!=n)k=snprintf(b,sizeof b,"%.17g",n);gg_append(out,b,k,1); }
+    /* A float as goose prints it: the fewest significant digits that read
+       back as the value (an f32's as an f32), the nearest such, laid out as
+       %g lays them out at a precision of 15, or of their count where that
+       is more: in exponent form below 1e-4 or from that power of ten up,
+       else with a point, a whole number ending in ".0"; and nan, inf and
+       -inf. Of p digits the correctly rounded ones are the nearest; where
+       they do not read back (just above or below a power of two, where the
+       gaps to the neighbours differ), the next p digits on the other side
+       may. The digits are d[0..c), d[0].d[1]... times 10^x. */
+    static int gg_float_reads(const char *d,int c,int x,double n,int single) {
+        char s[48];int k=0,i;double v;
+        s[k++]=d[0];s[k++]='.';for(i=1;i<c;i++)s[k++]=d[i];
+        k+=snprintf(s+k,sizeof s-(size_t)k,"e%d",x);v=strtod(s,NULL);
+        return single?(float)v==(float)n:v==n;
+    }
+    static void gg_float_step(char *d,int c,int *x,int up) {
+        int i=c-1;
+        if(up){while(i>=0&&d[i]=='9'){d[i]='0';i--;}if(i>=0)d[i]++;else{d[0]='1';for(i=1;i<c;i++)d[i]='0';++*x;}}
+        else{while(i>=0&&d[i]=='0'){d[i]='9';i--;}if(i>=0)d[i]--;if(d[0]=='0'){for(i=0;i<c;i++)d[i]='9';--*x;}}
+    }
+    static void gg_float_digits(gg_reference out,double n,int single) {
+        char e[64],d[24],b[64];int p,c=0,x=0,i,k=0;char *m;double a;
+        if(n!=n){gg_append(out,"nan",3,1);return;}
+        if(isinf(n)){if(n>0)gg_append(out,"inf",3,1);else gg_append(out,"-inf",4,1);return;}
+        if(n==0){if(signbit(n))gg_append(out,"-0.0",4,1);else gg_append(out,"0.0",3,1);return;}
+        if(n<0)b[k++]='-';
+        a=fabs(n);
+        for(p=1;p<=17;p++){
+            snprintf(e,sizeof e,"%.*e",p-1,a);
+            c=0;for(m=e;*m&&*m!='e';m++)if(*m!='.')d[c++]=*m;
+            x=atoi(m+1);
+            if(gg_float_reads(d,c,x,a,single))break;
+            gg_float_step(d,c,&x,strtod(e,NULL)<a);
+            if(gg_float_reads(d,c,x,a,single))break;
+        }
+        while(c>1&&d[c-1]=='0')c--;
+        if(x<-4||x>=(c>15?c:15)){
+            b[k++]=d[0];if(c>1)b[k++]='.';for(i=1;i<c;i++)b[k++]=d[i];
+            b[k++]='e';b[k++]=x<0?'-':'+';if(x<0)x=-x;
+            if(x>=100)b[k++]=(char)('0'+x/100);b[k++]=(char)('0'+x/10%10);b[k++]=(char)('0'+x%10);
+        } else if(x<0){
+            b[k++]='0';b[k++]='.';for(i=-1;i>x;i--)b[k++]='0';for(i=0;i<c;i++)b[k++]=d[i];
+        } else {
+            for(i=0;i<c||i<=x;i++){if(i==x+1)b[k++]='.';b[k++]=i<c?d[i]:'0';}
+            if(c<=x+1){b[k++]='.';b[k++]='0';}
+        }
+        gg_append(out,b,k,1);
+    }
+    static void gg_float(gg_reference out,double n) { gg_float_digits(out,n,0); }
+    static void gg_float32(gg_reference out,float n) { gg_float_digits(out,n,1); }
     static void gg_bool(gg_reference out,uint8_t n) { gg_append(out,n?"true":"false",n?4:5,1); }
     static void gg_write(FILE *file,gg_slice text) { if(text.len && fwrite(text.data,1,(size_t)text.len,file)!=(size_t)text.len)gg_fail("write failed"); }
     static char *gg_cstring(gg_slice path) {

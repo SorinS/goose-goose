@@ -38,7 +38,7 @@ fn c_format_helpers() {
         emit("}\n");
         emit(str("static void gg_render_", id, "(gg_reference out, ", c_type(id), " value) {\n"));
         if t.kind == T_INTEGER { emit(str(if t.flags & INT_UNSIGNED != 0 { "gg_unsigned" } else { "gg_integer" }, "(out,value);\n")); }
-        else if t.kind == T_FLOAT { emit("gg_float(out,value);\n"); }
+        else if t.kind == T_FLOAT { emit(if t.bytes == 4 { "gg_float32(out,value);\n" } else { "gg_float(out,value);\n" }); }
         else if t.kind == T_BOOL { emit("gg_bool(out,value);\n"); }
         else if t.kind == T_REFERENCE {
             emit(str("gg_render_", element, "(out,", if ctx.types[element].size_class == 2 { "*value.header" } else { "*value" }, ");\n"));
