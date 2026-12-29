@@ -60,11 +60,16 @@
 //     timings and within 5% to 10% at most (before rechecks), and the
 //     assembly's ratios fall into two groups, within 4% and beyond 8%, with
 //     the same verdicts in every run.
-//   - Whole programs, reported apart and not gated: each program built from
-//     goose-goose's C alone and from its C with the assembly, run -wholeruns
+//   - Whole programs: each program built from goose-goose's C alone and
+//     from its C with the assembly as the backend ships it, run -wholeruns
 //     times each, alternately, the median wall time of each. Here the C
 //     compiler can inline a small function into its caller and assembly
-//     cannot; the per-function numbers do not show that.
+//     cannot; the per-function numbers do not show that. Since B2.4 the
+//     backend ships a function only where no caller in C would inline it
+//     (the callers rule), and the functions timed one by one are built with
+//     --leaves, every function the backend takes; the programs -wholegate
+//     names (chacha20, fnv and mix) are gated: one that runs longer with the
+//     assembly than from its C alone by more than -wholenoise (3%) fails.
 //
 // Usage, from the repository's root (`make bench`):
 //
@@ -117,6 +122,8 @@ var (
 	noise      = flag.Float64("noise", 0.05, "the gate's threshold: how much slower than its C a function may time, as a fraction")
 	recheck    = flag.Int("recheck", 3, "the failures are timed again with this many times the runs")
 	wholeRuns  = flag.Int("wholeruns", 7, "the runs of each whole program, each way")
+	wholeGate  = flag.String("wholegate", "chacha20,fnv,mix", "the programs whose whole run the gate holds to their C-only run (B2.4), comma-separated names")
+	wholeNoise = flag.Float64("wholenoise", 0.03, "the whole-program gate's threshold: how much longer than its C-only build a program may run, as a fraction")
 	cpu        = flag.Int("cpu", -1, "the CPU to pin timed runs to (Linux, with taskset); -1 for none")
 	reportOnly = flag.Bool("report-only", false, "report, and exit 0 whatever the gate says")
 	workFlag   = flag.String("work", "build/bench", "the work directory")
@@ -810,6 +817,7 @@ type programBench struct {
 	cOnlyMs   float64
 	hybridMs  float64
 	outputsOK bool
+	shipped   int // the functions in assembly as the backend ships them (B2.4: the callers rule), in the C-and-assembly build
 	exit      int // the exit status the program's `// exit:` line names (a panic), 0 without one
 }
 
@@ -849,7 +857,11 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err := build(*gg, "-o", cFile, program); err != nil {
 		return nil, err
 	}
-	if err := build(*gg, append(append([]string{"-o", hFile, "-s", sDir}, strings.Fields(*ggFlags)...), program)...); err != nil {
+	// The functions timed one by one: every function the backend takes,
+	// with --leaves (B2.4), also those the callers rule keeps in C (a caller
+	// in C would inline them), whose code is the backend's all the same; the
+	// whole program as the backend ships it, below.
+	if err := build(*gg, append(append(append([]string{"-o", hFile, "-s", sDir}, strings.Fields(*ggFlags)...), "--leaves"), program)...); err != nil {
 		return nil, err
 	}
 	files, err := filepath.Glob(filepath.Join(sDir, "*.asm"))
@@ -1012,12 +1024,37 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		}
 		pb.timingExes = append(pb.timingExes, exe)
 	}
-	// The whole programs.
+	// The whole programs: the C alone, and the C with the assembly as the
+	// backend ships it (without --leaves).
 	pb.cOnlyExe, pb.hybridExe = filepath.Join(dir, "c-only"), filepath.Join(dir, "c-and-asm")
 	if err := build(*cc, append(append(cflags(), "-o", pb.cOnlyExe, cFile), libraries()...)...); err != nil {
 		return nil, err
 	}
-	whole := append(append(cflags(), "-o", pb.hybridExe, hFile), objects...)
+	wFile, wDir := filepath.Join(dir, "w.c"), filepath.Join(dir, "w")
+	if err := os.MkdirAll(wDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := build(*gg, append(append([]string{"-o", wFile, "-s", wDir}, strings.Fields(*ggFlags)...), program)...); err != nil {
+		return nil, err
+	}
+	wFiles, err := filepath.Glob(filepath.Join(wDir, "*.asm"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(wFiles)
+	if err := applyOverrides(wFiles); err != nil {
+		return nil, err
+	}
+	var wObjects []string
+	for _, f := range wFiles {
+		o := strings.TrimSuffix(f, ".asm") + ".o"
+		if err := build(*assembler, append(append([]string{}, assemblerFlags()...), "-o", o, f)...); err != nil {
+			return nil, err
+		}
+		wObjects = append(wObjects, o)
+	}
+	pb.shipped = len(wFiles)
+	whole := append(append(cflags(), "-o", pb.hybridExe, wFile), wObjects...)
 	if err := build(*cc, append(linkFlags(whole), libraries()...)...); err != nil {
 		return nil, err
 	}
@@ -1314,7 +1351,7 @@ func main() {
 		}
 		benches = append(benches, pb)
 		all = append(all, pb.functions...)
-		fmt.Printf("  %-10s %3d functions timed; whole program %.1f ms in C, %.1f ms with assembly\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs)
+		fmt.Printf("  %-10s %3d functions timed; whole program %.1f ms in C, %.1f ms with assembly (%d functions shipped in assembly)\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs, pb.shipped)
 	}
 	if *codeOnly {
 		listOnly(work, all, code.String())
@@ -1422,12 +1459,28 @@ func main() {
 	// The summary by instruction counts, and the whole programs.
 	fmt.Printf("\n%s\n", instructionSummary(all))
 	var ptsv strings.Builder
-	ptsv.WriteString("program\tfunctions\tc_only_ms\tc_and_asm_ms\tratio\n")
-	fmt.Printf("\nwhole programs (not gated): median wall time of %d runs each, alternating\n", *wholeRuns)
-	fmt.Printf("  %-10s %9s %10s %12s %8s\n", "program", "functions", "C only ms", "C + asm ms", "asm/C")
+	ptsv.WriteString("program\tfunctions\tshipped\tc_only_ms\tc_and_asm_ms\tratio\tgated\tverdict\n")
+	gated := map[string]bool{}
+	for _, g := range strings.Split(*wholeGate, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			gated[g] = true
+		}
+	}
+	wholeFailed := 0
+	fmt.Printf("\nwhole programs: median wall time of %d runs each, alternating; the gate holds %s to their C-only run within %.1f%%\n", *wholeRuns, *wholeGate, *wholeNoise*100)
+	fmt.Printf("  %-12s %9s %8s %10s %12s %8s  %s\n", "program", "functions", "shipped", "C only ms", "C + asm ms", "asm/C", "verdict")
 	for _, pb := range benches {
-		fmt.Printf("  %-10s %9d %10.1f %12.1f %8s\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs, percent(pb.hybridMs/pb.cOnlyMs))
-		fmt.Fprintf(&ptsv, "%s\t%d\t%.2f\t%.2f\t%.4f\n", pb.name, len(pb.functions), pb.cOnlyMs, pb.hybridMs, pb.hybridMs/pb.cOnlyMs)
+		r := pb.hybridMs / pb.cOnlyMs
+		verdict := "(not gated)"
+		if gated[pb.name] {
+			verdict = "ok"
+			if r > 1+*wholeNoise {
+				verdict = "SLOWER"
+				wholeFailed++
+			}
+		}
+		fmt.Printf("  %-12s %9d %8d %10.1f %12.1f %8s  %s\n", pb.name, len(pb.functions), pb.shipped, pb.cOnlyMs, pb.hybridMs, percent(r), verdict)
+		fmt.Fprintf(&ptsv, "%s\t%d\t%d\t%.2f\t%.2f\t%.4f\t%v\t%s\n", pb.name, len(pb.functions), pb.shipped, pb.cOnlyMs, pb.hybridMs, r, gated[pb.name], verdict)
 	}
 	// Each function's medians in each layout, for the rules' comparison.
 	var ltsv strings.Builder
@@ -1451,6 +1504,8 @@ func main() {
 	}
 	fmt.Printf("results: %s/%s-{functions.tsv,programs.tsv,layouts.tsv,code.txt}\n", work, *tag)
 	fmt.Printf("gate: %d of %d functions slower than their C beyond %.1f%% (after rechecks), %d faster, %d within\n", failed, len(all), *noise*100, faster, same)
+	fmt.Printf("whole-program gate: %d of the gated programs slower than their C-only build beyond %.1f%%\n", wholeFailed, *wholeNoise*100)
+	failed += wholeFailed
 	if failed > 0 && !*reportOnly {
 		fmt.Println("bench: FAIL")
 		os.Exit(1)

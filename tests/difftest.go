@@ -425,7 +425,10 @@ func parseAddress(o string, saved map[string]bool) error {
 		t = strings.TrimPrefix(strings.TrimPrefix(t, "+"), "-")
 		reg, factor, scaled := strings.Cut(t, "*")
 		if bits, ok := registerBits[reg]; ok {
-			if negative || bits != 64 || !(callerSaved[reg] || saved[reg]) {
+			// rsp as the base (B2.4): an area of the function's frame (a
+			// local array, a struct result's buffer).
+			frame := reg == "rsp" && !scaled && base == ""
+			if negative || bits != 64 || !(callerSaved[reg] || saved[reg] || frame) {
 				return fmt.Errorf("%s: %s is not a 64-bit register the caller saves or the function pushes, added", o, reg)
 			}
 			n := 1
@@ -744,8 +747,14 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 	for _, r := range pushed {
 		saved[r] = true
 	}
+	// A tail call (B2.4), `jmp` to a name an extern line declares, leaves as
+	// a ret does: after the pops.
+	tail := func(line string) bool {
+		rest, ok := strings.CutPrefix(line, "jmp ")
+		return ok && externs[rest]
+	}
 	for k, line := range body {
-		if line != "ret" {
+		if line != "ret" && !tail(line) {
 			continue
 		}
 		for j := range pushed {
@@ -768,6 +777,13 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 			return "", nil, fmt.Errorf("%s: %q: bad mnemonic", path, line)
 		}
 			// A call: of a name the file declares extern, or of its own.
+		if mnemonic == "jmp" && externs[rest] {
+			if !allowedForms["jmp\tlabel"] {
+				return "", nil, fmt.Errorf("%s: %q: the form (jmp label) is not allowed", path, line)
+			}
+			forms = append(forms, "jmp label")
+			continue
+		}
 		if mnemonic == "call" {
 			if !externs[rest] {
 				return "", nil, fmt.Errorf("%s: %q: a call of a name no extern line declares", path, line)
@@ -794,13 +810,21 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 		if rest != "" {
 			for _, o := range strings.Split(rest, ",") {
 				o = strings.TrimSpace(o)
-				if m := stackSlotPattern.FindStringSubmatch(o); m != nil {
-					if m[2] != "" {
-						n, err := strconv.ParseUint(m[2], 10, 64)
-						if err != nil || n%8 != 0 || n >= 1<<31 {
-							return "", nil, fmt.Errorf("%s: %q: a stack slot at a multiple of 8", path, line)
-						}
+				// [rsp] and [rsp+n] read or written by mov are a stack slot;
+				// elsewhere (lea, an operation on memory: B2.4's frame areas)
+				// an address like an element's, from rsp.
+				movs := mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd"
+				slotAt := func(m []string) bool {
+					if m[1] == "byte" || m[1] == "word" {
+						return false
 					}
+					if m[2] == "" {
+						return true
+					}
+					n, err := strconv.ParseUint(m[2], 10, 64)
+					return err == nil && n%8 == 0 && n < 1<<31
+				}
+				if m := stackSlotPattern.FindStringSubmatch(o); m != nil && movs && slotAt(m) {
 					bits := map[string]int{"": 0, "byte": 8, "word": 16, "dword": 32, "qword": 64}[m[1]]
 					ops = append(ops, operand{text: o, mem: true, slot: true, bits: bits})
 					continue
@@ -842,6 +866,19 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 			}
 		}
 		att, kinds, err := attForm(mnemonic, ops)
+		if err != nil {
+			// [rsp+n] that no stack slot's form takes (a byte or word
+			// register stored, B2.4): an element of a frame area.
+			retried := false
+			for k := range ops {
+				if ops[k].slot {
+					ops[k].slot, ops[k].heap, retried = false, true, true
+				}
+			}
+			if retried {
+				att, kinds, err = attForm(mnemonic, ops)
+			}
+		}
 		if err != nil {
 			return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
 		}
@@ -1186,7 +1223,7 @@ func abiCheckFunction(sig signature) string {
 		if k < len(sig.goose) {
 			goose = sig.goose[k]
 		}
-		kind, bytes, _ := memoryKind(goose)
+		kind, bytes, inMemory := memoryKind(goose)
 		switch kind {
 		case "ref":
 			setup = append(setup, fmt.Sprintf("void *m%d = fill(%d, %d);", k, buffers, bytes))
@@ -1205,12 +1242,19 @@ func abiCheckFunction(sig signature) string {
 			show = append(show, fmt.Sprintf(", n%d", k))
 			buffers++
 		case "struct":
-			setup = append(setup, fmt.Sprintf("uint64_t w%d[2] = {next(), next()}; %s s%d; memcpy(&s%d, w%d, %d);", k, sig.params[k], k, k, k, bytes))
-			parts := []string{fmt.Sprintf("w%d[0]", k)}
-			if bytes > 8 {
-				parts = append(parts, fmt.Sprintf("w%d[1]", k))
+			// Its eightbytes: in registers (SysV's INTEGER class), or on
+			// the stack whatever registers are left (the MEMORY class, B2.4).
+			words := (bytes + 7) / 8
+			setup = append(setup, fmt.Sprintf("uint64_t w%d[4] = {next(), next(), next(), next()}; %s s%d; memcpy(&s%d, w%d, %d);", k, sig.params[k], k, k, k, bytes))
+			var parts []string
+			for w := 0; w < words; w++ {
+				parts = append(parts, fmt.Sprintf("w%d[%d]", k, w))
 			}
-			place(parts)
+			if inMemory {
+				stack = append(stack, parts...)
+			} else {
+				place(parts)
+			}
 			typed = append(typed, fmt.Sprintf("s%d", k))
 			format = append(format, "{%#llx}")
 			show = append(show, fmt.Sprintf(", (unsigned long long)w%d[0]", k))
