@@ -168,10 +168,14 @@ fn extensible(v: ValueId, i: i64) -> bool {
 // the function, which then stays in C.
 fn free_register(i: i64) -> i64 {
     let hint = ctx.ir_values[i].hint;
-    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { return hint; }
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { now.flow_used |= 1 << hint; return hint; }
     for r in [RDX, RSI, RDI, R8, R9, R10, R11, RCX, RAX] {
         if r == RCX && now.asm_cl { continue; }
-        if register_free(r, i) { return r; }
+        if register_free(r, i) { now.flow_used |= 1 << r; return r; }
+    }
+    // A function with control flow may push and use those the callee saves.
+    if now.flow_mode {
+        for r in [RBX, R12, R13, R14, R15] { if register_free(r, i) { now.flow_used |= 1 << r; return r; } }
     }
     now.asm_failed = true;
     return RAX;
@@ -220,6 +224,8 @@ fn hints(first: i64, last: i64, parameters: i64) {
 // nasm writes with a sign-extended 32-bit field where n fits one and with
 // the 64-bit field (movabsq) where it does not.
 fn load_constant(value: u64, r: i64) {
+    // A function with control flow zeroes with xor where no flags are live.
+    if value == 0 && now.flow_mode && !now.flags_live { x86("xor", str(x86_register(r, 32), ", ", x86_register(r, 32))); set_bits(r, value_bits(0, 32)); return; }
     if value <= 4294967295 { x86("mov", str(x86_register(r, 32), ", ", value)); set_bits(r, value_bits(value, 32)); }
     else { x86("mov", str(x86_register(r, 64), ", ", value as! i64)); set_bits(r, value_bits(value, 64)); }
 }
@@ -353,7 +359,7 @@ fn logic_bits(op: i64, p: RegisterBits, q: RegisterBits, width: i64) -> Register
     return RegisterBits { zero_from: zero, zero32_from: z32, sign32_from: s32, sign64_from: if width == 64 { s64 } else { 64 } };
 }
 // The result of instruction i is in register d.
-fn define(i: i64, d: i64) { ctx.ir_values[i].home = d; }
+fn define(i: i64, d: i64) { ctx.ir_values[i].home = d; now.flow_used |= 1 << d; }
 
 // + - * & | ^: `op d, b` with d a's register or a copy of a, b an
 // immediate where it fits. d never takes b's register while b is read. A
@@ -830,7 +836,13 @@ fn assemble_program(directory: const u8[:]) {
         let id = i as SpecId;
         let first = ctx.ir_values.len;
         let returned = lower_function(id);
-        if returned.past == 0 { continue; }
+        if returned.past == 0 {
+            // B2.1: a function with control flow, or booleans, or anything
+            // else flow.goose takes.
+            let taken = flow_assemble(id, save_text(str(directory, separator, "gg_function_", id, ".asm")));
+            if taken { ctx.specializations[id].assembly = true; }
+            continue;
+        }
         let simplified = optimize_function(first, the_value(returned));
         let simple_first = now.opt_first;
         // The orders of operands, the operand that takes its value's
@@ -841,7 +853,7 @@ fn assemble_program(directory: const u8[:]) {
         var best = -1; var fewest = 0;
         for strategy in 36 {
             let ret = scheduled(simple_first, simplified, strategy % 3);
-            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy < 18;
+            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
             let fits = assemble_function(id, now.opt_first, ret);
             now.asm_dry = false;
             if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
@@ -855,4 +867,697 @@ fn assemble_program(directory: const u8[:]) {
         if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[id].assembly = true;
     }
+}
+
+// ---- Blocks: functions with control flow (flow.goose) -----------------------
+//
+// A block is assembled as a straight-line function is, with these
+// differences: its leaves are its variables' values at its start, each in
+// its variable's register; its results are its variables' values at its
+// end, which leave in their registers (moved there where an instruction did
+// not compute them there) and stay live to its end; and its terminator is
+// a return, a jump or a branch. Only `mov` stands between a comparison and
+// the jcc, setcc or cmov that reads its flags. setcc writes part of a
+// register, after the register is zeroed before the comparison, as clang
+// does.
+
+fn variable_register(index: i64) -> i64 { return ctx.ir_vars[now.flow_vars + index].register; }
+fn block_label(b: i64) -> const u8[:] { return save_text(str(".L", b - now.flow_blocks)); }
+// The condition code that holds where comparison op does, for operands of
+// a signedness.
+fn condition_code(op: i64, signed: bool) -> const u8[:] {
+    if op == IR_EQ { return "e"; }
+    if op == IR_NE { return "ne"; }
+    if signed { return if op == IR_LT { "l" } else if op == IR_LE { "le" } else if op == IR_GT { "g" } else { "ge" }; }
+    return if op == IR_LT { "b" } else if op == IR_LE { "be" } else if op == IR_GT { "a" } else { "ae" };
+}
+fn inverse_code(cc: const u8[:]) -> const u8[:] {
+    for pair in [["e", "ne"], ["l", "ge"], ["le", "g"], ["b", "ae"], ["be", "a"]] {
+        if cc == pair[0] { return pair[1]; }
+        if cc == pair[1] { return pair[0]; }
+    }
+    return "ne";
+}
+// Whether register r holds a value of `bits` bits extended to 32 bits as
+// its type is.
+fn extended32(r: i64, bits: i64, signed: bool) -> bool {
+    if signed { return sign_above(r, bits, 32); }
+    return zero_above(r, bits, 32);
+}
+// The register a value is in at instruction i: its own, or for a constant
+// one it is loaded into, of the bits an operation `width` bits wide reads.
+fn value_register(v: ValueId, i: i64, width: i64) -> i64 { return operand_register(v, i, width); }
+
+// Emits at instruction i the comparison `op` of a and b, operands of one
+// type, and returns the condition code that then holds where op does: cmp,
+// or test of a register with itself against 0 (which leaves the flags cmp
+// against 0 leaves), at the type's width, or at 32 bits for an 8- or
+// 16-bit type where both registers hold their values extended as the type
+// is (as an argument arrives). A 16-bit constant that a byte does not hold
+// is compared from a register, since a 16-bit immediate stalls Intel's
+// decoders.
+fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
+    var o = op; var p = a; var q = b;
+    // (z & k) == 0 or != 0, the & fused here: test, at the type's width, or
+    // at 32 bits for a constant of 8 or 16 bits (whose bits above are 0),
+    // a byte's test for a byte.
+    let t = ctx.ir_values[p];
+    if t.op == IR_AND && t.fused {
+        let k = ctx.ir_values[the_value(t.b)];
+        let rz = value_register(the_value(t.a), i, if t.bits == 64 { 64 } else { 32 });
+        now.asm_scratch |= 1 << rz;
+        if k.op == IR_CONST {
+            let c = k.constant & width_mask(t.bits);
+            let w = if t.bits == 64 { 64 } else if t.bits == 8 { 8 } else { 32 };
+            x86("test", str(x86_register(rz, w), ", ", if w == 64 { str(c as! i64) } else if w == 8 { str(wrapped(c, 8, true) as! i64) } else { str(c) }));
+        } else {
+            let rk = value_register(the_value(t.b), i, if t.bits == 64 { 64 } else { 32 });
+            let w = if t.bits == 64 { 64 } else { t.bits };
+            x86("test", str(x86_register(rz, w), ", ", x86_register(rk, w)));
+        }
+        return if o == IR_EQ { "e" } else { "ne" };
+    }
+    if ctx.ir_values[p].op == IR_CONST && ctx.ir_values[q].op != IR_CONST { o = swapped_compare(o); p = b; q = a; }
+    let x = ctx.ir_values[p]; let y = ctx.ir_values[q];
+    var width = if x.bits == 64 { 64 } else { 32 };
+    if x.bits < 32 {
+        let px = x.op != IR_CONST && extended32(x.home, x.bits, x.signed);
+        let qx = y.op == IR_CONST || extended32(y.home, y.bits, y.signed);
+        if !(px && qx) { width = x.bits; }
+    }
+    let cc = condition_code(o, x.signed);
+    let rp = value_register(p, i, if width < 32 { 32 } else { width });
+    now.asm_scratch |= 1 << rp;
+    if y.op == IR_CONST {
+        // The constant as the operation sees it.
+        var c = y.constant;
+        if width == 32 { c = wrapped(y.constant, x.bits, x.signed) & 4294967295; }
+        if width < 32 { c = wrapped(y.constant, width, false); }
+        if c == 0 { x86("test", str(x86_register(rp, width), ", ", x86_register(rp, width))); return cc; }
+        if width == 64 && immediate_fits(c, 64) { x86("cmp", str(x86_register(rp, 64), ", ", c as! i64)); return cc; }
+        if width == 32 { x86("cmp", str(x86_register(rp, 32), ", ", c)); return cc; }
+        if width == 8 { x86("cmp", str(x86_register(rp, 8), ", ", wrapped(c, 8, x.signed) as! i64)); return cc; }
+        let s16 = wrapped(c, 16, true) as! i64;
+        if width == 16 && s16 >= -128 && s16 <= 127 { x86("cmp", str(x86_register(rp, 16), ", ", s16)); return cc; }
+        let r = free_register(i);
+        load_constant(if width == 64 { c } else { c & 4294967295 }, r);
+        x86("cmp", str(x86_register(rp, width), ", ", x86_register(r, width)));
+        return cc;
+    }
+    let rq = value_register(q, i, if width < 32 { 32 } else { width });
+    x86("cmp", str(x86_register(rp, width), ", ", x86_register(rq, width)));
+    return cc;
+}
+// Emits at instruction i the test of boolean c, a comparison (compared here)
+// or a value 0 or 1, and returns the condition code that holds where c does.
+fn emit_condition(c: ValueId, i: i64) -> const u8[:] {
+    let x = ctx.ir_values[c];
+    if is_compare(x.op) && x.fused { return emit_compare(x.op, the_value(x.a), the_value(x.b), i); }
+    let r = value_register(c, i, 32);
+    if zero_above(r, 8, 32) { x86("test", str(x86_register(r, 32), ", ", x86_register(r, 32))); }
+    else { x86("test", str(x86_register(r, 8), ", ", x86_register(r, 8))); }
+    return "ne";
+}
+// A comparison as a value: d zeroed, the comparison, setcc of d's low byte
+// (d none of the comparison's registers: it is zeroed first).
+fn select_compare(i: i64) {
+    let x = ctx.ir_values[i];
+    let a = ctx.ir_values[the_value(x.a)]; let b = ctx.ir_values[the_value(x.b)];
+    var d = -1;
+    let hint = x.hint;
+    if hint >= 0 && hint != a.home && hint != b.home && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
+    if d < 0 { d = free_register(i); }
+    x86("xor", str(x86_register(d, 32), ", ", x86_register(d, 32)));
+    now.asm_scratch |= 1 << d;
+    let cc = emit_compare(x.op, the_value(x.a), the_value(x.b), i);
+    x86(save_text(str("set", cc)), x86_register(d, 8));
+    set_bits(d, RegisterBits { zero_from: 1 });
+    define(i, d);
+}
+// c ? a : b: b in d, the condition, cmov of a into d; a and b swapped and
+// the condition inverted where a may be overwritten and b may not.
+fn select_select(i: i64) {
+    let x = ctx.ir_values[i];
+    var a = the_value(x.a); var b = the_value(x.b);
+    var invert = false;
+    let width = x86_width(x);
+    if ctx.ir_values[b].op != IR_CONST && !dies(b, i) && ctx.ir_values[a].op != IR_CONST && dies(a, i) { let t = a; a = b; b = t; invert = true; }
+    if ctx.ir_values[a].op == IR_CONST && ctx.ir_values[b].op != IR_CONST { let t = a; a = b; b = t; invert = !invert; }
+    // d: b's register where nothing reads it after, else the value's best
+    // free register, with b moved or loaded into it.
+    var d = -1;
+    let y = ctx.ir_values[b];
+    if y.op != IR_CONST && dies(b, i) { d = y.home; }
+    if d < 0 {
+        d = free_register(i);
+        if y.op == IR_CONST { load_constant(if width == 64 { y.constant } else { y.constant & 4294967295 }, d); }
+        else { x86("mov", str(x86_register(d, width), ", ", x86_register(y.home, width))); }
+    }
+    now.asm_scratch |= 1 << d;
+    let ra = value_register(a, i, width);
+    now.asm_scratch |= 1 << ra;
+    var cc = emit_condition(the_value(x.c), i);
+    if invert { cc = inverse_code(cc); }
+    x86(save_text(str("cmov", cc)), str(x86_register(d, width), ", ", x86_register(ra, width)));
+    wrote(d, width);
+    define(i, d);
+}
+
+// The registers each value would best be computed in: a variable's value at
+// the block's end in its variable's register, a returned value in rax, and
+// back from those, as `hints` does from a function's result.
+fn block_hints(first: i64, last: i64) {
+    var i = first;
+    while i <= last { ctx.ir_values[i].hint = -1; i++; }
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP {
+            let v = the_value(x.a); let y = ctx.ir_values[v];
+            if y.op != IR_CONST && y.op != IR_GET && y.hint < 0 { ctx.ir_values[v].hint = variable_register(x.index); }
+        }
+        i++;
+    }
+    let t = ctx.ir_values[last];
+    if t.op == IR_RETURN && t.a.past > 0 && ctx.ir_values[the_value(t.a)].op != IR_GET && ctx.ir_values[the_value(t.a)].op != IR_CONST { ctx.ir_values[the_value(t.a)].hint = RAX; }
+    i = last - 1;
+    while i >= first {
+        let x = ctx.ir_values[i];
+        let computed = x.op != IR_CONST && x.op != IR_GET && x.op != IR_KEEP && x.op != IR_SELECT && !is_compare(x.op);
+        if x.read && x.hint >= 0 && computed && x.a.past > 0 {
+            let a = the_value(x.a);
+            var pick = -1;
+            let fixed_a = ctx.ir_values[a].op == IR_GET || ctx.ir_values[a].op == IR_CONST;
+            if ctx.ir_values[a].last_use == i && !fixed_a && !ctx.ir_values[a].fused { pick = a; }
+            let commutes = x.op == IR_ADD || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+            if commutes && x.b.past > 0 && (pick < 0 || now.asm_hint_rule > 0) {
+                let b = the_value(x.b);
+                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_GET && ctx.ir_values[b].op != IR_CONST && !ctx.ir_values[b].fused && (pick < 0 || now.asm_hint_rule == 2 || b > a) { pick = b; }
+            }
+            if pick >= 0 && ctx.ir_values[pick].hint < 0 { ctx.ir_values[pick].hint = x.hint; }
+        }
+        if x.read && x.hint >= 0 && x.op == IR_SELECT {
+            let b = the_value(x.b);
+            if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_GET && ctx.ir_values[b].op != IR_CONST && ctx.ir_values[b].hint < 0 { ctx.ir_values[b].hint = x.hint; }
+        }
+        i--;
+    }
+}
+
+// The moves at the end of a block, values first..last: each variable's value
+// at the end into its register, where it is not there; a register free at
+// the end for a cycle of them; false where there is none.
+fn block_moves(first: i64, last: i64) {
+    ctx.flow_moves.resize(0);
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP {
+            let dst = variable_register(x.index);
+            let y = ctx.ir_values[the_value(x.a)];
+            let width = if x.bits == 64 { 64 } else { 32 };
+            if y.op == IR_CONST && y.home < 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, value: if width == 64 { y.constant } else { y.constant & 4294967295 }, width: width }); }
+            else if y.home != dst { ctx.flow_moves.push(FlowMove { dst: dst, src: y.home, width: width }); }
+        }
+        i++;
+    }
+}
+// Emits the pending moves as a parallel move: a move first where nothing
+// still to move reads its destination, a cycle broken through a register
+// none of the moves touches and nothing live holds (`busy`), the constants
+// last.
+fn emit_moves(busy: i64) {
+    var left = 0;
+    for m in ctx.flow_moves { if m.src >= 0 { left++; } }
+    while left > 0 {
+        var progress = false;
+        for k in 0..ctx.flow_moves.len {
+            let m = ctx.flow_moves[k];
+            if m.done || m.src < 0 { continue; }
+            var read = false;
+            for j in 0..ctx.flow_moves.len { if j != k && !ctx.flow_moves[j].done && ctx.flow_moves[j].src == m.dst { read = true; } }
+            if read { continue; }
+            x86("mov", str(x86_register(m.dst, m.width), ", ", x86_register(m.src, m.width)));
+            copied(m.dst, m.src, m.width);
+            ctx.flow_moves[k].done = true; left--; progress = true;
+        }
+        if left > 0 && !progress {
+            var taken = busy;
+            for m in ctx.flow_moves { if m.src >= 0 { taken |= 1 << m.src; } taken |= 1 << m.dst; }
+            var scratch = -1;
+            for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15] { if taken & (1 << r) == 0 && scratch < 0 { scratch = r; } }
+            if scratch < 0 { now.asm_failed = true; return; }
+            now.flow_used |= 1 << scratch;
+            var k = 0;
+            while ctx.flow_moves[k].done || ctx.flow_moves[k].src < 0 { k++; }
+            let src = ctx.flow_moves[k].src;
+            x86("mov", str(x86_register(scratch, 64), ", ", x86_register(src, 64)));
+            copied(scratch, src, 64);
+            for j in 0..ctx.flow_moves.len { if !ctx.flow_moves[j].done && ctx.flow_moves[j].src == src { ctx.flow_moves[j].src = scratch; } }
+        }
+    }
+    for m in ctx.flow_moves { if m.src < 0 { load_constant(m.value, m.dst); } }
+}
+
+// Appends block b's code, values first..last (its terminator last), or in a
+// dry run counts it: false where it needs more registers than there are.
+// `entry`: the function's first block, where every parameter's register
+// holds the argument as it arrived.
+fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
+    now.asm_first = first; now.asm_scratch = 0; now.asm_cl_value = -1; now.asm_cl_mask = 0;
+    now.asm_hoist_register = -1; now.asm_hoist_until = -1;
+    for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
+    var i = first;
+    while i <= last {
+        ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
+        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0;
+        if ctx.ir_values[i].op == IR_KEEP || i == last { ctx.ir_values[i].read = true; }
+        i++;
+    }
+    // Back from the roots: which values are read, by how many readers, and
+    // which may extend them.
+    i = last;
+    while i >= first {
+        let x = ctx.ir_values[i];
+        if x.read {
+            for operand in [x.a, x.b, x.c] {
+                if operand.past == 0 { continue; }
+                ctx.ir_values[the_value(operand)].read = true;
+                ctx.ir_values[the_value(operand)].readers++;
+            }
+            if x.op == IR_CONVERT && x.bits == 64 { ctx.ir_values[the_value(x.a)].wide = true; }
+            if (x.op == IR_CONVERT && x.bits > ctx.ir_values[the_value(x.a)].bits) || (x.op == IR_SHR && x.bits < 32) { ctx.ir_values[the_value(x.a)].extensions++; }
+        }
+        i--;
+    }
+    // The fusions of `assemble_function`: a shifted operand into its sum's
+    // lea, a count into cl; and a comparison into the branch or the select
+    // that alone reads it.
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.read && x.op == IR_ADD {
+            for k in 2 {
+                let s = the_value(if k == 0 { x.b } else { x.a });
+                let o = ctx.ir_values[the_value(if k == 0 { x.a } else { x.b })];
+                let y = ctx.ir_values[s];
+                if y.op != IR_SHL || y.readers != 1 || ctx.ir_values[the_value(y.b)].op != IR_CONST || x86_width(y) != x86_width(x) || o.fused { continue; }
+                let n = ctx.ir_values[the_value(y.b)].constant & ((y.bits - 1) as u64);
+                if n < 1 || n > 3 || ctx.ir_values[the_value(y.a)].op == IR_CONST { continue; }
+                if o.op == IR_CONST && (n == 1 || !displacement_fits(o.constant, x86_width(x))) { continue; }
+                ctx.ir_values[s].fused = true;
+                break;
+            }
+        }
+        if x.read && (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) {
+            let c = ctx.ir_values[the_value(x.b)];
+            let offset = c.op == IR_ADD && ctx.ir_values[the_value(c.b)].op == IR_CONST;
+            if (c.op == IR_NEG || offset) && c.readers == 1 && ctx.ir_values[the_value(c.a)].op != IR_CONST { ctx.ir_values[the_value(x.b)].fused = true; }
+        }
+        i++;
+    }
+    // A comparison every reader of which is a branch or a select (as its
+    // condition) is compared again at each, rather than kept as a boolean.
+    i = first;
+    while i <= last {
+        let x = ctx.ir_values[i];
+        ctx.ir_values[i].selectors = 0;
+        i++;
+    }
+    i = first;
+    while i <= last {
+        let x = ctx.ir_values[i];
+        if x.read && x.op == IR_BRANCH { ctx.ir_values[the_value(x.a)].selectors++; }
+        if x.read && x.op == IR_SELECT { ctx.ir_values[the_value(x.c)].selectors++; }
+        i++;
+    }
+    i = first;
+    while i <= last {
+        let x = ctx.ir_values[i];
+        if x.read && (x.op == IR_BRANCH || x.op == IR_SELECT) {
+            let c = if x.op == IR_BRANCH { the_value(x.a) } else { the_value(x.c) };
+            let y = ctx.ir_values[c];
+            if is_compare(y.op) && y.readers == y.selectors {
+                ctx.ir_values[c].fused = true;
+                // (z & k) == 0 or != 0, the & read there alone: test z, k.
+                let p = ctx.ir_values[the_value(y.a)]; let q = ctx.ir_values[the_value(y.b)];
+                if (y.op == IR_EQ || y.op == IR_NE) && q.op == IR_CONST && q.constant == 0 && p.op == IR_AND && p.readers == 1 {
+                    let k = ctx.ir_values[the_value(p.b)];
+                    if k.op != IR_CONST || p.bits < 64 || immediate_fits(k.constant, 64) { ctx.ir_values[the_value(y.a)].fused = true; }
+                }
+            }
+        }
+        i++;
+    }
+    // The last instruction that reads each value: a fused value's operands
+    // are read where the value is, and the block's results at its end.
+    i = last;
+    while i >= first {
+        let x = ctx.ir_values[i];
+        if x.read && !x.fused {
+            let at = if x.op == IR_KEEP { last } else { i };
+            for operand in [x.a, x.b, x.c] {
+                if operand.past == 0 { continue; }
+                let o = the_value(operand);
+                if ctx.ir_values[o].fused {
+                    let y = ctx.ir_values[o];
+                    if y.a.past > 0 && ctx.ir_values[the_value(y.a)].last_use < 0 { ctx.ir_values[the_value(y.a)].last_use = at; }
+                    if is_compare(y.op) && y.b.past > 0 && ctx.ir_values[the_value(y.b)].last_use < 0 { ctx.ir_values[the_value(y.b)].last_use = at; }
+                    // A test's & fused into its comparison: its operands too.
+                    if is_compare(y.op) && ctx.ir_values[the_value(y.a)].fused && ctx.ir_values[the_value(y.a)].op == IR_AND {
+                        let z = ctx.ir_values[the_value(y.a)];
+                        for inner in [z.a, z.b] { if ctx.ir_values[the_value(inner)].last_use < 0 { ctx.ir_values[the_value(inner)].last_use = at; } }
+                    }
+                }
+                if ctx.ir_values[o].last_use < 0 || (x.op == IR_KEEP && ctx.ir_values[o].last_use < at) { ctx.ir_values[o].last_use = at; }
+            }
+        }
+        i--;
+    }
+    block_hints(first, last);
+    // Each variable's value at the start in its register; a parameter that
+    // nothing assigns keeps what is known of its argument's bits.
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_GET {
+            let v = ctx.ir_vars[now.flow_vars + x.index];
+            ctx.ir_values[i].home = v.register;
+            if entry && v.parameter >= 0 { set_bits(v.register, argument_bits(v)); }
+            else { set_bits(v.register, v.facts); }
+        }
+        i++;
+    }
+    // The first constant no immediate holds loaded first, as in
+    // assemble_function: after the leaves, so that their registers are
+    // seen taken.
+    var leaves = first;
+    while leaves < last && ctx.ir_values[leaves].op == IR_GET { leaves++; }
+    if now.asm_hoist {
+        i = first;
+        while i < last && now.asm_hoist_register < 0 {
+            let x = ctx.ir_values[i];
+            let binary = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+            if x.read && !x.fused && binary && x.bits == 64 {
+                for operand in [x.a, x.b] {
+                    let c = the_value(operand);
+                    if ctx.ir_values[c].op == IR_CONST && !immediate_fits(ctx.ir_values[c].constant, 64) && now.asm_hoist_register < 0 {
+                        let r = free_register(leaves);
+                        load_constant(ctx.ir_values[c].constant, r);
+                        ctx.ir_values[c].home = r;
+                        now.asm_hoist_register = r; now.asm_hoist_until = c;
+                    }
+                }
+            }
+            i++;
+        }
+    }
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        now.asm_scratch = 0;
+        if !x.read || x.fused || x.op == IR_CONST || x.op == IR_GET || x.op == IR_KEEP { i++; continue; }
+        if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR { select_binary(i); }
+        else if x.op == IR_NEG || x.op == IR_NOT { select_unary(i); }
+        else if x.op == IR_SHL || x.op == IR_SHR { select_shift(i); }
+        else if x.op == IR_ROTL || x.op == IR_ROTR { select_rotate(i); }
+        else if x.op == IR_CONVERT { select_convert(i); }
+        else if is_compare(x.op) { select_compare(i); }
+        else if x.op == IR_SELECT { select_select(i); }
+        else { now.asm_failed = true; }
+        i++;
+    }
+    block_exit(b, first, last);
+    return !now.asm_failed;
+}
+
+// The registers live at a block's end: its results' and its variables'.
+fn block_busy(first: i64, last: i64) -> i64 {
+    var busy = 0;
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP {
+            busy |= 1 << variable_register(x.index);
+            let y = ctx.ir_values[the_value(x.a)];
+            if y.home >= 0 { busy |= 1 << y.home; }
+        }
+        i++;
+    }
+    return busy;
+}
+// A jump to block t from the end of block b, unless t follows b.
+fn emit_jump(b: i64, t: i64) {
+    if flow_next(b) == t { return; }
+    x86("jmp", block_label(t));
+    ctx.ir_blocks[t].labeled = true;
+}
+// The end of block b: its results into their variables' registers, then
+// its terminator.
+fn block_exit(b: i64, first: i64, last: i64) {
+    now.asm_scratch = 0;
+    let t = ctx.ir_values[last];
+    let blk = ctx.ir_blocks[b];
+    if t.op == IR_RETURN {
+        // The result in rax as the convention has it, as assemble_function
+        // leaves it; then the epilogue.
+        let r = ctx.ir_values[the_value(t.a)];
+        if r.op == IR_CONST { load_constant(if t.bits <= 32 { r.constant & 4294967295 } else { r.constant }, RAX); }
+        else if t.bits == 64 { if r.home != RAX { x86("mov", str("rax, ", x86_register(r.home, 64))); } }
+        else if r.home != RAX || (t.bits == 32 && !zero_above(r.home, 32, 64)) { x86("mov", str("eax, ", x86_register(r.home, 32))); }
+        if now.flow_pushed == 0 { x86("ret", ""); }
+        else if flow_next(b) >= 0 { x86("jmp", ".Lret"); }
+        return;
+    }
+    block_moves(first, last);
+    let busy = block_busy(first, last);
+    if t.op == IR_JUMP { emit_moves(busy); block_seen(first, last); emit_jump(b, blk.target); return; }
+    // A branch: the comparison after the moves, beside its jcc, unless a
+    // move overwrites a register it reads; a constant condition a jump.
+    let c = ctx.ir_values[the_value(t.a)];
+    if c.op == IR_CONST { emit_moves(busy); block_seen(first, last); emit_jump(b, if c.constant != 0 { blk.target } else { blk.other }); return; }
+    // The registers the comparison reads: a fused comparison's operands',
+    // and a fused test's operands' for an & fused into it.
+    var reads = 0;
+    if c.fused && is_compare(c.op) {
+        for operand in [c.a, c.b] {
+            let y = ctx.ir_values[the_value(operand)];
+            if y.home >= 0 { reads |= 1 << y.home; }
+            if y.fused && y.op == IR_AND {
+                for inner in [y.a, y.b] { let z = ctx.ir_values[the_value(inner)]; if z.home >= 0 { reads |= 1 << z.home; } }
+            }
+        }
+    } else if c.home >= 0 { reads |= 1 << c.home; }
+    var clobbers = false;
+    for m in ctx.flow_moves { if reads & (1 << m.dst) != 0 { clobbers = true; } }
+    var cc = "";
+    if clobbers {
+        now.asm_scratch = busy;
+        cc = emit_condition(the_value(t.a), last);
+        now.flags_live = true;
+        emit_moves(busy);
+        now.flags_live = false;
+    } else {
+        emit_moves(busy);
+        now.asm_scratch = busy;
+        cc = emit_condition(the_value(t.a), last);
+    }
+    block_seen(first, last);
+    let next = flow_next(b);
+    if next == blk.other { x86(save_text(str("j", cc)), block_label(blk.target)); ctx.ir_blocks[blk.target].labeled = true; return; }
+    if next == blk.target { x86(save_text(str("j", inverse_code(cc))), block_label(blk.other)); ctx.ir_blocks[blk.other].labeled = true; return; }
+    x86(save_text(str("j", cc)), block_label(blk.target));
+    ctx.ir_blocks[blk.target].labeled = true;
+    emit_jump(b, blk.other);
+}
+
+// What is known of an argument's register as it arrives: an 8- or 16-bit
+// one extended to 32 bits as its type is, nothing above bit 31.
+fn argument_bits(x: IrVariable) -> RegisterBits {
+    if x.bits >= 32 { return RegisterBits {}; }
+    if x.signed { return RegisterBits { sign32_from: x.bits }; }
+    return RegisterBits { zero32_from: x.bits };
+}
+fn meet_bits(a: RegisterBits, b: RegisterBits) -> RegisterBits {
+    return RegisterBits { zero_from: if a.zero_from > b.zero_from { a.zero_from } else { b.zero_from }, zero32_from: if a.zero32_from > b.zero32_from { a.zero32_from } else { b.zero32_from }, sign32_from: if a.sign32_from > b.sign32_from { a.sign32_from } else { b.sign32_from }, sign64_from: if a.sign64_from > b.sign64_from { a.sign64_from } else { b.sign64_from } };
+}
+fn same_bits(a: RegisterBits, b: RegisterBits) -> bool { return a.zero_from == b.zero_from && a.zero32_from == b.zero32_from && a.sign32_from == b.sign32_from && a.sign64_from == b.sign64_from; }
+// In a measuring run, what a block's end leaves known of each variable's
+// register, met into what is seen of the variable.
+fn block_seen(first: i64, last: i64) {
+    if !now.flow_measure { return; }
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP {
+            let v = now.flow_vars + x.index;
+            ctx.ir_vars[v].seen = meet_bits(ctx.ir_vars[v].seen, ctx.asm_bits[ctx.ir_vars[v].register]);
+        }
+        i++;
+    }
+}
+
+// The argument registers moved into the parameters' registers where they
+// differ, at the function's entry, as a parallel move.
+fn entry_moves() {
+    ctx.flow_moves.resize(0);
+    var busy = 0;
+    for v in now.flow_vars..ctx.ir_vars.len {
+        let x = ctx.ir_vars[v];
+        if x.parameter < 0 || x.register < 0 { continue; }
+        let r = argument_register(x.parameter);
+        busy |= 1 << r;
+        set_bits(r, argument_bits(x));
+        if r != x.register { ctx.flow_moves.push(FlowMove { dst: x.register, src: r, width: 64 }); }
+    }
+    emit_moves(busy);
+}
+// The callee-saved registers a function pushes, in the order it pushes them.
+fn callee_saved(mask: i64) -> i64 {
+    var m = 0;
+    for r in [RBX, R12, R13, R14, R15] { if mask & (1 << r) != 0 { m |= 1 << r; } }
+    return m;
+}
+// Each block's best of the variants, in dry runs: false where none fits.
+fn flow_choose(entry: i64) -> bool {
+    for k in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[k];
+        var best = -1; var fewest = 0;
+        for strategy in 72 {
+            let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy >= 36);
+            now.asm_dry = true; now.asm_count = 0; now.asm_failed = false;
+            now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+            let fits = assemble_block(b, now.opt_first, ret, b == entry);
+            now.asm_dry = false;
+            if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
+        }
+        if best < 0 { return false; }
+        ctx.ir_blocks[b].strategy = best;
+    }
+    return true;
+}
+// The chosen code of every block, in a dry run: false where it does not fit.
+fn flow_dry_run(entry: i64) -> bool {
+    now.asm_dry = true;
+    for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
+    entry_moves();
+    var ok = true;
+    for k in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[k];
+        let strategy = ctx.ir_blocks[b].strategy;
+        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy >= 36);
+        now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+        now.asm_failed = false;
+        let fits = assemble_block(b, now.opt_first, ret, b == entry);
+        if !fits { ok = false; }
+    }
+    now.asm_dry = false;
+    return ok;
+}
+// Lowers function id with flow.goose and assembles it into
+// directory/gg_function_<id>.asm: each block's best of the 36 variants
+// assemble_program tries, chosen block by block in dry runs; then the
+// callee-saved registers its code uses, pushed on entry and popped by the
+// one epilogue every return reaches. False where it stays in C.
+fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
+    let lowered = flow_function(id);
+    if !lowered { return false; }
+    flow_analyze();
+    let cl = flow_needs_cl();
+    let colored = flow_color(cl);
+    if !colored { return false; }
+    while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
+    now.asm_cl = cl; now.flow_mode = true; now.flow_pushed = 0;
+    let entry = now.flow_blocks;
+    for k in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[k];
+        let r = optimize_block(b);
+        ctx.ir_blocks[b].sfirst = now.opt_first; ctx.ir_blocks[b].slast = r;
+    }
+    // What each variable's register holds at the start of a block it comes
+    // into: assumed of all at first, then weakened to what the code chosen
+    // leaves at each block's end (and the arguments as they arrive), until
+    // the code chosen leaves what it assumed.
+    for v in now.flow_vars..ctx.ir_vars.len {
+        ctx.ir_vars[v].defined = ctx.ir_vars[v].parameter >= 0;
+        ctx.ir_vars[v].facts = RegisterBits {};
+    }
+    for k in now.flow_order..ctx.flow_order.len {
+        let blk = ctx.ir_blocks[ctx.flow_order[k]];
+        for v in now.flow_vars..ctx.ir_vars.len { if blk.defs & blk.live_out & flow_bit(v) != 0 { ctx.ir_vars[v].defined = true; } }
+    }
+    for v in now.flow_vars..ctx.ir_vars.len {
+        if ctx.ir_vars[v].defined { ctx.ir_vars[v].facts = RegisterBits { zero_from: 0, zero32_from: 0, sign32_from: 1, sign64_from: 1 }; }
+    }
+    var ok = true;
+    var round = 0;
+    var settled = false;
+    while ok && !settled {
+        ok = flow_choose(entry);
+        if !ok { break; }
+        for v in now.flow_vars..ctx.ir_vars.len {
+            let x = ctx.ir_vars[v];
+            ctx.ir_vars[v].seen = if x.parameter >= 0 { argument_bits(x) } else { RegisterBits { zero_from: 0, zero32_from: 0, sign32_from: 1, sign64_from: 1 } };
+        }
+        now.flow_measure = true;
+        ok = flow_dry_run(entry);
+        now.flow_measure = false;
+        settled = true;
+        for v in now.flow_vars..ctx.ir_vars.len {
+            if !ctx.ir_vars[v].defined { continue; }
+            let f = meet_bits(ctx.ir_vars[v].facts, ctx.ir_vars[v].seen);
+            if !same_bits(f, ctx.ir_vars[v].facts) { ctx.ir_vars[v].facts = f; settled = false; }
+        }
+        round++;
+        if !settled && round >= 6 {
+            // Nothing assumed, then, as at first in a block of B1.
+            for v in now.flow_vars..ctx.ir_vars.len { ctx.ir_vars[v].facts = RegisterBits {}; }
+            ok = flow_choose(entry);
+            settled = true;
+        }
+    }
+    if !ok { now.flow_mode = false; return false; }
+    // The registers the chosen code writes.
+    now.flow_used = 0;
+    for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
+    let measured = flow_dry_run(entry);
+    if !measured { now.flow_mode = false; return false; }
+    now.flow_pushed = callee_saved(now.flow_used);
+    // The file.
+    let start = ctx.asm_text.len;
+    let spec = ctx.specializations[id];
+    let name = save_text(str("gg_function_", id));
+    let token = ctx.tokens[ctx.symbols[spec.symbol].token];
+    format(ctx.asm_text, "; goose-goose: ", token.text, "(");
+    var comma = false;
+    for v in now.flow_vars..ctx.ir_vars.len {
+        let x = ctx.ir_vars[v];
+        if x.parameter < 0 { continue; }
+        if comma { format(ctx.asm_text, ", "); } comma = true;
+        format(ctx.asm_text, if x.boolean { "bool" } else { type_name(x.bits, x.signed) });
+    }
+    format(ctx.asm_text, ") -> ", if now.flow_result_boolean { "bool" } else { type_name(now.flow_result_bits, now.flow_result_signed) }, ", line ", token.line, ", specialization ", id, "\n");
+    format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
+    for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
+    for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
+    entry_moves();
+    for k in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[k];
+        if ctx.ir_blocks[b].labeled { format(ctx.asm_text, block_label(b), ":\n"); }
+        let strategy = ctx.ir_blocks[b].strategy;
+        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy >= 36);
+        now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+        now.asm_failed = false;
+        let fits = assemble_block(b, now.opt_first, ret, b == entry);
+        if !fits { ok = false; }
+    }
+    if now.flow_pushed != 0 {
+        format(ctx.asm_text, ".Lret:\n");
+        for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
+        x86("ret", "");
+    }
+    now.flow_mode = false; now.asm_cl = false;
+    if !ok { return false; }
+    if !write_file(path, ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
+    return true;
 }
