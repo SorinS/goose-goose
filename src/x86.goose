@@ -921,7 +921,8 @@ fn assemble_program(directory: const u8[:]) {
         let fits = assemble_function(id, now.opt_first, ret);
         now.asm_eliminable = false;
         if !fits { continue; }
-        if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
+        let code = copies_first(ctx.asm_text[start..]);
+        if !write_file(str(directory, separator, "gg_function_", id, ".asm"), code) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[id].assembly = true;
     }
 }
@@ -1111,6 +1112,92 @@ fn select_select(i: i64) {
     x86(save_text(str("cmov", cc)), str(x86_register(d, width), ", ", x86_register(ra, width)));
     wrote(d, width);
     define(i, d);
+}
+
+// ---- Copies first ---------------------------------------------------------
+//
+// A register's copy (`mov r1, r2` of 32 or 64 bits) moved up in the code,
+// past each instruction before it that neither names r1's register nor
+// writes r2's, to the block's start or to where r2 is written: the copy the
+// renamer eliminates goes first, as GCC's scheduler puts it (shapes' parens,
+// `lea eax, [rdi+rsi]; mov edx, edi; sub edx, esi`, timed 6.5% slower in
+// latency than GCC's `mov edx, edi; lea eax, [rsi+rdi]; sub edx, esi`, and
+// even with it in that order).
+
+// The register a name is of (any width), or -1.
+fn register_of(name: const u8[:]) -> i64 {
+    for r in 16 {
+        if r == 4 || r == 5 { continue; }
+        for bits in [64, 32, 16, 8] { if x86_register(r, bits) == name { return r; } }
+    }
+    return -1;
+}
+// The registers an instruction's text names, as a mask: each word of its
+// operands that is a register's name.
+fn named_registers(operands: const u8[:]) -> i64 {
+    var mask = 0;
+    var k = 0;
+    while k < operands.len {
+        let c = operands[k];
+        let word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if !word { k++; continue; }
+        let start = k;
+        while k < operands.len && ((operands[k] >= 'a' && operands[k] <= 'z') || (operands[k] >= '0' && operands[k] <= '9')) { k++; }
+        let r = register_of(operands[start..k]);
+        if r >= 0 { mask |= 1 << r; }
+    }
+    return mask;
+}
+// The text with each copy moved up as the section's head says.
+fn copies_first(text: const u8[:]) -> u8[>..] {
+    // The lines, as their starts and ends.
+    var starts: i64[>..<] = [];
+    var ends: i64[>..<] = [];
+    var k = 0;
+    while k < text.len {
+        let a = k;
+        while k < text.len && text[k] != '\n' { k++; }
+        starts.push(a); ends.push(k);
+        k++;
+    }
+    var order: i64[>..<] = [];
+    for n in starts.len { order.push(n); }
+    for n in starts.len {
+        // Where line n stands now.
+        var at = 0;
+        while order[at] != n { at++; }
+        let line = text[starts[n]..ends[n]];
+        if line.len < 6 || line[0] != '\t' || line[1..5] != "mov\t" { continue; }
+        let operands = line[5..];
+        var comma = -1;
+        for q in operands.len { if operands[q] == ',' && comma < 0 { comma = q; } }
+        if comma < 0 || comma + 2 > operands.len { continue; }
+        let r1 = register_of(operands[..comma]);
+        let r2 = register_of(operands[comma + 2..]);
+        if r1 < 0 || r2 < 0 { continue; }
+        let wide1 = x86_register(r1, 64) == operands[..comma] || x86_register(r1, 32) == operands[..comma];
+        if !wide1 { continue; }
+        while at > 0 {
+            let p = order[at - 1];
+            let prev = text[starts[p]..ends[p]];
+            if prev.len < 2 || prev[0] != '\t' { break; }
+            var tab = 1;
+            while tab < prev.len && prev[tab] != '\t' { tab++; }
+            let mnemonic = prev[1..tab];
+            let rest = if tab < prev.len { prev[tab + 1..] } else { "" };
+            if mnemonic == "call" || mnemonic == "ret" || mnemonic == "push" || mnemonic == "pop" || mnemonic == "div" || mnemonic[0] == 'j' { break; }
+            if named_registers(rest) & (1 << r1) != 0 { break; }
+            // What it writes: its first operand, but for cmp and test.
+            var first = rest;
+            for q in rest.len { if rest[q] == ',' && first.len == rest.len { first = rest[..q]; } }
+            if mnemonic != "cmp" && mnemonic != "test" && named_registers(first) & (1 << r2) != 0 { break; }
+            order[at] = p; order[at - 1] = n;
+            at--;
+        }
+    }
+    var out: u8[>..] = [];
+    for n in order { out.append(text[starts[n]..ends[n]]); out.push('\n'); }
+    return out;
 }
 
 // ---- B2.2: memory, division, calls --------------------------------------
@@ -2152,6 +2239,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     for c in ctx.flow_callees { ctx.specializations[c].called_from_assembly = true; }
     now.asm_helpers |= now.flow_helpers;
     if panics > 0 { now.asm_helpers |= 1 << HELPER_DIVISION_BY_ZERO; }
-    if !write_file(path, ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
+    let code = copies_first(ctx.asm_text[start..]);
+    if !write_file(path, code) { write_stderr("cannot write assembly output\n"); exit(1); }
     return true;
 }
