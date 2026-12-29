@@ -514,6 +514,14 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 	// B2.3: an element or field: loaded by mov into a 32- or 64-bit
 	// register, or by movzx, movsx or movsxd of its bytes; stored from a
 	// register of any width or as a sized immediate.
+	// B2.4: inc or dec of a sized element or field (a read-modify-write of
+	// 1 or -1, a byte shorter than add of an immediate).
+	if (mnemonic == "inc" || mnemonic == "dec") && len(ops) == 1 && ops[0].heap {
+		if ops[0].bits == 0 {
+			return "", nil, fmt.Errorf("inc and dec of memory take a size")
+		}
+		return mnemonic + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[0].bits)}}, nil
+	}
 	if len(ops) == 2 && (ops[0].heap || ops[1].heap) {
 		switch {
 		case (mnemonic == "movzx" || mnemonic == "movsx") && ops[0].reg && ops[1].heap && (ops[0].bits == 32 || ops[0].bits == 64) && (ops[1].bits == 8 || ops[1].bits == 16):
@@ -576,6 +584,12 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 			return "", nil, fmt.Errorf("ret takes nothing")
 		}
 		return "retq", nil, nil
+	case "nop":
+		// B2.4: the one-byte filler (0x90).
+		if len(ops) != 0 {
+			return "", nil, fmt.Errorf("nop takes nothing here")
+		}
+		return "nop", nil, nil
 	case "div":
 		if len(ops) != 1 || !ops[0].reg || ops[0].bits < 32 {
 			return "", nil, fmt.Errorf("div takes a 32- or 64-bit register here")

@@ -2000,6 +2000,17 @@ fn select_mstore(i: i64) {
         let y = ctx.ir_values[other];
         let logic = v.op == IR_AND || v.op == IR_OR || v.op == IR_XOR;
         if y.op == IR_CONST && y.home < 0 && (x.bits < 64 || immediate_fits(y.constant, 64)) {
+            // A sum with 1 or -1 (a difference with -1 or 1) is inc or dec,
+            // a byte shorter than add of an immediate, as clang writes it
+            // (structs' mixed_set: clang's inc byte [rdi], 17 bytes, timed
+            // 8% to 9% faster than our add byte [rdi], 1 from a start at 32;
+            // even with inc).
+            let one = wrapped(y.constant, x.bits, true) as! i64;
+            if !logic && (one == 1 || one == -1) {
+                let up = (v.op == IR_ADD) == (one == 1);
+                x86(if up { "inc" } else { "dec" }, str(size, addr));
+                return;
+            }
             let c = if logic { y.constant & width_mask(x.bits) } else { wrapped(y.constant, x.bits, true) & width_mask(x.bits) };
             x86(x86_mnemonic(v.op), str(size, addr, ", ", if x.bits == 64 { str(y.constant as! i64) } else if logic { str(c) } else { str(wrapped(y.constant, x.bits, true) as! i64) }));
             return;
