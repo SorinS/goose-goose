@@ -1498,11 +1498,13 @@ fn flow_dry_run(entry: i64) -> bool {
     now.asm_dry = false;
     return ok;
 }
-// Lowers function id with flow.goose and assembles it into
-// directory/gg_function_<id>.asm: each block's best of the 36 variants
-// assemble_program tries, chosen block by block in dry runs; then the
-// callee-saved registers its code uses, pushed on entry and popped by the
-// one epilogue every return reaches. False where it stays in C.
+// Lowers function id with flow.goose and assembles it into the file at
+// `path`: each block's best of 72 variants (assemble_program's 36, the
+// block's results ordered either way), chosen block by block in dry runs,
+// with what each variable's register holds at a block's start settled
+// across the blocks; then the callee-saved registers its code uses, pushed
+// on entry and popped by the one epilogue every return reaches. False
+// where it stays in C.
 fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     let lowered = flow_function(id);
     if !lowered { return false; }
