@@ -878,7 +878,14 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
             if element_type(out.ty) != some_type(byte_type()) || out.readonly { error_at(token, "format needs a writable byte builder"); }
             if e > 0 { e = ctx.edges[e - 1].next.past; }
         }
-        while e > 0 { check_expression(ctx.edges[e - 1].value, scope, MaybeType {}); e = ctx.edges[e - 1].next.past; }
+        while e > 0 {
+            let rendered = decay(check_expression(ctx.edges[e - 1].value, scope, MaybeType {}));
+            // goose renders a value of a type with a format of its own by
+            // calling it; goose-goose would render the fields instead.
+            now.visit++;
+            if renders_custom_format(rendered.ty, now.visit) { error_at(token, "not supported by goose-goose yet: custom formatting dispatch"); }
+            e = ctx.edges[e - 1].next.past;
+        }
         if name == "str" { ctx.nodes[n].builtin = 21; return Value { ty: text_type() }; }
         if name == "print" { ctx.nodes[n].builtin = 20; } else { ctx.nodes[n].builtin = 22; }
         return Value {};
@@ -932,6 +939,27 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     ctx.nodes[n].callee = some_spec(id);
     let spec = ctx.specializations[id];
     return Value { ty: the_type(spec.result), root: spec.result_root, readonly: spec.result_readonly, growshrink: spec.result_growshrink, inexact: spec.result_inexact, held: spec.result_root, fields: spec.result_fields };
+}
+// Whether rendering a type reaches a struct that a `format(out, value)` of
+// the program names as its second parameter's type (by name: refusing a
+// namesake too is safe).
+recursive fn renders_custom_format(ty: TypeId, visit: i64) -> bool {
+    if ctx.types[ty].view_visit == visit { return false; }
+    ctx.types[ty].view_visit = visit;
+    let t = ctx.types[ty];
+    if t.kind == T_REFERENCE || t.kind == T_ARRAY || t.kind == T_SLICE { return renders_custom_format(the_type(t.element), visit); }
+    if t.kind != T_STRUCT { return false; }
+    let name = ctx.nodes[the_node(t.decl)].token;
+    for n in ctx.declarations {
+        let d = ctx.nodes[n];
+        if d.tag != N_FUNCTION || ctx.tokens[d.token].text != "format" || child_count(the_node(d.a)) != 2 { continue; }
+        var typed = ctx.nodes[second_child(the_node(d.a))].a.past;
+        while typed > 0 && ctx.nodes[typed - 1].tag != N_TYPE && ctx.nodes[typed - 1].a.past > 0 { typed = ctx.nodes[typed - 1].a.past; }
+        if typed > 0 && ctx.nodes[typed - 1].tag == N_TYPE && same_name(ctx.nodes[typed - 1].token, name) { return true; }
+    }
+    var f = t.first.past;
+    while f > 0 { if renders_custom_format(ctx.fielddefs[f - 1].ty, visit) { return true; } f = ctx.fielddefs[f - 1].next.past; }
+    return false;
 }
 recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: ScopeId) -> SpecId {
     let decl = the_node(ctx.symbols[symbol].decl);
@@ -1057,7 +1085,6 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     return id;
 }
 fn check_program() {
-    for n in ctx.declarations { if ctx.nodes[n].tag == N_FUNCTION && ctx.tokens[ctx.nodes[n].token].text == "format" { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: custom formatting dispatch"); } }
     for n in ctx.declarations {
         let d = ctx.nodes[n];
         if d.tag == N_EXTERN_BLOCK { error_at(d.token, "not supported by goose-goose yet: extern blocks"); }
@@ -1077,12 +1104,17 @@ fn check_program() {
             if ctx.nodes[n].tag == N_FUNCTION && ctx.tokens[ctx.nodes[n].token].file == 0 && ctx.tokens[ctx.nodes[n].token].text == "main" { error_at(ctx.nodes[n].token, "program needs exactly one global fn main()"); }
         }
     }
-    // Fully annotated, non-generic top-level bodies are checked even unused.
-    // Generic and nested declarations remain demand-driven.
+    // Fully annotated, non-generic top-level bodies of the program's own
+    // package are checked even unused, as goose checks them. Generic and
+    // nested declarations remain demand-driven, and so do the standard
+    // library's and the declared packages': what a program does not use of
+    // them is never compiled, and goose has checked them where they are
+    // used.
     let original_symbols = ctx.symbols.len;
     for i in original_symbols {
         let s = ctx.symbols[i];
         if s.scope != 0 || (s.kind != 1 && s.kind != 3) { continue; }
+        if ctx.packages[ctx.sources[ctx.tokens[s.token].file].package].kind != PACKAGE_PROGRAM { continue; }
         let n = the_node(s.decl); let d = ctx.nodes[n];
         if d.tag == N_ALIAS { resolve_type(the_node(d.a), global_scope()); }
         if d.tag == N_ENUM { error_at(d.token, "not supported by goose-goose yet: enum type checking"); }
