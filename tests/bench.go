@@ -27,12 +27,11 @@
 //     the C, the same bytes 64-byte aligned at another address, timed more
 //     than 5% slower than the first in 3 to 11 functions a run, and code
 //     whose bytes had not changed crossed the gate from one link to the
-//     next). So each program is timed in several layouts (-layouts, 4 on
+//     next). So each program is timed in several layouts (-layouts, 8 on
 //     Linux): every timed function, the assembly and both copies of the C
-//     alike, starts at 16 * k bytes past a 64-byte boundary in layout k (0,
-//     16, 32, 48: every place a 16-byte aligned function can land in a
-//     line), and layouts 0 and 2 link the C copies first, 1 and 3 the
-//     assembly first. The C copies are compiled to assembly
+//     alike, starts 0, 16, 32 or 48 bytes past a 64-byte boundary (every
+//     place a 16-byte aligned function can land in a line), with the C
+//     copies linked first (layouts 0 to 3) or the assembly first (4 to 7). The C copies are compiled to assembly
 //     (-falign-functions=64 -falign-loops=32) and padded before each copy's
 //     label; the assembly's timing copies are the same files with `section
 //     .text align=64` and the padding before the label. A function's time
@@ -69,7 +68,7 @@
 //
 // Usage, from the repository's root (`make bench`):
 //
-//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 6] [-layouts 4] [-rule best] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-override a.asm,b.asm] [-work build/bench] [-tag name] programs...
+//	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as nasm] [-asflags '-f elf64'] [-runs 4] [-layouts 8] [-rule best] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-override a.asm,b.asm] [-work build/bench] [-tag name] programs...
 //
 // On Linux, -cpu N pins every timed run to that CPU with taskset. The
 // results go to the work directory: <tag>-functions.tsv, <tag>-programs.tsv,
@@ -111,8 +110,8 @@ var (
 	copt       = flag.String("copt", "-O2", "the C compiler's optimization flags, for both versions")
 	assembler  = flag.String("as", "nasm", "the assembler for the .asm files (nasm, or goose-asm's binary)")
 	asFlags    = flag.String("asflags", "", "the assembler's format flags (default: -f elf64 on Linux, -f macho64 --gprefix _ on macOS)")
-	runs       = flag.Int("runs", 6, "the timed runs of each function, mode and contender in each layout (at least 4), in two passes over the layouts")
-	layouts    = flag.Int("layouts", 0, "the layouts each function is timed in (1 to 4; default 4 on Linux, 1 elsewhere): layout k starts every timed function 16k bytes past a 64-byte boundary, the C copies linked first in even layouts and the assembly first in odd ones")
+	runs       = flag.Int("runs", 4, "the timed runs of each function, mode and contender in each layout (at least 4), in two passes over the layouts")
+	layouts    = flag.Int("layouts", 0, "the layouts each function is timed in (1 to 8; default 8 on Linux, 1 elsewhere): layout k starts every timed function 16 * (k % 4) bytes past a 64-byte boundary, the C copies linked first for k < 4 and the assembly first from 4 on")
 	ruleFlag   = flag.String("rule", "best", "how a function's layouts make its time on each side: best (each side's best layout median), median (the median of the layouts' medians) or paired (the median of the layouts' ratios)")
 	target     = flag.Duration("target", 2*time.Millisecond, "how long one timing of the first C copy takes, at least")
 	noise      = flag.Float64("noise", 0.05, "the gate's threshold: how much slower than its C a function may time, as a fraction")
@@ -229,25 +228,24 @@ func timingCflags() []string {
 	return append(cflags(), "-falign-functions=64", "-falign-loops=32")
 }
 
-// The layouts: 4 on Linux unless -layouts says otherwise, 1 on macOS (where
+// The layouts: 8 on Linux unless -layouts says otherwise, 1 on macOS (where
 // no timing counts, and the objects are Mach-O) and for -code-only.
 func layoutCount() int {
 	if *codeOnly || macho() {
 		return 1
 	}
-	if *layouts <= 0 {
-		return 4
-	}
-	if *layouts > 4 {
-		return 4
+	if *layouts <= 0 || *layouts > 8 {
+		return 8
 	}
 	return *layouts
 }
 
 // Layout k's offset of every timed function past a 64-byte boundary, and
-// whether it links the assembly before the C copies.
-func layoutOffset(k int) int { return (16 * k) % 64 }
-func asmFirst(k int) bool    { return k%2 == 1 }
+// whether it links the assembly before the C copies: the four offsets with
+// the C first, then with the assembly first, so that every offset meets
+// both orders.
+func layoutOffset(k int) int { return 16 * (k % 4) }
+func asmFirst(k int) bool    { return k >= 4 }
 
 var copyLabel = regexp.MustCompile(`(?m)^_?[cd]_gg_function_[0-9]+:`)
 
@@ -290,10 +288,52 @@ func linkFlags(args []string) []string {
 
 // A function in assembly, as h.c declares it extern.
 type signature struct {
-	id     string
-	result string
-	params []string // the last is the stack base, which nothing reads
-	goose  []string // the parameters' Goose types, from the .asm file's header
+	id          string
+	result      string
+	params      []string // the last is the stack base, which nothing reads
+	goose       []string // the parameters' Goose types, from the .asm file's header
+	gooseResult string   // and the result's
+}
+
+// Whether a function takes or returns memory (B2.3): a reference (&N), a
+// slice ([:]S) or a struct ({N}) among its header's types.
+func (s signature) memory() bool {
+	for _, g := range append(append([]string{}, s.goose...), s.gooseResult) {
+		if strings.HasPrefix(g, "&") || strings.HasPrefix(g, "[:]") || strings.HasPrefix(g, "{") {
+			return true
+		}
+	}
+	return false
+}
+
+// The result's type an .asm file's header names: `-> u32, line ...`.
+func gooseResult(asmFile string) string {
+	data, err := os.ReadFile(asmFile)
+	if err != nil {
+		return ""
+	}
+	line := strings.SplitN(string(data), "\n", 2)[0]
+	_, rest, ok := strings.Cut(line, ") -> ")
+	if !ok {
+		return ""
+	}
+	t, _, _ := strings.Cut(rest, ",")
+	return strings.TrimSpace(t)
+}
+
+// The types section of goose-goose's C (B2.3): its typedefs and packed
+// structs, between its runtime and its helpers.
+func typeSection(cText string) string {
+	start := strings.Index(cText, "static void gs_os_arg(")
+	if start < 0 {
+		return ""
+	}
+	start += strings.Index(cText[start:], "\n") + 1
+	end := strings.Index(cText[start:], "static void gg_quote(")
+	if end < 0 {
+		return ""
+	}
+	return cText[start : start+end]
 }
 
 var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
@@ -476,12 +516,14 @@ var modes = []string{"thr", "lat"}
 // function ids to time (all where absent). It prints `iters ID N` for each
 // function, then `t RUN ID MODE CONTENDER NS` for each timing (the whole
 // loop's nanoseconds, for N calls).
-func timingProgram(sigs []signature) string {
+func timingProgram(sigs []signature, types string) string {
 	var b strings.Builder
 	b.WriteString(`#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
+#include <setjmp.h>
 #include <time.h>
 #define N 512
 static uint64_t R[5][N];
@@ -491,7 +533,33 @@ static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 static volatile uint64_t sink;
 static void warm(uint64_t ns) { uint64_t end = now() + ns, x = 1; while (now() < end) { for (int i = 0; i < 1000; i++) x = x * 6364136223846793005u + 1; } sink = x; }
 `)
+	memory := false
 	for _, sig := range sigs {
+		if sig.memory() {
+			memory = true
+		}
+	}
+	if memory {
+		b.WriteString(`/* B2.3: functions of memory. The C's panics (its exit, renamed) return here while setup picks arguments that do not panic. */
+typedef struct { void *data; int64_t len; } gg_slice;
+typedef struct { unsigned char *base; int64_t len; } gg_header;
+typedef struct { unsigned char *base; size_t top, committed; } gg_stack;
+typedef struct { gg_header *header; gg_stack *stack; } gg_reference;
+`)
+		b.WriteString(types)
+		b.WriteString(`
+static jmp_buf bench_jump;
+static int bench_guard;
+_Noreturn void gg_bench_exit(int code) { if (bench_guard) longjmp(bench_jump, 1); exit(code); }
+/* 0, but only once x is known: the chain of a latency loop through a pointer. */
+static inline uint64_t zero_of(uint64_t x) { uint64_t z = x; __asm__ volatile("and $0, %0" : "+r"(z)); return z; }
+`)
+	}
+	for _, sig := range sigs {
+		if sig.memory() {
+			b.WriteString(memoryTimer(sig))
+			continue
+		}
 		n := len(sig.params) - 1
 		id := sig.id
 		fmt.Fprintf(&b, "typedef %s (*fp_%s)(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
@@ -522,6 +590,13 @@ static void warm(uint64_t ns) { uint64_t end = now() + ns, x = 1; while (now() <
 		fmt.Fprintf(&b, "static uint64_t time_%s(int mode, int who, long n) { fp_%s f = fps_%s[who]; uint64_t t0 = now(); sink += mode ? lat_%s(f, n) : thr_%s(f, n); return now() - t0; }\n",
 			id, id, id, id, id)
 	}
+	b.WriteString("static void setup_all(void) {\n")
+	for _, sig := range sigs {
+		if sig.memory() {
+			fmt.Fprintf(&b, "\tsetup_%s();\n", sig.id)
+		}
+	}
+	b.WriteString("}\n")
 	b.WriteString("typedef uint64_t (*timer)(int, int, long);\n")
 	b.WriteString("static const struct { int id; timer t; } fns[] = {\n")
 	for _, sig := range sigs {
@@ -542,6 +617,7 @@ int main(int argc, char **argv) {
 	}
 	/* No argument's low byte is 0, so that no width of it is a zero divisor (B2.2: a function that divides panics on one). */
 	for (int k = 0; k < 5; k++) for (int j = 0; j < N; j++) { R[k][j] = next(); if (!(R[k][j] & 0xff)) R[k][j] |= 1; }
+	setup_all();
 	warm(300000000u);
 	long iters[FNS];
 	for (int f = 0; f < FNS; f++) {
@@ -565,6 +641,105 @@ int main(int argc, char **argv) {
 	return 0;
 }
 `)
+	return b.String()
+}
+
+// The C flag that renames exit in a program's C where it has functions of
+// memory, so that the timing program's setup sees their panics.
+func exitFlag(memory bool) []string {
+	if memory {
+		return []string{"-Dexit=gg_bench_exit"}
+	}
+	return nil
+}
+
+// The timing of a function of memory (B2.3): its own 512 sets of arguments,
+// each checked on its C to run without a panic (an index or a slice's bounds
+// out of range), tried again where it panics; references and slices over
+// buffers of random bytes, a slice 16 to 64 elements long, integers below
+// 16 or 64 (so that most fall inside them), a struct of random bytes. The latency
+// loop chains each call to the last result through the first reference's or
+// slice's pointer (an `and` of the result with 0 added to it: a cycle, for
+// every contender alike), or through the first integer where there is none.
+func memoryTimer(sig signature) string {
+	var b strings.Builder
+	id := sig.id
+	n := len(sig.params) - 1
+	fmt.Fprintf(&b, "typedef %s (*fp_%s)(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "extern %s gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "extern %s d_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "static fp_%s volatile fps_%s[3] = {gg_function_%s, c_gg_function_%s, d_gg_function_%s};\n", id, id, id, id, id)
+	fmt.Fprintf(&b, "static uint64_t A_%s[%d][N]; static long L_%s[%d][N]; static unsigned char B_%s[%d][2048];\n", id, n+1, id, n+1, id, n+1)
+	var args []string
+	var draw []string
+	chained := -1
+	for k := 0; k < n; k++ {
+		goose := ""
+		if k < len(sig.goose) {
+			goose = sig.goose[k]
+		}
+		switch {
+		case strings.HasPrefix(goose, "&"):
+			args = append(args, fmt.Sprintf("(%s)(void *)(B_%s[%d] + Z%d)", sig.params[k], id, k, k))
+			if chained < 0 {
+				chained = k
+			}
+		case strings.HasPrefix(goose, "[:]"):
+			draw = append(draw, fmt.Sprintf("L_%s[%d][j] = 16 + (long)(next() %% 49);", id, k))
+			args = append(args, fmt.Sprintf("(gg_slice){B_%s[%d] + Z%d, L_%s[%d][j]}", id, k, k, id, k))
+			if chained < 0 {
+				chained = k
+			}
+		case strings.HasPrefix(goose, "{"):
+			args = append(args, fmt.Sprintf("({ %s s_; memcpy(&s_, &A_%s[%d][j], sizeof s_ < 8 ? sizeof s_ : 8); s_; })", sig.params[k], id, k))
+			draw = append(draw, fmt.Sprintf("A_%s[%d][j] = next();", id, k))
+		case goose == "bool":
+			draw = append(draw, fmt.Sprintf("A_%s[%d][j] = next() & 1;", id, k))
+			args = append(args, fmt.Sprintf("(%s)(A_%s[%d][j]%s)", sig.params[k], id, k, "ZS"+strconv.Itoa(k)))
+		default:
+			draw = append(draw, fmt.Sprintf("A_%s[%d][j] = next() & ((next() & 1) ? 15 : 63);", id, k))
+			args = append(args, fmt.Sprintf("(%s)(A_%s[%d][j]%s)", sig.params[k], id, k, "ZS"+strconv.Itoa(k)))
+		}
+	}
+	args = append(args, "0")
+	// The arguments of set j, chained (lat) or not (thr): Zk is the
+	// pointer's offset, ZSk the integer's chain.
+	expand := func(lat bool) string {
+		out := strings.Join(args, ", ")
+		for k := 0; k < n; k++ {
+			z, zs := "0", ""
+			if lat && k == chained {
+				z = "zero_of(x)"
+			}
+			if lat && chained < 0 && k == 0 {
+				zs = " ^ x"
+			}
+			out = strings.ReplaceAll(out, fmt.Sprintf("Z%d)", k), z+")")
+			out = strings.ReplaceAll(out, fmt.Sprintf("Z%d,", k), z+",")
+			out = strings.ReplaceAll(out, "ZS"+strconv.Itoa(k)+")", zs+")")
+		}
+		return out
+	}
+	value := func(call string) string {
+		switch {
+		case sig.result == "void":
+			return "(" + call + ", (uint64_t)0)"
+		case strings.HasPrefix(sig.gooseResult, "{"):
+			return fmt.Sprintf("({ %s r_ = %s; uint64_t v_ = 0; memcpy(&v_, &r_, sizeof r_ < 8 ? sizeof r_ : 8); v_; })", sig.result, call)
+		}
+		return "(uint64_t)" + call
+	}
+	fmt.Fprintf(&b, "static void setup_%s(void) {\n\tfor (int k = 0; k <= %d; k++) for (int i = 0; i < 2048; i++) B_%s[k][i] = (unsigned char)next();\n", id, n, id)
+	fmt.Fprintf(&b, "\tfor (long j = 0; j < N; j++) {\n\t\tint ok = 0;\n\t\tfor (int tries = 0; tries < 4096 && !ok; tries++) {\n")
+	for _, d := range draw {
+		b.WriteString("\t\t\t" + d + "\n")
+	}
+	fmt.Fprintf(&b, "\t\t\tbench_guard = 1;\n\t\t\tif (!setjmp(bench_jump)) { uint64_t x = 0; sink += %s; ok = 1; }\n\t\t\tbench_guard = 0;\n\t\t}\n", value(fmt.Sprintf("c_gg_function_%s(%s)", id, expand(false))))
+	fmt.Fprintf(&b, "\t\tif (!ok) { fprintf(stderr, \"bench: gg_function_%s: no arguments that do not panic\\n\"); exit(3); }\n\t}\n}\n", id)
+	fmt.Fprintf(&b, "__attribute__((noinline)) static uint64_t thr_%s(fp_%s f, long n) { uint64_t x = 0; for (long i = 0; i < n; i++) { long j = i & (N - 1); x += %s; } return x; }\n", id, id, value("f("+expand(false)+")"))
+	fmt.Fprintf(&b, "__attribute__((noinline)) static uint64_t lat_%s(fp_%s f, long n) { uint64_t x = 0; for (long i = 0; i < n; i++) { long j = i & (N - 1); x = %s; } return x; }\n", id, id, value("f("+expand(true)+")"))
+	fmt.Fprintf(&b, "static uint64_t time_%s(int mode, int who, long n) { fp_%s f = fps_%s[who]; uint64_t t0 = now(); sink += mode ? lat_%s(f, n) : thr_%s(f, n); return now() - t0; }\n", id, id, id, id, id)
 	return b.String()
 }
 
@@ -727,6 +902,15 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	}
 	for k := range sigs {
 		sigs[k].goose = gooseParams(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
+		sigs[k].gooseResult = gooseResult(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
+	}
+	// A program with functions of memory has its C's panics return to the
+	// timing program while it picks arguments that do not panic.
+	memory := false
+	for _, sig := range sigs {
+		if sig.memory() {
+			memory = true
+		}
 	}
 	if len(sigs) != len(files) {
 		return nil, fmt.Errorf("%s: h.c declares %d functions extern, and there are %d .asm files", name, len(sigs), len(files))
@@ -750,7 +934,7 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		if err := os.WriteFile(src, []byte(renamedC(string(cText), prefix, sigs)), 0o644); err != nil {
 			return nil, err
 		}
-		if err := build(*cc, append(timingCflags(), "-c", "-o", obj, src)...); err != nil {
+		if err := build(*cc, append(append(timingCflags(), exitFlag(memory)...), "-c", "-o", obj, src)...); err != nil {
 			return nil, err
 		}
 		cObjects = append(cObjects, obj)
@@ -762,7 +946,7 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 			continue
 		}
 		asmSrc := filepath.Join(dir, prefix+"funcs.s")
-		if err := build(*cc, append(timingCflags(), "-S", "-o", asmSrc, src)...); err != nil {
+		if err := build(*cc, append(append(timingCflags(), exitFlag(memory)...), "-S", "-o", asmSrc, src)...); err != nil {
 			return nil, err
 		}
 		asmText, err := os.ReadFile(asmSrc)
@@ -794,11 +978,11 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err := os.WriteFile(hSrc, append([]byte("#define main gg_program_main_h\n"), hText...), 0o644); err != nil {
 		return nil, err
 	}
-	if err := build(*cc, append(timingCflags(), "-c", "-o", hObj, hSrc)...); err != nil {
+	if err := build(*cc, append(append(timingCflags(), exitFlag(memory)...), "-c", "-o", hObj, hSrc)...); err != nil {
 		return nil, err
 	}
 	timingC := filepath.Join(dir, "timing.c")
-	if err := os.WriteFile(timingC, []byte(timingProgram(sigs)), 0o644); err != nil {
+	if err := os.WriteFile(timingC, []byte(timingProgram(sigs, typeSection(string(cText)))), 0o644); err != nil {
 		return nil, err
 	}
 	timingObj := filepath.Join(dir, "timing.o")
@@ -1097,7 +1281,7 @@ func main() {
 	if *codeOnly {
 		fmt.Printf("bench: %s (%s) %s; assembler %s %s; the code alone, nothing timed\n", *cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "))
 	} else {
-		fmt.Printf("bench: %s (%s) %s; assembler %s %s; %d layouts (functions 0, 16, 32, 48 bytes past a 64-byte boundary, the C or the assembly linked first); %d runs of %v a timing in each, median; rule %s; gate %.1f%%; %s/%s",
+		fmt.Printf("bench: %s (%s) %s; assembler %s %s; %d layouts (functions 0, 16, 32, 48 bytes past a 64-byte boundary, each with the C or the assembly linked first); %d runs of %v a timing in each, median; rule %s; gate %.1f%%; %s/%s",
 			*cc, ccVersion, *copt, *assembler, strings.Join(assemblerFlags(), " "), layoutCount(), *runs, *target, *ruleFlag, *noise*100, runtime.GOOS, runtime.GOARCH)
 		if *cpu >= 0 {
 			fmt.Printf(", pinned to CPU %d", *cpu)
