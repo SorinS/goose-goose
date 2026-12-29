@@ -390,6 +390,67 @@ optimize it as today, so the program can't get slower.
 10. **AArch64.** The same backend for Apple silicon and Linux arm64, with
     NEON and SVE2, on DeepMind's model.
 
+## CPU instructions beyond the integer core
+
+Goose has no intrinsics, vector types or inline assembly: it reaches a CPU
+instruction the way it reaches any C function, through `extern fn`.
+goose-crypto does so today, through the externs of its `cpu_detail`
+namespace, implemented in `bignum/src/cpu.c`:
+- AES one round at a time (`aes_enc` = `gslc_aes_enc`, `aes_enc_last`,
+  `aes_dec`, `aes_dec_last`, `aes_imc`), and the carry-less multiply
+  `clmul`;
+- the wide multiply and carry chains of bignum (`mul_wide`, `add_carry`,
+  `sub_borrow`);
+- whole loops in C: the AES modes (GCM, CTR, CBC, CFB, OFB, XTS), ChaCha20,
+  ChaCha20-Poly1305, and SHA-1, SHA-256 and SHA-512 blocks;
+- constant-time helpers: barriers, zeroizing, stack scrubbing.
+
+The plan keeps that interface and changes what goose-goose does with the
+calls.
+
+- **goose builds don't change:** each extern stays a call into `cpu.c`, so
+  everything still builds without goose-goose.
+- **goose-goose compiles the known externs to instructions.** It recognizes
+  goose-crypto's C names, so the library doesn't change:
+  - `aes_enc` becomes `aesenc` on x86-64 and the matching AESE/AESMC
+    sequence on AArch64; likewise the other rounds, and `clmul` becomes
+    `pclmulqdq` or `pmull`;
+  - `mul_wide`, `add_carry` and `sub_borrow` become `mul`, `adc` and `sbb`
+    (`umulh`, `adcs` and `sbcs` on AArch64);
+  - there is no call, and the AES state stays in a vector register from one
+    round to the next. This needs a 128-bit value in the IR and vector
+    register allocation;
+  - goose-crypto's runtime CPU check still chooses the path, so the
+    instructions run only where the processor has them;
+  - the constant-time helpers stay calls: their guarantee rests on the
+    compiler not seeing inside them.
+- **What it buys:** because each instruction costs a call from Goose,
+  goose-crypto's fast loops are C today, outside the proofs. With the
+  instructions free, they can be Goose, which hiss translates and Graken
+  proves.
+- **Proofs:** hiss translates an `extern fn` as an opaque declaration (a
+  pending hiss change). Each instruction-backed extern then gets a meaning
+  in Lean: a reference definition, such as FIPS-197's AES round, proved
+  once to equal the instruction's semantics.
+  - Kraken's semantics define `AESENC`, `AESENCLAST`, `PCLMULQDQ` and
+    `SHA256RNDS2`, and X86WP has step rules for AES-NI, `PCLMULQDQ`, SHA-NI
+    and the SSE integer forms.
+  - DeepMind's AArch64 model has AES, PMULL and SHA, among the forms
+    checked on the M1 and Graviton4.
+- **Data-parallel code is a different matter.** ChaCha20 over several
+  blocks, base64 and hex are loops, written with Goose's `simd fn` and
+  `simd for`. Every version computes exactly what the scalar code does, so
+  the proofs target the scalar spec, and goose-goose vectorizes them later
+  (Loops, under Optimization). Until then they stay in C, where the C
+  compilers vectorize them.
+- **Fallback:** proved assembly kernels (agent-written kernels, under
+  Optimization) behind the same externs, for code the compiler can't match
+  yet. The Goose source doesn't change either way.
+- **First step,** after B2.4 and once the front end reads goose-crypto:
+  AES-128 encryption, ten `aes_enc` rounds, compiled to inline
+  instructions, timed against goose's call per round, and proved against
+  FIPS-197.
+
 ## Trust
 
 | Part | How it's checked |
