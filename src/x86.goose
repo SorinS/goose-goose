@@ -87,10 +87,23 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
         if now.asm_dry { now.asm_count++; }
         return;
     }
+    if mnemonic == "ret" { ret_padding(); }
     uop_cache_count(save_text(mnemonic), save_text(operands));
     if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
+}
+// Before a ret that would end at a multiple of 16 bytes from the
+// function's start, where from a start at 0 or at 16 of a 32-byte window it
+// ends at a window's boundary (Intel's JCC erratum keeps that window out of
+// the µop cache): `mov ecx, ecx`, two bytes of nothing a caller reads, which
+// Doppio's decoder reads (it has no nop). Not counted among the
+// instructions a variant is chosen by. compare's br_eq_i16, 16 bytes, timed
+// 17% slower than GCC's code from a start at 16 or 48.
+fn ret_padding() {
+    if now.asm_epilogue || (now.uop_offset + 1) % 16 != 0 { return; }
+    uop_cache_count("mov", "ecx, ecx");
+    if !now.asm_dry { format(ctx.asm_text, "\tmov\tecx, ecx\n"); }
 }
 // Whether imul's operands are two registers (no immediate).
 fn imul_registers(operands: const u8[:]) -> bool {
@@ -226,6 +239,7 @@ fn flush_buffer() {
     paired_shifts();
     for k in 0..ctx.asm_buffer_m.len {
         let m = ctx.asm_buffer_m[k]; let o = ctx.asm_buffer_o[k];
+        if m == "ret" { ret_padding(); }
         uop_cache_count(m, o);
         if !now.asm_dry {
             if o.len == 0 { format(ctx.asm_text, "\t", m, "\n"); }
@@ -2455,21 +2469,55 @@ fn callee_saved(mask: i64) -> i64 {
     return m;
 }
 // Each block's best of the variants, in dry runs: false where none fits.
+// The µop cache's count so far (uop_cache_count), saved and restored around
+// a block's dry runs.
+struct UopState { offset: i64, fuses: bool, ways: i64, window0: i64, used0: i64, room0: i64, window16: i64, used16: i64, room16: i64, total: i64, jcc: i64, last: i64 }
+fn uop_save() -> UopState {
+    return UopState { offset: now.uop_offset, fuses: now.uop_fuses, ways: now.uop_ways, window0: now.uop_window0, used0: now.uop_used0, room0: now.uop_room0, window16: now.uop_window16, used16: now.uop_used16, room16: now.uop_room16, total: now.uop_total, jcc: now.uop_jcc, last: now.uop_last };
+}
+fn uop_restore(u: UopState) {
+    now.uop_offset = u.offset; now.uop_fuses = u.fuses; now.uop_ways = u.ways; now.uop_window0 = u.window0; now.uop_used0 = u.used0; now.uop_room0 = u.room0;
+    now.uop_window16 = u.window16; now.uop_used16 = u.used16; now.uop_room16 = u.room16; now.uop_total = u.total; now.uop_jcc = u.jcc; now.uop_last = u.last;
+}
+// Each block's best of the variants, in dry runs: false where none fits.
+// The fewest instructions win, and of those (b2-memory) the code that keeps
+// the µop cache fitting from both starts, then the fewest ways, then the
+// fewest extensions in place: the count runs on from the blocks before,
+// after the prologue as far as it is known (the pushes of the registers the
+// variables take, the frame, the entry's moves), so that a jump or a ret
+// that would end at a 32-byte boundary (compare's br_eq_i16, 16 bytes,
+// timed 17% to 18% slower than GCC's code from a start at 16 or 48) loses
+// to a variant as long that does not.
 fn flow_choose(entry: i64) -> bool {
+    uop_cache_reset();
+    now.asm_dry = true;
+    var saved = 0;
+    for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { saved |= 1 << ctx.ir_vars[v].register; } }
+    for r in [RBX, R12, R13, R14, R15] { if saved & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
+    if now.flow_slots > 0 || now.flow_max_args > 6 { x86("sub", "rsp, 8"); }
+    for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
+    entry_moves();
+    now.asm_dry = false;
+    var state = uop_save();
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
-        var best = -1; var fewest = 0; var least_inplace = 0;
+        var best = -1; var fewest = 0; var least_inplace = 0; var best_cached = false; var least_ways = 0;
+        var best_state = state;
         let extra = if cl_orders(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast) { 96 } else { 0 };
         for strategy in 144 + extra {
             let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
             now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
             strategy_flags(strategy, 144);
+            uop_restore(state);
             let fits = assemble_block(b, now.opt_first, ret, b == entry);
             now.asm_dry = false;
-            if fits && (best < 0 || now.asm_count < fewest || (now.asm_count == fewest && now.asm_inplace < least_inplace)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; }
+            let cached = uop_cache_fits();
+            let better = now.asm_count < fewest || (now.asm_count == fewest && ((cached && !best_cached) || (cached == best_cached && (now.uop_total < least_ways || (now.uop_total == least_ways && now.asm_inplace < least_inplace)))));
+            if fits && (best < 0 || better) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; best_cached = cached; least_ways = now.uop_total; best_state = uop_save(); }
         }
         if best < 0 { return false; }
         ctx.ir_blocks[b].strategy = best;
+        state = best_state;
     }
     return true;
 }
@@ -2739,6 +2787,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] { if kinds & (1 << k) != 0 { called.push(-1 - k); } }
     for c in called { format(ctx.asm_text, "extern ", if c >= 0 { save_text(str("gg_function_", c)) } else { helper_name(-1 - c) }, "\n"); }
     format(ctx.asm_text, name, ":\n");
+    uop_cache_reset();
     for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
     if now.flow_frame > 0 { x86("sub", str("rsp, ", now.flow_frame)); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
@@ -2759,10 +2808,18 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     }
     now.asm_eliminable = false;
     if has_epilogue() {
+        // The ret after the pops, padded before the epilogue where it would
+        // end at a multiple of 16 bytes (ret_padding).
+        var length = 1;
+        if now.flow_frame > 0 { length += instruction_bytes("add", save_text(str("rsp, ", now.flow_frame))); }
+        for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { length += if r >= 8 { 2 } else { 1 }; } }
+        if (now.uop_offset + length) % 16 == 0 { uop_cache_count("mov", "ecx, ecx"); format(ctx.asm_text, "\tmov\tecx, ecx\n"); }
+        now.asm_epilogue = true;
         format(ctx.asm_text, ".Lret:\n");
         if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
         for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
         x86("ret", "");
+        now.asm_epilogue = false;
     }
     // The panic paths, of a zero divisor and (B2.3) of an index or a
     // slice's bounds: the runtime's gg_fail with its message, from a 16-byte
