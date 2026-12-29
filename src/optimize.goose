@@ -139,6 +139,11 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
         }
         return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: some_value(count_constant(n)) });
     }
+    // & and | of two comparisons of the same operands.
+    if (op == IR_AND || op == IR_OR) && bits == 8 {
+        let k = combined_compare(op, first, the_value(second));
+        if k.past > 0 { return the_value(k); }
+    }
     // + - * & | ^, with a constant second where the operation commutes.
     var a = first; var b = the_value(second);
     let commutes = op != IR_SUB;
@@ -566,13 +571,83 @@ fn comparison(op: i64, first: ValueId, second: ValueId) -> ValueId {
         if c == 1 && o == IR_LT { o = IR_EQ; b = constant(p.bits, false, 0); }
         if c == 1 && o == IR_GE { o = IR_NE; b = constant(p.bits, false, 0); }
     }
+    // Against the type's least or greatest value: a constant, or == and !=.
+    if q.op == IR_CONST {
+        let c = wrapped(q.constant, p.bits, p.signed);
+        let least = if p.signed { wrapped((1 as u64) << (p.bits - 1), p.bits, true) } else { 0 as u64 };
+        let most = if p.signed { ((1 as u64) << (p.bits - 1)) - 1 } else { width_mask(p.bits) };
+        if (o == IR_LT && c == least) || (o == IR_GT && c == most) { return constant(8, false, 0); }
+        if (o == IR_GE && c == least) || (o == IR_LE && c == most) { return constant(8, false, 1); }
+        if (o == IR_LE && c == least) || (o == IR_GE && c == most) { o = IR_EQ; }
+        if (o == IR_GT && c == least) || (o == IR_LT && c == most) { o = IR_NE; }
+    }
     return numbered(IrValue { op: o, bits: 8, signed: false, a: some_value(a), b: some_value(b), boolean: true });
 }
+// What comparison c says of comparison y, where c holds (holds true) or
+// does not: 1 that y holds, 0 that it does not, -1 neither (or another
+// operand).
+fn decided(x: IrValue, holds: bool, y: ValueId) -> i64 {
+    let z = ctx.ir_values[y];
+    if !is_compare(z.op) { return -1; }
+    var zo = z.op;
+    if x.a.past == z.b.past && x.b.past == z.a.past { zo = swapped_compare(zo); }
+    else if x.a.past != z.a.past || x.b.past != z.b.past { return -1; }
+    let known = if holds { outcomes(x.op) } else { 7 & ~outcomes(x.op) };
+    if known & outcomes(zo) == 0 { return 0; }
+    if known & ~outcomes(zo) == 0 { return 1; }
+    return -1;
+}
+// The outcomes (less 1, equal 2, greater 4) where comparison op holds, and
+// the comparison of such a set (-1 for none or all).
+fn outcomes(op: i64) -> i64 {
+    if op == IR_EQ { return 2; }
+    if op == IR_NE { return 5; }
+    if op == IR_LT { return 1; }
+    if op == IR_LE { return 3; }
+    if op == IR_GT { return 4; }
+    return 6;
+}
+fn of_outcomes(m: i64) -> i64 {
+    if m == 1 { return IR_LT; }
+    if m == 2 { return IR_EQ; }
+    if m == 3 { return IR_LE; }
+    if m == 4 { return IR_GT; }
+    if m == 5 { return IR_NE; }
+    if m == 6 { return IR_GE; }
+    return -1;
+}
+// Two comparisons of the same operands combined by & or |: one comparison
+// of the outcomes either or both admit, or a constant; none otherwise.
+fn combined_compare(op: i64, first: ValueId, second: ValueId) -> MaybeValue {
+    let x = ctx.ir_values[first]; let y = ctx.ir_values[second];
+    if !is_compare(x.op) || !is_compare(y.op) { return MaybeValue {}; }
+    var yo = y.op;
+    if x.a.past == y.b.past && x.b.past == y.a.past { yo = swapped_compare(yo); }
+    else if x.a.past != y.a.past || x.b.past != y.b.past { return MaybeValue {}; }
+    let m = if op == IR_AND { outcomes(x.op) & outcomes(yo) } else { outcomes(x.op) | outcomes(yo) };
+    if m == 0 { return some_value(constant(8, false, 0)); }
+    if m == 7 { return some_value(constant(8, false, 1)); }
+    return some_value(comparison(of_outcomes(m), the_value(x.a), the_value(x.b)));
+}
 // c ? a : b: a constant condition taking an arm, two arms alike one.
-fn selection(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
+recursive fn selection(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
     let x = ctx.ir_values[c];
     if x.op == IR_CONST { return if x.constant != 0 { a } else { b }; }
     if a == b { return a; }
+    // An arm that is a select on a comparison of the same operands, which
+    // the condition decides: its arm.
+    if is_compare(x.op) {
+        let p = ctx.ir_values[a];
+        if p.op == IR_SELECT {
+            let d = decided(x, true, the_value(p.c));
+            if d >= 0 { return selection(c, if d == 1 { the_value(p.a) } else { the_value(p.b) }, b); }
+        }
+        let q = ctx.ir_values[b];
+        if q.op == IR_SELECT {
+            let d = decided(x, false, the_value(q.c));
+            if d >= 0 { return selection(c, a, if d == 1 { the_value(q.a) } else { the_value(q.b) }); }
+        }
+    }
     let y = ctx.ir_values[a];
     let z = ctx.ir_values[b];
     // c ? 1 : 0 is c, 0 or 1 in its register; c ? 0 : 1 is !c.
