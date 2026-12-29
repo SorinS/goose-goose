@@ -328,6 +328,23 @@ fn factored(bits: i64, signed: bool, mark: i64) {
         i++;
     }
 }
+// When the added terms after `mark` (before `limit`) but term `skip` are
+// ready at the latest, as their depth says, a coefficient other than 1
+// counting a product's three cycles; -1 where there are none.
+fn term_ready(skip: i64, bits: i64, mark: i64, limit: i64) -> i64 {
+    var latest = -1;
+    var i = mark;
+    while i < limit {
+        let k = ctx.ir_terms[i].count;
+        if i != skip && k != 0 && !subtracted(k, bits) {
+            var d = ctx.ir_values[ctx.ir_terms[i].value].depth;
+            if k != 1 { d = d + 3; }
+            if d > latest { latest = d; }
+        }
+        i++;
+    }
+    return latest;
+}
 // Whether a term counted k times (k reduced to the width) is better
 // subtracted, counted -k times: where -k is smaller and a product by it
 // costs less than imul (1, a power of two, 3, 5, 9), as a subtraction or a
@@ -549,11 +566,16 @@ recursive fn chain(v: ValueId) -> ValueId {
         }
         // 7x beside another term added is 8x, lea's index of the sum, less
         // x: two instructions where 7x alone takes two and its sum a third.
+        // But the sum and the subtraction then come after the other terms,
+        // a cycle more on their path: where they are ready later than x by
+        // more than a cycle, 7x is computed beside them instead, as clang
+        // does (mul's sum_i16, a * 17 + b * 7, timed 14% slower in latency
+        // as (17a + 8b) - b).
         if added >= 2 {
             let terms = ctx.ir_terms.len;
             i = mark;
             while i < terms {
-                if ctx.ir_terms[i].count == 7 {
+                if ctx.ir_terms[i].count == 7 && term_ready(i, bits, mark, terms) <= ctx.ir_values[ctx.ir_terms[i].value].depth + 1 {
                     ctx.ir_terms[i].count = 8;
                     ctx.ir_terms.push(IrTerm { value: ctx.ir_terms[i].value, count: width_mask(bits) });
                 }
@@ -906,6 +928,10 @@ fn decomposed(x: ValueId, c: u64, bits: i64, signed: bool) -> MaybeValue {
         }
     }
     if a >= 7 && power_of_two(a + 1) { return some_value(placed_value(IR_SUB, bits, signed, placed_shift(bits, signed, x, log2((a + 1) as! u64)), some_value(x))); }
+    // 17x is 9x + 8x, two leas ([x + x*8], then [t + x*8]), where 16x + x
+    // takes a copy of x, a shift and an add: mul's sum_i16, a * 17 + b * 7,
+    // timed 16% slower in throughput than GCC's code with the copy.
+    if a == 17 { return some_value(placed_value(IR_ADD, bits, signed, placed_times(bits, signed, x, 9), some_value(placed_shift(bits, signed, x, 3)))); }
     if a >= 17 && power_of_two(a - 1) { return some_value(placed_value(IR_ADD, bits, signed, placed_shift(bits, signed, x, log2((a - 1) as! u64)), some_value(x))); }
     return MaybeValue {};
 }
