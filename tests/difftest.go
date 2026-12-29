@@ -11,15 +11,18 @@
 // All three must match exactly. Then
 //
 //	(d) each function in assembly is called from C, as an extern function
-//	    of 64-bit arguments and result, with random arguments whose bits
-//	    above their type are random too, as SysV allows, against its C
-//	    version from (b) called as declared. rax must hold what the
-//	    backend's convention promises, no less: an 8- or 16-bit result's
-//	    low 8 or 16 bits, whatever is above them (SysV promises no more, and
-//	    C callers extend the result themselves); a 32-bit result
-//	    zero-extended (the proofs' contract); a 64-bit one whole. (c) cannot
-//	    see this, since C callers pass 8-, 16- and 32-bit arguments already
-//	    extended and extend what they read.
+//	    of 64-bit arguments and result, with random arguments as the
+//	    backend's convention allows them, against its C version from (b)
+//	    called as declared: a 32-bit argument's upper half random, as SysV
+//	    allows; an 8- or 16-bit one extended to 32 bits as its type is, as
+//	    both C compilers' callers pass it (the de facto rule clang's
+//	    callees rely on, which the backend takes too), with bits 32 to 63
+//	    random. rax must hold what the convention promises, no less: an 8-
+//	    or 16-bit result's low 8 or 16 bits, whatever is above them (SysV
+//	    promises no more, and C callers extend the result themselves); a
+//	    32-bit result zero-extended (the proofs' contract); a 64-bit one
+//	    whole. (c) cannot see this, since C callers pass 32-bit arguments
+//	    with a clean upper half too and extend what they read.
 //
 // Before (c) is linked, every .asm file is
 // checked against the form Graken's asm_text_nasm reads (goose-graken's
@@ -740,6 +743,12 @@ static uint64_t pick(void) {
 	uint64_t mask = w == 64 ? ~(uint64_t)0 : (((uint64_t)1 << w) - 1);
 	return (next() & ~mask) | (edges[(r >> 3) % (sizeof edges / sizeof edges[0])] & mask);
 }
+/* An 8- or 16-bit argument as a C caller passes it: extended to 32 bits as its type is; bits 32 to 63 stay random. */
+#define HIGH(a) ((a) & ~(uint64_t)0xffffffffu)
+static uint64_t ext_int8_t(uint64_t a) { return HIGH(a) | (uint32_t)(int32_t)(int8_t)a; }
+static uint64_t ext_uint8_t(uint64_t a) { return HIGH(a) | (uint32_t)(uint8_t)a; }
+static uint64_t ext_int16_t(uint64_t a) { return HIGH(a) | (uint32_t)(int32_t)(int16_t)a; }
+static uint64_t ext_uint16_t(uint64_t a) { return HIGH(a) | (uint32_t)(uint16_t)a; }
 `)
 	for _, sig := range sigs {
 		n := len(sig.params) - 1
@@ -752,7 +761,12 @@ static uint64_t pick(void) {
 		fmt.Fprintf(&b, "static int check_%s(long calls) {\n\tint bad = 0;\n\tfor (long k = 0; k < calls; k++) {\n", sig.id)
 		var args, typed, format, show []string
 		for k := 0; k < n; k++ {
-			fmt.Fprintf(&b, "\t\tuint64_t a%d = pick();\n", k)
+			switch sig.params[k] {
+			case "int8_t", "uint8_t", "int16_t", "uint16_t":
+				fmt.Fprintf(&b, "\t\tuint64_t a%d = ext_%s(pick());\n", k, sig.params[k])
+			default:
+				fmt.Fprintf(&b, "\t\tuint64_t a%d = pick();\n", k)
+			}
 			args = append(args, fmt.Sprintf("a%d", k))
 			typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
 			format = append(format, "%#llx")
