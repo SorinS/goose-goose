@@ -1873,14 +1873,15 @@ fn reaches(from: SpecId, to: SpecId) -> bool {
     return false;
 }
 // Whether a division the optimizer left (in the blocks laid out) is by a
-// constant: one not a power of two, which it would have made a shift.
+// constant (one not a power of two, which it would have made a shift) or
+// of 8 or 16 bits.
 fn flow_divides_by_constant() -> bool {
     for k in now.flow_order..ctx.flow_order.len {
         let blk = ctx.ir_blocks[ctx.flow_order[k]];
         var i = blk.sfirst;
         while i <= blk.slast {
             let x = ctx.ir_values[i];
-            if (x.op == IR_UDIV || x.op == IR_UMOD) && ctx.ir_values[the_value(x.b)].op == IR_CONST { return true; }
+            if (x.op == IR_UDIV || x.op == IR_UMOD) && (ctx.ir_values[the_value(x.b)].op == IR_CONST || x.bits < 32) { return true; }
             i++;
         }
     }
@@ -2033,8 +2034,13 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     if !now.flow_all && !kept { now.flow_mode = false; return false; }
     // And a division by a constant other than a power of two stays in C: the
     // C compilers multiply by its reciprocal, a few cycles, where div takes
-    // some 26 (README).
+    // some 26; and so does one of 8 or 16 bits, which clang divides with
+    // div of 8 or 16 bits, some 3 cycles sooner than div of 32 (and which no
+    // X86WP rule steps yet). (README.)
     if !now.flow_all && flow_divides_by_constant() { now.flow_mode = false; return false; }
+    // And a function some of whose variables live in stack slots: the C
+    // compilers' allocators spill better, or not at all (README).
+    if !now.flow_all && now.flow_slots > 0 { now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.
