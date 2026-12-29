@@ -81,7 +81,7 @@ fn argument_register(index: i64) -> i64 {
 fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     // What writes the flags forgets the comparison they held (flow mode's
     // reuse of a comparison by a second cmov, setcc or jcc).
-    if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; }
+    if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; now.flags_arith = -1; }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     if mnemonic[0] == 'j' && mnemonic != "jmp" { now.flow_branches++; }
     if mnemonic.len > 4 && mnemonic[..4] == "cmov" { now.flow_cmovs++; }
@@ -932,7 +932,7 @@ fn select_binary(i: i64) {
         let d = in_place(a, ra, i, width);
         let before = ctx.asm_bits[d];
         x86(mnemonic, str(x86_register(d, width), ", ", if logic { immediate(right, width) } else { arithmetic_immediate(right, width) }));
-        if logic { set_bits(d, logic_bits(x.op, before, value_bits(right.constant, width), width)); note_logic(i, width); } else { wrote(d, width); }
+        if logic { set_bits(d, logic_bits(x.op, before, value_bits(right.constant, width), width)); note_logic(i, width); } else { wrote(d, width); note_arith(i, width); }
         define(i, d); return;
     }
     let ra = operand_register(a, i, width); let rb = operand_register(b, i, width);
@@ -946,7 +946,7 @@ fn select_binary(i: i64) {
         d = in_place(a, ra, i, width);
         x86(mnemonic, str(x86_register(d, width), ", ", x86_register(rb, width)));
     }
-    if logic { set_bits(d, logic_bits(x.op, p, q, width)); note_logic(i, width); } else { wrote(d, width); }
+    if logic { set_bits(d, logic_bits(x.op, p, q, width)); note_logic(i, width); } else { wrote(d, width); if x.op != IR_MUL { note_arith(i, width); } }
     define(i, d);
 }
 // A sum, where lea computes it better than add: into another register
@@ -1610,6 +1610,10 @@ fn value_register(v: ValueId, i: i64, width: i64) -> i64 { return operand_regist
 // set them as test of v with itself would (SF and ZF of the result, OF and
 // CF clear), at its width.
 fn note_logic(v: i64, width: i64) { now.flags_logic = v; now.flags_width = width; }
+// B2.4: what add and sub leave in the flags: ZF of the result, which a
+// comparison of it with 0 for == or != reads (OF and CF are the operation's,
+// not a test's).
+fn note_arith(v: i64, width: i64) { now.flags_arith = v; now.flags_arith_width = width; }
 // The comparison instruction, unless the flags already hold it: the same
 // values compared the same way at the same width (`key`), or a test of a
 // value with itself just after a logic instruction computed it at that
@@ -1669,6 +1673,10 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
     now.asm_scratch |= 1 << rp;
     if qy2.op == IR_CONST && qy2.home < 0 {
         let key = save_text(str("cmp ", p, " k", c, " ", width));
+        // (B2.4) == or != 0 of a sum or difference of 32 or 64 bits just
+        // computed: the ZF its add or sub left, no test (of 8 or 16 bits,
+        // computed in 32, the flags are not the type's).
+        if c == 0 && (o == IR_EQ || o == IR_NE) && now.flags_arith == p && now.flags_arith_width == width && x.bits == width { now.flags_key = key; return cc; }
         if c == 0 { compare_instruction("test", str(x86_register(rp, width), ", ", x86_register(rp, width)), key, p, width); return cc; }
         if width == 64 && immediate_fits(c, 64) { compare_instruction("cmp", str(x86_register(rp, 64), ", ", c as! i64), key, -1, width); return cc; }
         if width == 32 { compare_instruction("cmp", str(x86_register(rp, 32), ", ", c), key, -1, width); return cc; }
@@ -2417,7 +2425,7 @@ fn emit_moves(busy: i64) {
 fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_cl_value = -1; now.asm_cl_mask = 0;
     now.asm_last = last; now.asm_pair_value = -1; now.asm_pair_register = -1; now.asm_tested = -1;
-    now.flags_from = -1; now.flags_logic = -1; now.flags_key = "";
+    now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; now.flags_arith = -1;
     now.asm_hoist_register = -1; now.asm_hoist_until = -1;
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     var i = first;

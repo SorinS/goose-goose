@@ -1464,6 +1464,16 @@ recursive fn flow_statement(n: NodeId) {
     if x.tag == N_FOR { flow_for(n); return; }
     flow_fail();
 }
+// Whether a part names a symbol.
+recursive fn flow_refers(part: MaybeNode, s: SymbolId) -> bool {
+    if part.past == 0 { return false; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_NAME && x.symbol.past > 0 && the_symbol(x.symbol) == s { return true; }
+    if flow_refers(x.a, s) || flow_refers(x.b, s) || flow_refers(x.c, s) { return true; }
+    var e = x.first.past;
+    while e > 0 { if flow_refers(some_node(ctx.edges[e - 1].value), s) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
 // Whether a part breaks or continues a loop of its own enclosing (one in a
 // loop inside it is that loop's).
 recursive fn flow_has_jump(part: MaybeNode) -> bool {
@@ -1550,6 +1560,41 @@ recursive fn flow_for(n: NodeId) {
             }
             return;
         }
+    }
+    // B2.4: a loop whose body never reads its binding counts its trips
+    // down to 0 instead (hi - lo in 64 bits, exact for every width: a 64-bit
+    // range's count is hi - lo modulo 2^64, and hi > lo where it runs), the
+    // test of each turn the flags its decrement leaves (ChaCha20's ten
+    // double rounds: sub, jne, where add, cmp and jl counted up).
+    if !flow_refers(x.c, the_symbol(name.symbol)) {
+        let l0 = ir_convert_to(the_value(lo), bits, signed);
+        let h0 = ir_convert_to(the_value(hi), bits, signed);
+        let hmark = ctx.flow_hoists.len;
+        flow_hoist(n, x.c, MaybeNode {});
+        let count = flow_hidden(64, false);
+        flow_write(count, ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(ir_convert_to(h0, 64, signed)), b: some_value(ir_convert_to(l0, 64, signed)) }));
+        let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
+        ctx.ir_blocks[body].header = true;
+        ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
+        let runs = flow_compare(IR_LT, l0, h0);
+        if ctx.ir_values[runs].op == IR_CONST { flow_jump(if ctx.ir_values[runs].constant != 0 { body } else { exit }); }
+        else { flow_end(IR_BRANCH, some_value(runs), body, exit); }
+        let cmark = ctx.flow_controls.len;
+        ctx.flow_controls.push(FlowControl { again: latch, done: exit });
+        now.flow_depth++;
+        flow_enter(body);
+        flow_into(the_node(x.c), FLOW_DISCARD);
+        ctx.flow_controls.resize(cmark);
+        flow_enter(latch);
+        if flow_open() {
+            let left = ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(flow_read(count)), b: some_value(mem_constant64(1)) });
+            flow_write(count, left);
+            flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, left, mem_constant64(0))), body, exit);
+        }
+        now.flow_depth--;
+        ctx.flow_hoists.resize(hmark);
+        flow_enter(exit);
+        return;
     }
     // An 8- or 16-bit index is kept in 32 bits, extended as its type is:
     // every value it takes, lo to hi, is one of the type, so the 32-bit
