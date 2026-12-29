@@ -29,6 +29,16 @@ root struct Compiler {
     ir_terms: IrTerm[>..<] = [],
     asm_text: u8[>..] = [],
     asm_bits: RegisterBits[>..] = [],
+    ir_blocks: IrBlock[>..] = [],
+    ir_vars: IrVariable[>..] = [],
+    flow_names: FlowName[>..] = [],
+    flow_controls: FlowControl[>..<] = [],
+    flow_assigned: SymbolId[>..] = [],
+    flow_moves: FlowMove[>..<] = [],
+    flow_order: i64[>..] = [],
+    flow_hoists: FlowHoist[>..<] = [],
+    flow_variant: SymbolId[>..<] = [],
+    flow_arm: FlowArm[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -135,5 +145,21 @@ struct Progress {
     asm_hoist_register: i64 = -1,
     asm_hoist_until: i64 = -1,
     asm_failed: bool = false,
+    flow_blocks: i64 = 0,
+    flow_vars: i64 = 0,
+    flow_names: i64 = 0,
+    flow_controls: i64 = 0,
+    flow_assigned: i64 = 0,
+    flow_block: i64 = -1,
+    flow_failed: bool = false,
+    flow_result_bits: i64 = 0,
+    flow_result_signed: bool = false,
+    flow_result_boolean: bool = false,
+    flow_mode: bool = false,
+    flow_used: i64 = 0,
+    flow_pushed: i64 = 0,
+    flow_order: i64 = 0,
+    flags_live: bool = false,
+    flow_measure: bool = false,
 }
 var now = Progress {};

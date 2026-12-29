@@ -12,6 +12,7 @@ import .runtime;
 import .emitter;
 import .render;
 import .lower;
+import .flow;
 import .optimize;
 import .x86;
 

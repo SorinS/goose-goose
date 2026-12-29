@@ -37,6 +37,11 @@ const R8 = 8;
 const R9 = 9;
 const R10 = 10;
 const R11 = 11;
+const RBX = 3;
+const R12 = 12;
+const R13 = 13;
+const R14 = 14;
+const R15 = 15;
 
 // What is known of a register's bits: those from zero_from up are zero,
 // those from zero32_from to 31 are zero (of those above, nothing), those

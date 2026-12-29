@@ -43,6 +43,9 @@ struct IrValue {
     signed: bool,
     a: MaybeValue = MaybeValue {},
     b: MaybeValue = MaybeValue {},
+    c: MaybeValue = MaybeValue {},
+    boolean: bool = false,
+    exact: bool = false,
     constant: u64 = 0,
     index: i64 = 0,
     uses: i64 = 0,
@@ -57,6 +60,7 @@ struct IrValue {
     last_use: i64 = -1,
     hint: i64 = -1,
     home: i64 = -1,
+    selectors: i64 = 0,
 }
 // A parameter's or local's value in the function being lowered.
 struct IrName { symbol: SymbolId, value: ValueId }
