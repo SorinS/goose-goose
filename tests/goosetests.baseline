@@ -6,7 +6,7 @@
 # that has no accepts line. go run tests/goosetests.go -update rewrites it.
 commit 55c1b442f617f9d57e5a05b0d0d897b94e636b23
 
-# 46 programs whose C path matches
+# 51 programs whose C path matches
 match codegen/fixed_array_bulk_fill.goose
 match codegen/growth_seen_through_holder.goose
 match codegen/growth_through_two_parameters.goose
@@ -15,6 +15,7 @@ match codegen/index_cast_generic_cached_counts.goose
 match codegen/index_cast_ref_cached_counts.goose
 match codegen/large_fixed_fills.goose
 match codegen/local_name_suffixes.goose
+match codegen/local_type_name_collision.goose
 match codegen/narrow_resize_counts.goose
 match codegen/narrow_shift_sign.goose
 match codegen/reassigned_table_bounds.goose
@@ -28,6 +29,7 @@ match lifetimes/cycle_holder_results.goose
 match lifetimes/cycle_threaded_before_join.goose
 match lifetimes/cycle_threaded_results.goose
 match lifetimes/cycle_threaded_slices.goose
+match lifetimes/for_sequence_shrinks.goose
 match lifetimes/growshrink_literal_views.goose
 match lifetimes/holder_param_bounds.goose
 match lifetimes/reached_through_const_ref.goose
@@ -45,27 +47,28 @@ match optimizer/loop_shapes_strip_abort.goose
 match optimizer/reassoc_discarded_value.goose
 match optimizer/tre_trailing_abort.goose
 match runtime/assert_ufcs_fails.goose
+match runtime/float_text_digits.goose
 match runtime/resize_fill_overflow.goose
 match runtime/resize_negative.goose
+match syntax/float_literal_spelling.goose
 match syntax/namespace_comparisons.goose
 match syntax/namespaces_lib.goose
 match syntax/raw_strings_crlf.goose
 match syntax/root_identifier.goose
+match typing/extern_symbol_deprecated.goose
 match typing/let_contents.goose
 match typing/nested_call_depth.goose
 
-# 18 programs whose C-and-assembly path matches, and their functions in assembly
+# 16 programs whose C-and-assembly path matches, and their functions in assembly
 asm codegen/local_name_suffixes.goose 3
-asm codegen/narrow_shift_sign.goose 3
+asm codegen/local_type_name_collision.goose 1
+asm codegen/narrow_shift_sign.goose 2
 asm codegen/reftops_call_sync.goose 1
 asm codegen/view_aliases.goose 1
 asm lifetimes/growshrink_literal_views.goose 2
-asm optimizer/basecase_copied_shrink.goose 1
 asm optimizer/bce_slice_always_aborts.goose 1
 asm optimizer/bce_slice_empty_range.goose 2
-asm optimizer/dividend_order.goose 1
-asm optimizer/reassoc_discarded_value.goose 5
-asm optimizer/tre_trailing_abort.goose 1
+asm optimizer/reassoc_discarded_value.goose 4
 asm runtime/resize_fill_overflow.goose 1
 asm runtime/resize_negative.goose 1
 asm syntax/namespace_comparisons.goose 2
@@ -74,7 +77,7 @@ asm syntax/root_identifier.goose 3
 asm typing/let_contents.goose 2
 asm typing/nested_call_depth.goose 3
 
-# 98 rejection tests goose-goose accepts
+# 97 rejection tests goose-goose accepts
 accepts errors/extern_symbol_twice.goose
 accepts errors_tc/array_fill_limit.goose
 accepts errors_tc/balanced_shrink_mark_nested_written.goose
@@ -150,7 +153,6 @@ accepts errors_tc/named_const_literal_written_before.goose
 accepts errors_tc/negate_minimum_written.goose
 accepts errors_tc/ns_ufcs_type_first.goose
 accepts errors_tc/root_component_const.goose
-accepts errors_tc/root_struct_enum.goose
 accepts errors_tc/root_struct_ffi.goose
 accepts errors_tc/root_struct_own_param.goose
 accepts errors_tc/root_struct_own_result.goose
