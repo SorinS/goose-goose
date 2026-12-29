@@ -27,9 +27,12 @@
 // Before (c) is linked, every .asm file is
 // checked against the form Graken's asm_text_nasm reads (goose-graken's
 // Graken/Nasm/AsmText.lean, which follows Doppio's AsmRead): `section
-// .text`, `global gg_function_<id>`, the label, instructions and `ret`; only
-// the registers the caller saves; no memory operand but lea's address, and
-// no label operand.
+// .text`, `global gg_function_<id>`, the label, then instructions and NASM
+// local labels (`.L3:`, the function's `gg_function_<id>.L3`), the last
+// instruction a `ret` or a `jmp`; jumps only to the file's own local
+// labels; the registers the caller saves, and those it does not (rbx, r12
+// to r15) only where the function pushes them first and pops them, in the
+// reverse order, before each `ret`; no memory operand but lea's address.
 // Each instruction's AT&T spelling, as Graken's ATT.attLine writes it in
 // AsmRead's conventions (the mnemonic with its width's suffix, `movslq`,
 // `movzbl`, `movabsq`, `retq`, the operands in AT&T's order), must be a
@@ -245,6 +248,27 @@ func init() {
 }
 
 var integerPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]*|0x[0-9a-f]+)$`)
+var localLabelPattern = regexp.MustCompile(`^\.[A-Za-z_][A-Za-z0-9_]*$`)
+var conditionCodes = map[string]bool{"o": true, "no": true, "b": true, "ae": true, "e": true, "ne": true, "be": true, "a": true, "s": true, "ns": true, "p": true, "np": true, "l": true, "ge": true, "le": true, "g": true}
+
+// The registers the callee saves that a function may use where it pushes
+// them, by 64-bit name, each with its names in every width.
+var calleeSaved = map[string][]string{
+	"rbx": {"rbx", "ebx", "bx", "bl"},
+	"r12": {"r12", "r12d", "r12w", "r12b"},
+	"r13": {"r13", "r13d", "r13w", "r13b"},
+	"r14": {"r14", "r14d", "r14w", "r14b"},
+	"r15": {"r15", "r15d", "r15w", "r15b"},
+}
+var calleeSavedOf = map[string]string{}
+
+func init() {
+	for wide, names := range calleeSaved {
+		for _, n := range names {
+			calleeSavedOf[n] = wide
+		}
+	}
+}
 var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -332,11 +356,12 @@ func suffix(bits int) string {
 // One operand of a NASM instruction: a register, with its width, or an
 // immediate.
 type operand struct {
-	text string
-	reg  bool
-	mem  bool
-	bits int
-	imm  *bigInt
+	text  string
+	reg   bool
+	mem   bool
+	label bool
+	bits  int
+	imm   *bigInt
 }
 
 // lea's address as goose-goose writes it, `[base+index*scale+disp]` with
@@ -414,7 +439,7 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 		return "", nil, fmt.Errorf("nasm swaps xchg's register operands")
 	case mnemonic == "imul" && len(ops) == 2 && !ops[1].reg:
 		return "", nil, fmt.Errorf("nasm writes imul r, imm as imul r, r, imm: write the three operands")
-	case mnemonic == "mov" && len(ops) == 2 && ops[0].reg && ops[0].bits == 64 && !ops[1].reg && !ops[1].imm.neg && ops[1].imm.mag < 1<<32:
+	case mnemonic == "mov" && len(ops) == 2 && ops[0].reg && ops[0].bits == 64 && ops[1].imm != nil && !ops[1].imm.neg && ops[1].imm.mag < 1<<32:
 		return "", nil, fmt.Errorf("nasm writes mov r64, n for 0 <= n < 2^32 as mov r32, n: write the 32-bit destination")
 	case mnemonic == "movsxd" && len(ops) == 2 && ops[0].text == "rax" && ops[1].text == "eax",
 		mnemonic == "movsx" && len(ops) == 2 && ops[0].text == "eax" && ops[1].text == "ax",
@@ -430,12 +455,34 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 		}
 		return []string{"imm"}
 	}
+	if mnemonic == "jmp" || (strings.HasPrefix(mnemonic, "j") && conditionCodes[mnemonic[1:]]) {
+		if len(ops) != 1 || !ops[0].label {
+			return "", nil, fmt.Errorf("a jump takes one local label")
+		}
+		return mnemonic, [][]string{{"label"}}, nil
+	}
+	if strings.HasPrefix(mnemonic, "set") && conditionCodes[mnemonic[3:]] {
+		if len(ops) != 1 || !ops[0].reg || ops[0].bits != 8 {
+			return "", nil, fmt.Errorf("setcc takes an 8-bit register")
+		}
+		return mnemonic, [][]string{kinds(ops[0])}, nil
+	}
+	for _, o := range ops {
+		if o.label {
+			return "", nil, fmt.Errorf("only a jump takes a label")
+		}
+	}
 	switch mnemonic {
 	case "ret":
 		if len(ops) != 0 {
 			return "", nil, fmt.Errorf("ret takes nothing")
 		}
 		return "retq", nil, nil
+	case "push", "pop":
+		if len(ops) != 1 || !ops[0].reg || ops[0].bits != 64 {
+			return "", nil, fmt.Errorf("%s takes a 64-bit register here", mnemonic)
+		}
+		return mnemonic + "q", [][]string{kinds(ops[0])}, nil
 	case "movsx", "movzx", "movsxd":
 		if len(ops) != 2 || !ops[0].reg || !ops[1].reg || ops[1].bits >= ops[0].bits || (mnemonic == "movsxd") != (ops[1].bits == 32) {
 			return "", nil, fmt.Errorf("bad operands")
@@ -529,16 +576,56 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 		}
 	}
 	body := lines[3:]
-	if body[len(body)-1] != "ret" {
-		return "", nil, fmt.Errorf("%s: the last line is %q, not ret", path, body[len(body)-1])
+	last := body[len(body)-1]
+	if last != "ret" && !strings.HasPrefix(last, "jmp ") {
+		return "", nil, fmt.Errorf("%s: the last line is %q, not ret or jmp", path, last)
+	}
+	// The local labels, each defined once; the callee-saved registers the
+	// function pushes first, which each ret must have popped just before,
+	// in the reverse order.
+	labels := map[string]bool{}
+	for _, line := range body {
+		if strings.HasSuffix(line, ":") {
+			name := strings.TrimSuffix(line, ":")
+			if !localLabelPattern.MatchString(name) {
+				return "", nil, fmt.Errorf("%s: %q: after the function's label only NASM local labels (.name:)", path, line)
+			}
+			if labels[name] {
+				return "", nil, fmt.Errorf("%s: %q: the label is defined twice", path, line)
+			}
+			labels[name] = true
+		}
+	}
+	var pushed []string
+	for _, line := range body {
+		r, ok := strings.CutPrefix(line, "push ")
+		if !ok || calleeSaved[r] == nil {
+			break
+		}
+		pushed = append(pushed, r)
+	}
+	saved := map[string]bool{}
+	for _, r := range pushed {
+		saved[r] = true
+	}
+	for k, line := range body {
+		if line != "ret" {
+			continue
+		}
+		for j := range pushed {
+			want := "pop " + pushed[len(pushed)-1-j]
+			if k-len(pushed)+j < len(pushed) || body[k-len(pushed)+j] != want {
+				return "", nil, fmt.Errorf("%s: a ret not just after %d pops of the pushed registers in the reverse order", path, len(pushed))
+			}
+		}
 	}
 	for _, line := range body {
+		if strings.HasSuffix(line, ":") {
+			continue
+		}
 		mnemonic, rest, _ := strings.Cut(line, " ")
 		switch mnemonic {
 		case "section", "global", "extern", "static", "bits", "default":
-			return "", nil, fmt.Errorf("%s: %q: only instructions after the label", path, line)
-		}
-		if strings.HasSuffix(line, ":") {
 			return "", nil, fmt.Errorf("%s: %q: only instructions after the label", path, line)
 		}
 		if !mnemonicPattern.MatchString(mnemonic) {
@@ -549,10 +636,17 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 			for _, o := range strings.Split(rest, ",") {
 				o = strings.TrimSpace(o)
 				if bits, ok := registerBits[o]; ok {
-					if !callerSaved[o] {
-						return "", nil, fmt.Errorf("%s: %q: %s is not a register the caller saves", path, line, o)
+					if !callerSaved[o] && !saved[calleeSavedOf[o]] {
+						return "", nil, fmt.Errorf("%s: %q: %s is not a register the caller saves, nor one the function pushes", path, line, o)
 					}
 					ops = append(ops, operand{text: o, reg: true, bits: bits})
+					continue
+				}
+				if localLabelPattern.MatchString(o) {
+					if !labels[o] {
+						return "", nil, fmt.Errorf("%s: %q: no label %s in the file", path, line, o)
+					}
+					ops = append(ops, operand{text: o, label: true})
 					continue
 				}
 				if strings.HasPrefix(o, "[") && strings.HasSuffix(o, "]") {
@@ -664,6 +758,7 @@ type signature struct {
 	id     string
 	result string
 	params []string
+	goose  []string // the parameters' Goose types, from the .asm file's header
 }
 
 var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
@@ -684,6 +779,27 @@ func externs(hFile string) ([]signature, error) {
 		out = append(out, sig)
 	}
 	return out, nil
+}
+
+// The parameters' Goose types an .asm file's header names: `; goose-goose:
+// name(u8, bool) -> u32, ...`.
+func gooseParams(asmFile string) []string {
+	data, err := os.ReadFile(asmFile)
+	if err != nil {
+		return nil
+	}
+	line := strings.SplitN(string(data), "\n", 2)[0]
+	open, close := strings.IndexByte(line, '('), strings.IndexByte(line, ')')
+	if open < 0 || close < open {
+		return nil
+	}
+	var out []string
+	for _, t := range strings.Split(line[open+1:close], ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // goose-goose's C for a program with its functions in sigs renamed with a
@@ -749,6 +865,8 @@ static uint64_t ext_int8_t(uint64_t a) { return HIGH(a) | (uint32_t)(int32_t)(in
 static uint64_t ext_uint8_t(uint64_t a) { return HIGH(a) | (uint32_t)(uint8_t)a; }
 static uint64_t ext_int16_t(uint64_t a) { return HIGH(a) | (uint32_t)(int32_t)(int16_t)a; }
 static uint64_t ext_uint16_t(uint64_t a) { return HIGH(a) | (uint32_t)(uint16_t)a; }
+/* A boolean argument: 0 or 1, extended to 32 bits as a C caller passes a uint8_t. */
+static uint64_t ext_bool(uint64_t a) { return HIGH(a) | (a & 1); }
 `)
 	for _, sig := range sigs {
 		n := len(sig.params) - 1
@@ -761,6 +879,14 @@ static uint64_t ext_uint16_t(uint64_t a) { return HIGH(a) | (uint32_t)(uint16_t)
 		fmt.Fprintf(&b, "static int check_%s(long calls) {\n\tint bad = 0;\n\tfor (long k = 0; k < calls; k++) {\n", sig.id)
 		var args, typed, format, show []string
 		for k := 0; k < n; k++ {
+			if k < len(sig.goose) && sig.goose[k] == "bool" {
+				fmt.Fprintf(&b, "\t\tuint64_t a%d = ext_bool(pick());\n", k)
+				args = append(args, fmt.Sprintf("a%d", k))
+				typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
+				format = append(format, "%#llx")
+				show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
+				continue
+			}
 			switch sig.params[k] {
 			case "int8_t", "uint8_t", "int16_t", "uint16_t":
 				fmt.Fprintf(&b, "\t\tuint64_t a%d = ext_%s(pick());\n", k, sig.params[k])
@@ -797,6 +923,9 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 	}
 	if len(sigs) != len(objects) {
 		return fmt.Errorf("h.c declares %d functions extern, and there are %d objects", len(sigs), len(objects))
+	}
+	for k := range sigs {
+		sigs[k].goose = gooseParams(filepath.Join(filepath.Dir(objects[0]), "gg_function_"+sigs[k].id+".asm"))
 	}
 	renamed, err := renamedC(cFile, "c_", sigs)
 	if err != nil {
