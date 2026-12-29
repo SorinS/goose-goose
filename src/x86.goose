@@ -1246,7 +1246,10 @@ fn select_convert(i: i64) {
         if y.op == IR_CONVERT && y.a.past == x.a.past && y.home >= 0 && y.last_use >= i && ((!source.signed && zero_above(y.home, source.bits, to)) || (source.signed && sign_above(y.home, source.bits, to))) { define(i, y.home); return; }
         j++;
     }
-    var target = if dies(a, i) && extensible(a, i) { ra } else { free_register(i) };
+    // B2.5: in place too where the value is wanted in a's own register (a
+    // variable kept there, which a copies: a loop's count, n widened) and
+    // a's later readers read its low bits alone, which the extension keeps.
+    var target = if (dies(a, i) || x.hint == ra) && extensible(a, i) { ra } else { free_register(i) };
     if target == ra && x.hint >= 0 && x.hint != ra && register_free(x.hint, i) { target = x.hint; }
     if target == ra { let other = eliminable_target(ra, i, source.bits, source.signed); if other >= 0 { target = other; } }
     define(i, extend(i, ra, target, source.bits, source.signed, to));
@@ -3003,8 +3006,14 @@ fn flow_choose(entry: i64) -> bool {
         let passes = if block_slot_loads(b) { 2 } else { 1 };
         for pass in passes {
         for t in tries + 48 {
-            // Order 5's 48 (B2.4) only where no other fits.
-            if t >= tries && best >= 0 { break; }
+            // Order 5's 48 (B2.4), the source's order, compete with the
+            // others since B2.5 (before, only where no other fitted): in a
+            // loop of chains, each value read soon after it is computed, the
+            // block's results computed in their variables' registers, where
+            // the other orders, each result's operands depth first, compute
+            // one before a value its variable's register still holds is read
+            // (tests/b5/crowded's roomy: two copies and two lea a turn).
+            if t >= tries && best >= 0 && now.asm_x & 1 != 0 { break; }
             let s0 = if t < tries { t } else { SOURCE_ORDER + t - tries };
             // Shared loads first: of variants alike, theirs (each slot's
             // load first in the block).
@@ -3183,6 +3192,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let cl = flow_needs_cl();
     let colored = flow_color(cl);
     if !colored { return false; }
+    if now.asm_x & 4 != 0 { flow_dump(ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text); }
     while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
     now.asm_cl = cl; now.flow_mode = true; now.flow_pushed = 0; now.flow_frame = 0;
     now.flow_out = if now.flow_max_args > 6 { now.flow_max_args - 6 } else { 0 };

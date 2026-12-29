@@ -2143,10 +2143,49 @@ fn flow_color(cl: bool) -> bool {
             p++;
         }
     }
+    // B2.5: where in each block each variable's kept value is computed
+    // (def_at, -1 where the block keeps none), and where the block last reads
+    // its value at the start (read_at), by the lowering's order of values; a
+    // variable whose kept value is another's value at the start (a copy)
+    // shares that one's register freely (copy_of).
+    let nblocks = ctx.ir_blocks.len - now.flow_blocks;
+    var def_at: i64[>..<] = [];
+    var read_at: i64[>..<] = [];
+    var copy_of: i64[>..<] = [];
+    for z in 0..(nblocks * count) { def_at.push(-1); read_at.push(-1); copy_of.push(-1); }
+    if now.asm_x & 2 == 0 {
+        for b in now.flow_blocks..ctx.ir_blocks.len {
+            let blk = ctx.ir_blocks[b];
+            if !blk.reached || blk.first < 0 { continue; }
+            let row = (b - now.flow_blocks) * count;
+            var i = blk.first;
+            while i <= blk.last {
+                let x = ctx.ir_values[i];
+                if x.op == IR_KEEP && i < blk.last {
+                    var y = ctx.ir_values[the_value(x.a)];
+                    def_at[row + x.index] = the_value(x.a) as i64;
+                    // A conversion keeps the low bits both read; so does a
+                    // sum with 0, which the optimizer folds (a count, n - 0).
+                    var steps = 0;
+                    while steps < 4 && (y.op == IR_CONVERT || ((y.op == IR_ADD || y.op == IR_SUB || y.op == IR_OR || y.op == IR_XOR) && y.b.past > 0 && ctx.ir_values[the_value(y.b)].op == IR_CONST && ctx.ir_values[the_value(y.b)].constant == 0)) { y = ctx.ir_values[the_value(y.a)]; steps++; }
+                    if y.op == IR_GET { copy_of[row + x.index] = y.index; }
+                }
+                for o in [x.a, x.b, x.c] {
+                    if o.past == 0 { continue; }
+                    let g = ctx.ir_values[the_value(o)];
+                    // A copy's read is its own: the register holds both.
+                    if g.op == IR_GET && !(x.op == IR_KEEP && i < blk.last) { read_at[row + g.index] = i; }
+                    if g.op == IR_GET && x.op == IR_KEEP && i < blk.last { if read_at[row + g.index] < blk.last { read_at[row + g.index] = blk.last; } }
+                }
+                i++;
+            }
+        }
+    }
     for q in 0..count {
         let k = order[q];
         let v = now.flow_vars + k;
         var taken = 0;
+        var soft = 0;
         var live = false;
         var prefer = 0;
         for b in now.flow_blocks..ctx.ir_blocks.len {
@@ -2154,12 +2193,21 @@ fn flow_color(cl: bool) -> bool {
             let vin = live_into(b, v); let vout = live_out_of(b, v);
             if !vin && !vout { continue; }
             live = true;
+            let row = (b - now.flow_blocks) * count;
             var j = 0;
             while j < count {
                 let w = now.flow_vars + j;
                 if j != k && ctx.ir_vars[w].register >= 0 {
                     let both = (vin && live_into(b, w)) || (vout && live_out_of(b, w));
                     if both { taken |= 1 << ctx.ir_vars[w].register; }
+                    // B2.5: one kept here while the other is still read here,
+                    // after the kept value is computed: sharing a register,
+                    // the kept value would be computed in another and moved
+                    // at the block's end (tests/b5/crowded's roomy: its words
+                    // loaded while s and n, in rdi and rsi, are still read).
+                    let vw = def_at[row + k] >= 0 && read_at[row + j] > def_at[row + k] && copy_of[row + k] != j;
+                    let wv = def_at[row + j] >= 0 && read_at[row + k] > def_at[row + j] && copy_of[row + j] != k;
+                    if !both && (vw || wv) { soft |= 1 << ctx.ir_vars[w].register; }
                 }
                 j++;
             }
@@ -2192,21 +2240,26 @@ fn flow_color(cl: bool) -> bool {
             if cl { barred |= 1 << RCX; }
             if vs_has(across, v) { barred |= (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << RSI) | (1 << RDI) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11); }
             if divides { barred |= (1 << RAX) | (1 << RDX); }
-            let blocked = taken | barred;
             var pick = -1;
-            if x.parameter >= 0 && x.parameter < 6 {
-                let r = argument_register(x.parameter);
-                if blocked & (1 << r) == 0 { pick = r; }
-            }
-            if pick < 0 && x.returned && blocked & (1 << RAX) == 0 { pick = RAX; }
-            if pick < 0 {
-                for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15, RBP] {
-                    if (r != RBP || crowded) && prefer & (1 << r) != 0 && blocked & (1 << r) == 0 && pick < 0 { pick = r; }
+            // The registers soft conflicts leave first, then any.
+            for pass in 2 {
+                if pick >= 0 { break; }
+                let blocked = taken | barred | (if pass == 0 && x.parameter < 0 { soft } else { 0 });
+                if pass == 1 && (soft == 0 || x.parameter >= 0) { break; }
+                if x.parameter >= 0 && x.parameter < 6 {
+                    let r = argument_register(x.parameter);
+                    if blocked & (1 << r) == 0 { pick = r; }
                 }
-            }
-            if pick < 0 {
-                for r in [RDX, RSI, RDI, R8, R9, R10, R11, RCX, RAX, RBX, R12, R13, R14, R15, RBP] {
-                    if (r != RBP || crowded) && blocked & (1 << r) == 0 { pick = r; break; }
+                if pick < 0 && x.returned && blocked & (1 << RAX) == 0 { pick = RAX; }
+                if pick < 0 {
+                    for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15, RBP] {
+                        if (r != RBP || crowded) && prefer & (1 << r) != 0 && blocked & (1 << r) == 0 && pick < 0 { pick = r; }
+                    }
+                }
+                if pick < 0 {
+                    for r in [RDX, RSI, RDI, R8, R9, R10, R11, RCX, RAX, RBX, R12, R13, R14, R15, RBP] {
+                        if (r != RBP || crowded) && blocked & (1 << r) == 0 { pick = r; break; }
+                    }
                 }
             }
             // Fewer registers for the variables where a block's values did not
@@ -2238,4 +2291,38 @@ fn popcount(x: u64) -> i64 {
 fn in_memory(v: i64) -> bool {
     let x = ctx.ir_vars[v];
     return x.register < 0 && (x.slot >= 0 || x.stack_param >= 0);
+}
+
+// ---- Development: the blocks and the variables' registers (--x=4) --------------
+
+fn ir_op_name(op: i64) -> const u8[:] {
+    let names = ["?", "param", "const", "add", "sub", "mul", "and", "or", "xor", "shl", "shr", "neg", "not", "convert", "return", "rotl", "rotr", "get", "keep", "eq", "ne", "lt", "le", "gt", "ge", "select", "branch", "jump", "call", "arg", "result", "udiv", "umod", "effect", "load", "mload", "mstore", "check", "frame"];
+    if op >= 0 && op < names.len { return names[op]; }
+    return "?";
+}
+fn flow_dump(stage: const u8[:]) {
+    write_stderr(str("== ", stage, ": ", ctx.ir_vars.len - now.flow_vars, " variables, slots ", now.flow_slots, "\n"));
+    for v in now.flow_vars..ctx.ir_vars.len {
+        let x = ctx.ir_vars[v];
+        write_stderr(str("  v", v - now.flow_vars, ": bits ", x.bits, " param ", x.parameter, " reg ", x.register, " slot ", x.slot, "\n"));
+    }
+    for k in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[k];
+        let blk = ctx.ir_blocks[b];
+        write_stderr(str(" block ", b - now.flow_blocks, " -> ", if blk.target >= 0 { blk.target - now.flow_blocks } else { -1 }, " / ", if blk.other >= 0 { blk.other - now.flow_blocks } else { -1 }, if blk.header { " header" } else { "" }, " depth ", blk.depth, "\n"));
+        var i = blk.first;
+        while i <= blk.last {
+            let x = ctx.ir_values[i];
+            var line: u8[>..] = [];
+            format(line, "   ", i, ": ", ir_op_name(x.op), " ", x.bits);
+            if x.a.past > 0 { format(line, " a=", the_value(x.a)); }
+            if x.b.past > 0 { format(line, " b=", the_value(x.b)); }
+            if x.c.past > 0 { format(line, " c=", the_value(x.c)); }
+            if x.op == IR_CONST { format(line, " #", x.constant); }
+            if x.op == IR_GET || x.op == IR_KEEP || x.op == IR_LOAD || x.op == IR_ARG || x.op == IR_CALL { format(line, " v", x.index); }
+            format(line, "\n");
+            write_stderr(line);
+            i++;
+        }
+    }
 }
