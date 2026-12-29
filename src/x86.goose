@@ -271,6 +271,11 @@ fn extend(i: i64, s: i64, d: i64, bits: i64, signed: bool, to: i64) -> i64 {
     let from = x86_register(s, bits);
     if !signed {
         if bits == 32 { x86("mov", str(x86_register(d, 32), ", ", from)); copied(d, s, 32); }
+        // An 8- or 16-bit value whose register is zero through bit 31 (an
+        // argument, as callers extend it) is extended to 64 bits by a 32-bit
+        // mov, which the renamer eliminates where movzx of 16 bits costs a
+        // cycle (conv_two, 20% in latency against clang's mov on the i7-8700).
+        else if zero_above(s, bits, 32) { x86("mov", str(x86_register(d, 32), ", ", x86_register(s, 32))); set_bits(d, RegisterBits { zero_from: bits }); }
         else { x86("movzx", str(x86_register(d, 32), ", ", from)); set_bits(d, RegisterBits { zero_from: bits }); }
         return d;
     }
