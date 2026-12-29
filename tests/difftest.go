@@ -295,7 +295,7 @@ const panicHelper = "gg_asm_division_by_zero"
 
 // A stack slot as goose-goose writes one: [rsp] or [rsp+n], n a multiple of
 // 8 below 2^31, with a size (`dword`, `qword`) where no register gives it.
-var stackSlotPattern = regexp.MustCompile(`^(?:(dword|qword) )?\[rsp(?:\+([0-9]+))?\]$`)
+var stackSlotPattern = regexp.MustCompile(`^(?:(byte|word|dword|qword) )?\[rsp(?:\+([0-9]+))?\]$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // A number as goose-goose writes one, in decimal (or 0x hex), which nasm
@@ -502,13 +502,20 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 	// A stack slot (B2.2): read or written by mov, of 32 or 64 bits, the
 	// width a register gives or the size written; or a store of an
 	// immediate of the size written.
+	// An argument on the stack of 8 or 16 bits: movzx or movsx of its bytes.
+	if (mnemonic == "movzx" || mnemonic == "movsx") && len(ops) == 2 && ops[1].slot {
+		if !ops[0].reg || ops[0].bits != 32 || (ops[1].bits != 8 && ops[1].bits != 16) {
+			return "", nil, fmt.Errorf("movzx and movsx read a byte or a word of a stack slot into a 32-bit register")
+		}
+		return "mov" + mnemonic[3:4] + suffix(ops[1].bits) + "l", [][]string{{"m" + strconv.Itoa(ops[1].bits)}, kinds(ops[0])}, nil
+	}
 	if mnemonic == "mov" && len(ops) == 2 && (ops[0].slot || ops[1].slot) {
 		switch {
 		case ops[0].reg && ops[1].slot && ops[1].bits == 0 && ops[0].bits >= 32:
 			return "mov" + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[0].bits)}, kinds(ops[0])}, nil
 		case ops[0].slot && ops[0].bits == 0 && ops[1].reg && ops[1].bits >= 32:
 			return "mov" + suffix(ops[1].bits), [][]string{kinds(ops[1]), {"m" + strconv.Itoa(ops[1].bits)}}, nil
-		case ops[0].slot && ops[0].bits >= 32 && ops[1].imm != nil:
+		case ops[0].slot && (ops[0].bits == 32 || ops[0].bits == 64) && ops[1].imm != nil:
 			return "mov" + suffix(ops[0].bits), [][]string{{"imm"}, {"m" + strconv.Itoa(ops[0].bits)}}, nil
 		}
 		return "", nil, fmt.Errorf("a stack slot moves to or from a 32- or 64-bit register, or takes a sized immediate")
@@ -735,12 +742,7 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 							return "", nil, fmt.Errorf("%s: %q: a stack slot at a multiple of 8", path, line)
 						}
 					}
-					bits := 0
-					if m[1] == "dword" {
-						bits = 32
-					} else if m[1] == "qword" {
-						bits = 64
-					}
+					bits := map[string]int{"": 0, "byte": 8, "word": 16, "dword": 32, "qword": 64}[m[1]]
 					ops = append(ops, operand{text: o, mem: true, slot: true, bits: bits})
 					continue
 				}

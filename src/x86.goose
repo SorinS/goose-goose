@@ -1120,14 +1120,35 @@ fn outgoing_address(k: i64) -> const u8[:] {
 // a value of 32 or fewer (which zeroes the register's upper half), else 64.
 fn select_load(i: i64) {
     let x = ctx.ir_values[i];
-    let width = if x.bits == 64 { 64 } else { 32 };
     var d = -1;
     let hint = x.hint;
     if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
     if d < 0 { d = free_register(i); }
-    x86("mov", str(x86_register(d, width), ", ", variable_address(x.index)));
-    if width == 32 { set_bits(d, RegisterBits { zero_from: 32 }); } else { set_bits(d, RegisterBits {}); }
+    load_variable(d, now.flow_vars + x.index);
     define(i, d);
+}
+// Variable v's memory into register d: an argument on the stack of 8 or 16
+// bits read with movzx or movsx of its bytes, which leaves it extended to
+// 32 bits as its type is (one instruction, as clang reads one: seven, eight,
+// nine and ten timed 6% to 16% slower loaded and extended apart); anything
+// else with 32 bits (which zeroes the register's upper half) or 64.
+fn load_variable(d: i64, v: i64) {
+    let x = ctx.ir_vars[v];
+    let address = variable_address(v - now.flow_vars);
+    if x.stack_param >= 0 && x.bits < 32 {
+        let size = if x.bits == 8 { "byte " } else { "word " };
+        if x.signed && !x.boolean {
+            x86("movsx", str(x86_register(d, 32), ", ", size, address));
+            set_bits(d, RegisterBits { zero_from: 32, sign32_from: x.bits });
+        } else {
+            x86("movzx", str(x86_register(d, 32), ", ", size, address));
+            set_bits(d, RegisterBits { zero_from: x.bits });
+        }
+        return;
+    }
+    let width = if x.bits == 64 { 64 } else { 32 };
+    x86("mov", str(x86_register(d, width), ", ", address));
+    if width == 32 { set_bits(d, RegisterBits { zero_from: 32 }); } else { set_bits(d, RegisterBits {}); }
 }
 // Before instruction i writes rax and rdx (div): each value in them read
 // later, and the divisor `b` wherever it is in them, moves to a free
@@ -1727,10 +1748,15 @@ fn block_exit(b: i64, first: i64, last: i64) {
 // What is known of an argument's register as it arrives: an 8- or 16-bit
 // one extended to 32 bits as its type is, nothing above bit 31.
 fn argument_bits(x: IrVariable) -> RegisterBits {
-    // An argument on the stack is read with its slot's 32 bits: nothing is
-    // assumed of an 8- or 16-bit one's bits above it (clang's and GCC's
-    // callees read only its bytes).
-    if x.stack_param >= 0 { return if x.bits == 64 { RegisterBits {} } else { RegisterBits { zero_from: 32 } }; }
+    // An argument on the stack is read from its bytes alone, as clang's and
+    // GCC's callees read it (load_variable): an 8- or 16-bit one extended
+    // to 32 bits as its type is, a 32-bit one zero-extended to 64.
+    if x.stack_param >= 0 {
+        if x.bits == 64 { return RegisterBits {}; }
+        if x.bits == 32 { return RegisterBits { zero_from: 32 }; }
+        if x.signed && !x.boolean { return RegisterBits { zero_from: 32, sign32_from: x.bits }; }
+        return RegisterBits { zero_from: x.bits };
+    }
     if x.bits >= 32 { return RegisterBits {}; }
     if x.signed { return RegisterBits { sign32_from: x.bits }; }
     return RegisterBits { zero32_from: x.bits };
@@ -1774,9 +1800,7 @@ fn entry_moves() {
     for v in now.flow_vars..ctx.ir_vars.len {
         let x = ctx.ir_vars[v];
         if x.parameter < 0 || x.register < 0 || x.stack_param < 0 { continue; }
-        let width = if x.bits == 64 { 64 } else { 32 };
-        x86("mov", str(x86_register(x.register, width), ", ", variable_address(v - now.flow_vars)));
-        set_bits(x.register, argument_bits(x));
+        load_variable(x.register, v);
     }
 }
 // The callee-saved registers a function pushes, in the order it pushes them.
