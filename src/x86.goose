@@ -68,6 +68,9 @@ fn argument_register(index: i64) -> i64 {
 }
 // An instruction, appended to asm_text, or in a dry run counted.
 fn x86(mnemonic: const u8[:], operands: const u8[:]) {
+    // What writes the flags forgets the comparison they held (flow mode's
+    // reuse of a comparison by a second cmov, setcc or jcc).
+    if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; }
     if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
@@ -945,14 +948,24 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
         let qx = y.op == IR_CONST || extended32(y.home, y.bits, y.signed);
         if !(px && qx) { width = x.bits; }
     }
+    // The constant as the operation sees it.
+    var c = y.constant;
+    if width == 32 { c = wrapped(y.constant, x.bits, x.signed) & 4294967295; }
+    if width < 32 { c = wrapped(y.constant, width, false); }
+    // Unsigned > and <= read CF and ZF, which cmova and seta take two
+    // micro-ops for on Intel's cores: >= and < of c + 1, or of the
+    // registers swapped, as clang writes them.
+    if !x.signed && (o == IR_GT || o == IR_LE) {
+        if y.op == IR_CONST {
+            let top = if width == 64 { 18446744073709551615 } else { width_mask(if width < 32 { width } else { x.bits }) };
+            if c != top && c + 1 != 0 { c = c + 1; o = if o == IR_GT { IR_GE } else { IR_LT }; }
+        } else if x.op != IR_CONST { o = swapped_compare(o); let t = p; p = q; q = t; }
+    }
+    let qy2 = ctx.ir_values[q];
     let cc = condition_code(o, x.signed);
     let rp = value_register(p, i, if width < 32 { 32 } else { width });
     now.asm_scratch |= 1 << rp;
-    if y.op == IR_CONST {
-        // The constant as the operation sees it.
-        var c = y.constant;
-        if width == 32 { c = wrapped(y.constant, x.bits, x.signed) & 4294967295; }
-        if width < 32 { c = wrapped(y.constant, width, false); }
+    if qy2.op == IR_CONST {
         if c == 0 { x86("test", str(x86_register(rp, width), ", ", x86_register(rp, width))); return cc; }
         if width == 64 && immediate_fits(c, 64) { x86("cmp", str(x86_register(rp, 64), ", ", c as! i64)); return cc; }
         if width == 32 { x86("cmp", str(x86_register(rp, 32), ", ", c)); return cc; }
@@ -972,7 +985,13 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
 // or a value 0 or 1, and returns the condition code that holds where c does.
 fn emit_condition(c: ValueId, i: i64) -> const u8[:] {
     let x = ctx.ir_values[c];
-    if is_compare(x.op) && x.fused { return emit_compare(x.op, the_value(x.a), the_value(x.b), i); }
+    if is_compare(x.op) && x.fused {
+        // The flags still hold this comparison: read them again.
+        if now.flags_from == c { return now.flags_code; }
+        let cc = emit_compare(x.op, the_value(x.a), the_value(x.b), i);
+        now.flags_from = c; now.flags_code = cc;
+        return cc;
+    }
     let r = value_register(c, i, 32);
     if zero_above(r, 8, 32) { x86("test", str(x86_register(r, 32), ", ", x86_register(r, 32))); }
     else { x86("test", str(x86_register(r, 8), ", ", x86_register(r, 8))); }
@@ -1125,6 +1144,7 @@ fn emit_moves(busy: i64) {
 // holds the argument as it arrived.
 fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_cl_value = -1; now.asm_cl_mask = 0;
+    now.flags_from = -1;
     now.asm_hoist_register = -1; now.asm_hoist_until = -1;
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     var i = first;

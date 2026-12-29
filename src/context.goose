@@ -163,5 +163,7 @@ struct Progress {
     flow_measure: bool = false,
     flow_loops: bool = false,
     flow_falls: bool = false,
+    flags_from: i64 = -1,
+    flags_code: const u8[:] = "",
 }
 var now = Progress {};
