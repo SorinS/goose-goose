@@ -145,15 +145,56 @@ fn extensible(v: ValueId, i: i64) -> bool {
     }
     return true;
 }
-// A free register at instruction i: rax first, rcx only where no shift
-// needs cl. None fails the function, which then stays in C.
+// A free register at instruction i: the one its value would best be
+// computed in where that is free, and otherwise rax last, so that rax is
+// there for the result, and rcx only where no shift needs cl. None fails
+// the function, which then stays in C.
 fn free_register(i: i64) -> i64 {
-    for r in [RAX, RDX, RSI, RDI, R8, R9, R10, R11, RCX] {
+    let hint = ctx.ir_values[i].hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { return hint; }
+    for r in [RDX, RSI, RDI, R8, R9, R10, R11, RCX, RAX] {
         if r == RCX && now.asm_cl { continue; }
         if register_free(r, i) { return r; }
     }
     now.asm_failed = true;
     return RAX;
+}
+// Where instruction i, which reads its operands before it writes, computes
+// a value from operand a's register ra: the register its value would best
+// be computed in, where nothing reads that after i, else ra where nothing
+// reads that after i, else a free register.
+fn destination(a: ValueId, ra: i64, i: i64) -> i64 {
+    let hint = ctx.ir_values[i].hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && (hint == ra || register_free(hint, i) || (register_dies(hint, i) && now.asm_scratch & (1 << hint) == 0)) && (hint != ra || dies(a, i)) { return hint; }
+    if dies(a, i) { return ra; }
+    return free_register(i);
+}
+// The register each value would best be computed in, where there is one:
+// rax for the result, and for each value computed in place, the same for
+// the operand it is computed from where that operand is read last there,
+// either operand where the operation commutes, one that an instruction
+// computes before one that arrives as an argument.
+fn hints(first: i64, last: i64, parameters: i64) {
+    var i = first;
+    while i <= last { ctx.ir_values[i].hint = -1; i++; }
+    ctx.ir_values[the_value(ctx.ir_values[last].a)].hint = RAX;
+    i = last - 1;
+    while i >= first + parameters {
+        let x = ctx.ir_values[i];
+        if x.read && x.hint >= 0 && x.op != IR_CONST && x.a.past > 0 {
+            let a = the_value(x.a);
+            var pick = -1;
+            let fixed_a = ctx.ir_values[a].op == IR_PARAM || ctx.ir_values[a].op == IR_CONST;
+            if ctx.ir_values[a].last_use == i && !fixed_a { pick = a; }
+            let commutes = x.op == IR_ADD || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+            if commutes && x.b.past > 0 && pick < 0 {
+                let b = the_value(x.b);
+                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_PARAM && ctx.ir_values[b].op != IR_CONST { pick = b; }
+            }
+            if pick >= 0 && ctx.ir_values[pick].hint < 0 { ctx.ir_values[pick].hint = x.hint; }
+        }
+        i--;
+    }
 }
 // Loads a constant with the shortest form that holds it: a 32-bit
 // destination for one of 32 bits, which zeroes the upper half (nasm writes
@@ -264,7 +305,7 @@ fn select_binary(i: i64) {
     if right.op == IR_CONST && immediate_fits(right.constant, width) {
         let ra = operand_register(a, i, width);
         if x.op == IR_MUL {
-            let d = if dies(a, i) { ra } else { free_register(i) };
+            let d = destination(a, ra, i);
             x86(mnemonic, str(x86_register(d, width), ", ", x86_register(ra, width), ", ", immediate(right, width)));
             wrote(d, width); define(i, d); return;
         }
@@ -277,7 +318,8 @@ fn select_binary(i: i64) {
     let ra = operand_register(a, i, width); let rb = operand_register(b, i, width);
     let p = ctx.asm_bits[ra]; let q = ctx.asm_bits[rb];
     var d = 0;
-    if !dies(a, i) && commutes && dies(b, i) {
+    let hint = ctx.ir_values[i].hint;
+    if commutes && dies(b, i) && (!dies(a, i) || (rb == hint && ra != hint)) {
         d = rb;
         x86(mnemonic, str(x86_register(rb, width), ", ", x86_register(ra, width)));
     } else {
@@ -320,7 +362,8 @@ fn select_shift(i: i64) {
     var d = 0;
     let extended = if x.signed { sign_above(ra, x.bits, 32) } else { zero_above(ra, x.bits) };
     if x.op == IR_SHR && x.bits < 32 && !extended {
-        let target = if dies(a, i) && (ctx.ir_values[a].op == IR_CONST || extensible(a, i)) { ra } else { free_register(i) };
+        var target = if dies(a, i) && (ctx.ir_values[a].op == IR_CONST || extensible(a, i)) { ra } else { free_register(i) };
+        if target == ra && ctx.ir_values[i].hint >= 0 && ctx.ir_values[i].hint != ra && register_free(ctx.ir_values[i].hint, i) { target = ctx.ir_values[i].hint; }
         d = extend(i, ra, target, x.bits, x.signed, 32);
     } else { d = in_place(a, ra, i, width); }
     let before = ctx.asm_bits[d];
@@ -354,7 +397,8 @@ fn select_convert(i: i64) {
     let ra = source.home;
     let to = if x.bits == 64 { 64 } else { 32 };
     if x.bits <= source.bits || (!source.signed && zero_above(ra, source.bits)) || (source.signed && sign_above(ra, source.bits, to)) { define(i, ra); return; }
-    let target = if dies(a, i) && extensible(a, i) { ra } else { free_register(i) };
+    var target = if dies(a, i) && extensible(a, i) { ra } else { free_register(i) };
+    if target == ra && x.hint >= 0 && x.hint != ra && register_free(x.hint, i) { target = x.hint; }
     define(i, extend(i, ra, target, source.bits, source.signed, to));
 }
 
@@ -399,6 +443,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     }
     format(ctx.asm_text, ") -> ", type_name(ctx.ir_values[last].bits, ctx.ir_values[last].signed), ", line ", token.line, ", specialization ", id, "\n");
     format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
+    hints(first, last, parameters);
     // Each argument where it arrives, nothing known above its bits; one in
     // rcx moves where a shift needs cl.
     i = first;

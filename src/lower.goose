@@ -27,7 +27,8 @@ const IR_RETURN = 14;
 // last that does, the value that replaces it, and how many cycles after the
 // arguments it is ready at the soonest.
 // The rest is the backend's: whether the result reads it, the last
-// instruction that reads it, and its register.
+// instruction that reads it, the register it would best be computed in,
+// and its register.
 struct IrValue {
     op: i64,
     bits: i64,
@@ -42,6 +43,7 @@ struct IrValue {
     depth: i64 = 0,
     read: bool = false,
     last_use: i64 = -1,
+    hint: i64 = -1,
     home: i64 = -1,
 }
 // A parameter's or local's value in the function being lowered.
