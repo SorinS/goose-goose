@@ -1087,6 +1087,9 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
 fn check_program() {
     for n in ctx.declarations {
         let d = ctx.nodes[n];
+        // A format of the program's own, which goose checks whole and
+        // print dispatches to; a library's is refused where it is used.
+        if d.tag == N_FUNCTION && ctx.tokens[d.token].text == "format" && ctx.packages[ctx.sources[ctx.tokens[d.token].file].package].kind == PACKAGE_PROGRAM { error_at(d.token, "not supported by goose-goose yet: custom formatting dispatch"); }
         if d.tag == N_EXTERN_BLOCK { error_at(d.token, "not supported by goose-goose yet: extern blocks"); }
         if d.tag == N_NS_ALIAS { error_at(d.token, "not supported by goose-goose yet: namespace aliases"); }
         if d.tag == N_BIND && d.b.past == 0 { error_at(d.token, "not supported by goose-goose yet: a global without an initializer"); }
