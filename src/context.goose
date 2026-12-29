@@ -217,6 +217,7 @@ struct Progress {
     uop_used16: i64 = 0,
     uop_room16: i64 = 0,
     mem_seq: i64 = 0,
+    uop_cold: bool = false,
     asm_epilogue: bool = false,
     asm_products: i64 = 0,
     asm_buffering: bool = false,

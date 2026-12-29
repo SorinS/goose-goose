@@ -100,6 +100,17 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
 // Doppio's decoder reads (it has no nop). Not counted among the
 // instructions a variant is chosen by. compare's br_eq_i16, 16 bytes, timed
 // 17% slower than GCC's code from a start at 16 or 48.
+// Dead filler up to the next multiple of 16 bytes: mov ecx, ecx (two
+// bytes) and mov r8d, r8d (three), which nothing runs; one byte is
+// seventeen.
+fn panic_padding() {
+    var fill = (16 - now.uop_offset % 16) % 16;
+    if fill == 1 { fill = 17; }
+    while fill > 0 {
+        if fill == 3 || fill % 2 == 1 { uop_cache_count("mov", "r8d, r8d"); format(ctx.asm_text, "\tmov\tr8d, r8d\n"); fill -= 3; }
+        else { uop_cache_count("mov", "ecx, ecx"); format(ctx.asm_text, "\tmov\tecx, ecx\n"); fill -= 2; }
+    }
+}
 fn ret_padding() {
     if now.asm_epilogue || (now.uop_offset + 1) % 16 != 0 { return; }
     uop_cache_count("mov", "ecx, ecx");
@@ -458,6 +469,7 @@ fn uop_cache_count(mnemonic: const u8[:], operands: const u8[:]) {
     // A fused pair starts at its cmp, test, add, sub or and.
     let from = if mnemonic[0] == 'j' && mnemonic != "jmp" && now.uop_fuses { now.uop_last } else { now.uop_offset };
     for s in 2 {
+        if now.uop_cold { break; }
         let window = (now.uop_offset + 16 * s) / 32;
         var current = if s == 0 { now.uop_window0 } else { now.uop_window16 };
         var used = if s == 0 { now.uop_used0 } else { now.uop_used16 };
@@ -471,7 +483,11 @@ fn uop_cache_count(mnemonic: const u8[:], operands: const u8[:]) {
         if used > now.uop_ways { now.uop_ways = used; }
         if s == 0 { now.uop_window0 = current; now.uop_used0 = used; now.uop_room0 = room; }
         else { now.uop_window16 = current; now.uop_used16 = used; now.uop_room16 = room; }
-        if jump {
+    }
+    // The erratum, from each start; for the cold panic paths too, whose call
+    // across a boundary keeps the window of the code before it out.
+    if jump {
+        for s in 2 {
             let start = from + 16 * s; let end = now.uop_offset + 16 * s + bytes;
             if start / 32 != (end - 1) / 32 || end % 32 == 0 { now.uop_jcc++; }
         }
@@ -2824,12 +2840,20 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // The panic paths, of a zero divisor and (B2.3) of an index or a
     // slice's bounds: the runtime's gg_fail with its message, from a 16-byte
     // aligned stack; it does not return.
+    // The panic paths start at a multiple of 16 bytes from the function's
+    // start (dead filler before them), so that no call of theirs shares a
+    // 32-byte window with the code that runs, from a start at 0 or at 16 (a
+    // call crossing a boundary keeps its window out of the µop cache: the
+    // JCC erratum; arrays' get8, eleven bytes, its panic's call across the
+    // boundary from a start at 16).
+    if kinds != 0 { now.uop_cold = true; panic_padding(); }
     for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] {
         if kinds & (1 << k) == 0 { continue; }
         format(ctx.asm_text, panic_label(k), ":\n");
         if (8 + 8 * pushed_count() + now.flow_frame) % 16 != 0 { x86("sub", "rsp, 8"); }
         x86("call", helper_name(k));
     }
+    now.uop_cold = false;
     now.flow_mode = false; now.asm_cl = false;
     if !ok { return false; }
     // The callees that stay in C are defined with external linkage, and the
