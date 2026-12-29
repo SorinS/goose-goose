@@ -13,8 +13,11 @@
 //
 // What a register holds for a value: a 64-bit value fills it, and a value
 // of fewer bits is its low bits, computed in 32 bits, whatever is above
-// them. SysV promises nothing above an argument's bits, and nothing is
-// assumed of what the caller left there. A value's bits above its width
+// them. SysV promises nothing above an argument's bits; the backend takes
+// what both C compilers' callers do and clang's callees rely on, that an
+// 8- or 16-bit argument arrives extended to 32 bits as its type is (zero-
+// or sign-), and assumes nothing above bit 31 of any argument narrower
+// than 64 bits. A value's bits above its width
 // are made what the value needs only where something reads them: an 8- or
 // 16-bit value shifted right is zero- or sign-extended first (to 32 bits,
 // where the shift is done), a value converted to a wider type is extended
@@ -36,9 +39,10 @@ const R10 = 10;
 const R11 = 11;
 
 // What is known of a register's bits: those from zero_from up are zero,
-// those from sign32_from - 1 to 31 all alike, those from sign64_from - 1 to
-// 63 all alike. 64, 32 and 64 say nothing.
-struct RegisterBits { zero_from: i64 = 64, sign32_from: i64 = 32, sign64_from: i64 = 64 }
+// those from zero32_from to 31 are zero (of those above, nothing), those
+// from sign32_from - 1 to 31 all alike, those from sign64_from - 1 to 63
+// all alike. 64, 32, 32 and 64 say nothing.
+struct RegisterBits { zero_from: i64 = 64, zero32_from: i64 = 32, sign32_from: i64 = 32, sign64_from: i64 = 64 }
 
 fn x86_register(r: i64, bits: i64) -> const u8[:] {
     if r >= 8 { return save_text(str("r", r, if bits == 32 { "d" } else if bits == 16 { "w" } else if bits == 8 { "b" } else { "" })); }
@@ -86,10 +90,11 @@ fn value_bits(value: u64, width: i64) -> RegisterBits {
     return RegisterBits { zero_from: significant(v), sign32_from: s32, sign64_from: s64 };
 }
 // Register r's facts set; bits known zero from some bit up are alike from
-// there too.
+// there too, and those known zero through bit 63 are through bit 31.
 fn set_bits(r: i64, b: RegisterBits) {
     var c = b;
-    if c.zero_from < 32 && c.zero_from + 1 < c.sign32_from { c.sign32_from = c.zero_from + 1; }
+    if c.zero_from < c.zero32_from { c.zero32_from = c.zero_from; }
+    if c.zero32_from < 32 && c.zero32_from + 1 < c.sign32_from { c.sign32_from = c.zero32_from + 1; }
     if c.zero_from < 64 && c.zero_from + 1 < c.sign64_from { c.sign64_from = c.zero_from + 1; }
     ctx.asm_bits[r] = c;
 }
@@ -100,11 +105,14 @@ fn wrote(r: i64, width: i64) { set_bits(r, RegisterBits { zero_from: width }); }
 fn copied(d: i64, s: i64, width: i64) {
     let b = ctx.asm_bits[s];
     if width == 64 { set_bits(d, b); return; }
-    set_bits(d, RegisterBits { zero_from: if b.zero_from < 32 { b.zero_from } else { 32 }, sign32_from: b.sign32_from });
+    set_bits(d, RegisterBits { zero_from: if b.zero_from < 32 { b.zero_from } else { 32 }, zero32_from: b.zero32_from, sign32_from: b.sign32_from });
 }
-// Whether register r holds a value of `bits` bits zero-extended, or
-// sign-extended through bit `through` - 1.
-fn zero_above(r: i64, bits: i64) -> bool { return ctx.asm_bits[r].zero_from <= bits; }
+// Whether register r holds a value of `bits` bits zero- or sign-extended
+// through bit `through` - 1 (32 or 64).
+fn zero_above(r: i64, bits: i64, through: i64) -> bool {
+    let b = ctx.asm_bits[r];
+    return b.zero_from <= bits || (through <= 32 && b.zero32_from <= bits);
+}
 fn sign_above(r: i64, bits: i64, through: i64) -> bool {
     let b = ctx.asm_bits[r];
     return b.sign64_from <= bits || (through <= 32 && b.sign32_from <= bits);
@@ -334,9 +342,10 @@ fn x86_mnemonic(op: i64) -> const u8[:] {
 fn logic_bits(op: i64, p: RegisterBits, q: RegisterBits, width: i64) -> RegisterBits {
     var zero = if op == IR_AND { if p.zero_from < q.zero_from { p.zero_from } else { q.zero_from } } else { if p.zero_from > q.zero_from { p.zero_from } else { q.zero_from } };
     if zero > width { zero = width; }
+    let z32 = if op == IR_AND { if p.zero32_from < q.zero32_from { p.zero32_from } else { q.zero32_from } } else { if p.zero32_from > q.zero32_from { p.zero32_from } else { q.zero32_from } };
     let s32 = if p.sign32_from > q.sign32_from { p.sign32_from } else { q.sign32_from };
     let s64 = if p.sign64_from > q.sign64_from { p.sign64_from } else { q.sign64_from };
-    return RegisterBits { zero_from: zero, sign32_from: s32, sign64_from: if width == 64 { s64 } else { 64 } };
+    return RegisterBits { zero_from: zero, zero32_from: z32, sign32_from: s32, sign64_from: if width == 64 { s64 } else { 64 } };
 }
 // The result of instruction i is in register d.
 fn define(i: i64, d: i64) { ctx.ir_values[i].home = d; }
@@ -541,7 +550,7 @@ fn select_shift(i: i64) {
     // is extended to 64 and shifted in 64, which keeps it so.
     let wide = x.op == IR_SHR && x.signed && x.bits < 32 && x.wide;
     if wide { width = 64; }
-    var extended = if x.signed { sign_above(ra, x.bits, if wide { 64 } else { 32 }) } else { zero_above(ra, x.bits) };
+    var extended = if x.signed { sign_above(ra, x.bits, if wide { 64 } else { 32 }) } else { zero_above(ra, x.bits, 32) };
     if x.op == IR_SHR && x.bits < 32 && !extended && extend_once(a, i) {
         let e = extend(i, ra, ra, x.bits, x.signed, if x.signed && (wide || ctx.ir_values[a].wide) { 64 } else { 32 });
         ctx.ir_values[a].home = e; ra = e; extended = true;
@@ -557,14 +566,19 @@ fn select_shift(i: i64) {
         x86(name, str(x86_register(d, width), ", ", n));
         if x.op == IR_SHL { wrote(d, width); }
         else if !x.signed {
-            let top = if before.zero_from < width { before.zero_from } else { width };
+            var top = if before.zero_from < width { before.zero_from } else { width };
+            if width == 32 && before.zero32_from < top { top = before.zero32_from; }
             set_bits(d, RegisterBits { zero_from: if top > n { top - n } else { 0 } });
         } else if width == 32 { set_bits(d, RegisterBits { zero_from: 32, sign32_from: if before.sign32_from > n + 1 { before.sign32_from - n } else { 1 } }); }
         else { set_bits(d, RegisterBits { sign64_from: if before.sign64_from > n + 1 { before.sign64_from - n } else { 1 } }); }
     } else {
         x86(name, str(x86_register(d, width), ", cl"));
         if x.op == IR_SHL { wrote(d, width); }
-        else if !x.signed { set_bits(d, RegisterBits { zero_from: if before.zero_from < width { before.zero_from } else { width } }); }
+        else if !x.signed {
+            var top = if before.zero_from < width { before.zero_from } else { width };
+            if width == 32 && before.zero32_from < top { top = before.zero32_from; }
+            set_bits(d, RegisterBits { zero_from: top });
+        }
         else if width == 32 { set_bits(d, RegisterBits { zero_from: 32, sign32_from: before.sign32_from }); }
         else { set_bits(d, RegisterBits { sign32_from: before.sign32_from, sign64_from: before.sign64_from }); }
     }
@@ -587,7 +601,7 @@ fn select_rotate(i: i64) {
     if count.op == IR_CONST { x86(name, str(x86_register(d, x.bits), ", ", (count.constant & ((x.bits - 1) as u64)) as! i64)); }
     else { x86(name, str(x86_register(d, x.bits), ", cl")); }
     if x.bits >= 32 { wrote(d, width); }
-    else { set_bits(d, RegisterBits { zero_from: if before.zero_from > x.bits { before.zero_from } else { x.bits }, sign32_from: if before.sign32_from > x.bits { before.sign32_from } else { 32 }, sign64_from: if before.sign64_from > x.bits { before.sign64_from } else { 64 } }); }
+    else { set_bits(d, RegisterBits { zero_from: if before.zero_from > x.bits { before.zero_from } else { x.bits }, zero32_from: if before.zero32_from > x.bits { before.zero32_from } else { x.bits }, sign32_from: if before.sign32_from > x.bits { before.sign32_from } else { 32 }, sign64_from: if before.sign64_from > x.bits { before.sign64_from } else { 64 } }); }
     define(i, d);
 }
 // A conversion: a's own register where the conversion narrows, keeps the
@@ -601,21 +615,21 @@ fn select_convert(i: i64) {
     let source = ctx.ir_values[a];
     var ra = source.home;
     let to = if x.bits == 64 { 64 } else { 32 };
-    if x.bits <= source.bits || (!source.signed && zero_above(ra, source.bits)) || (source.signed && sign_above(ra, source.bits, to)) {
+    if x.bits <= source.bits || (!source.signed && zero_above(ra, source.bits, to)) || (source.signed && sign_above(ra, source.bits, to)) {
         if x.bits > source.bits { ctx.ir_values[a].extensions--; }
         define(i, ra); return;
     }
     if extend_once(a, i) {
         ra = extend(i, ra, ra, source.bits, source.signed, if source.signed && source.wide { 64 } else { to });
         ctx.ir_values[a].home = ra;
-        if (!source.signed && zero_above(ra, source.bits)) || (source.signed && sign_above(ra, source.bits, to)) { define(i, ra); return; }
+        if (!source.signed && zero_above(ra, source.bits, to)) || (source.signed && sign_above(ra, source.bits, to)) { define(i, ra); return; }
     }
     // Another conversion of a, read at i or later, whose register holds a
     // extended so.
     var j = now.asm_first;
     while j < i {
         let y = ctx.ir_values[j];
-        if y.op == IR_CONVERT && y.a.past == x.a.past && y.home >= 0 && y.last_use >= i && ((!source.signed && zero_above(y.home, source.bits)) || (source.signed && sign_above(y.home, source.bits, to))) { define(i, y.home); return; }
+        if y.op == IR_CONVERT && y.a.past == x.a.past && y.home >= 0 && y.last_use >= i && ((!source.signed && zero_above(y.home, source.bits, to)) || (source.signed && sign_above(y.home, source.bits, to))) { define(i, y.home); return; }
         j++;
     }
     var target = if dies(a, i) && extensible(a, i) { ra } else { free_register(i) };
@@ -723,13 +737,23 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
     }
     hints(first, last, parameters);
-    // Each argument where it arrives, nothing known above its bits; the
+    // Each argument where it arrives: an 8- or 16-bit one extended to 32
+    // bits as its type is, as C callers pass it, and nothing known above bit
+    // 31 of any narrower than 64 bits; the
     // fourth, in rcx, moves to a free register where a shift needs cl, and
     // cl still holds it as a count. (Kept in rcx until cl had to change, it
     // saved a move in tests/b1/counts.goose's arrives, and timed 25% slower
     // in its types, on the i7-8700, where it was masked in place first.)
     i = first;
-    while i < first + parameters { ctx.ir_values[i].home = argument_register(ctx.ir_values[i].index); i++; }
+    while i < first + parameters {
+        let x = ctx.ir_values[i];
+        ctx.ir_values[i].home = argument_register(x.index);
+        if x.bits < 32 {
+            if x.signed { set_bits(ctx.ir_values[i].home, RegisterBits { sign32_from: x.bits }); }
+            else { set_bits(ctx.ir_values[i].home, RegisterBits { zero32_from: x.bits }); }
+        }
+        i++;
+    }
     i = first;
     while i < first + parameters {
         let x = ctx.ir_values[i];
@@ -788,7 +812,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     let r = ctx.ir_values[the_value(ctx.ir_values[last].a)];
     if r.op == IR_CONST { load_constant(if r.bits <= 32 { r.constant & 4294967295 } else { r.constant }, RAX); }
     else if r.bits == 64 { if r.home != RAX { x86("mov", str("rax, ", x86_register(r.home, 64))); } }
-    else if r.home != RAX || (r.bits == 32 && !zero_above(r.home, 32)) { x86("mov", str("eax, ", x86_register(r.home, 32))); }
+    else if r.home != RAX || (r.bits == 32 && !zero_above(r.home, 32, 64)) { x86("mov", str("eax, ", x86_register(r.home, 32))); }
     x86("ret", "");
     return !now.asm_failed;
 }
