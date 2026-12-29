@@ -1575,6 +1575,18 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
     copied_leaves(first, last);
     var kept: bool[>..<] = [];
     for j0 in first..last { kept.push(false); }
+    // One load of each variable in a slot for all its readers (B2.4's
+    // SHARE_LOADS variants): first in the block, so that it has arrived when
+    // they read it (ChaCha20's block: a quarter round's c, read after the
+    // three steps of d).
+    if now.opt_share_loads {
+        var j = first;
+        while j < last {
+            let y = ctx.ir_values[j];
+            if y.op == IR_LOAD && ctx.ir_vars[now.flow_vars + y.index].slot >= 0 { placed(j as ValueId, order); }
+            j++;
+        }
+    }
     // Order 5 (B2.4): every value where the lowering made it, the source's
     // order, its operands before it; a variable in memory stored as soon as
     // its value is there. For a block of many results over long shared

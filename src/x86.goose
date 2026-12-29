@@ -82,6 +82,16 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     // What writes the flags forgets the comparison they held (flow mode's
     // reuse of a comparison by a second cmov, setcc or jcc).
     if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; now.flags_arith = -1; }
+    // A register the instruction writes no longer holds a slot's value.
+    if ctx.slot_held.len == 16 {
+        if mnemonic == "call" || mnemonic == "div" || mnemonic == "mul" || mnemonic == "idiv" || mnemonic == "cqo" || mnemonic == "cdq" {
+            for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] { ctx.slot_held[r] = -1; }
+        } else if !(mnemonic == "cmp" || mnemonic == "test" || mnemonic == "push" || mnemonic[0] == 'j' || mnemonic == "ret" || mnemonic == "nop") {
+            var k = 0;
+            while k < operands.len && operands[k] != ',' { k++; }
+            slot_forget(register_number(operands[..k]));
+        }
+    }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     if mnemonic[0] == 'j' && mnemonic != "jmp" { now.flow_branches++; }
     if mnemonic.len > 4 && mnemonic[..4] == "cmov" { now.flow_cmovs++; }
@@ -1647,6 +1657,13 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
         return if o == IR_EQ { "e" } else { "ne" };
     }
     if ctx.ir_values[p].op == IR_CONST && ctx.ir_values[q].op != IR_CONST { o = swapped_compare(o); p = b; q = a; }
+    // A variable in a slot added to in place (fuse_slot_rmw): the flags the
+    // addition left, or its slot compared with 0.
+    if ctx.ir_values[p].rmw {
+        let w = if ctx.ir_values[p].bits == 64 { 64 } else { 32 };
+        if now.flags_arith != p { x86("cmp", str(if w == 64 { "qword " } else { "dword " }, variable_address(ctx.ir_values[p].index), ", 0")); }
+        return if o == IR_EQ { "e" } else { "ne" };
+    }
     let x = ctx.ir_values[p]; let y = ctx.ir_values[q];
     var width = if x.bits == 64 { 64 } else { 32 };
     if x.bits < 32 {
@@ -1787,15 +1804,29 @@ fn outgoing_address(k: i64) -> const u8[:] {
 // A variable that lives in memory, read: `mov` of its slot into the
 // register its value would best be computed in, or a free one; 32 bits for
 // a value of 32 or fewer (which zeroes the register's upper half), else 64.
+// B2.4: a register that still holds a slot's value since it was loaded or
+// stored, nothing written to it since, and no value of the block in it
+// now, is that value again: no load (ChaCha20's block: its state pointer,
+// in a slot, loaded once for its sixteen words, where each load of a word
+// loaded the pointer again).
 fn select_load(i: i64) {
     let x = ctx.ir_values[i];
+    let v = now.flow_vars + x.index;
+    if x.op == IR_LOAD && ctx.ir_vars[v].slot >= 0 {
+        for r in 16 {
+            if ctx.slot_held[r] == v && register_free(r, i) && !(r == RCX && now.asm_cl) { now.flow_used |= 1 << r; define(i, r); return; }
+        }
+    }
     var d = -1;
     let hint = x.hint;
     if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
     if d < 0 { d = free_register(i); }
-    load_variable(d, now.flow_vars + x.index);
+    load_variable(d, v);
+    if ctx.ir_vars[v].slot >= 0 { ctx.slot_held[d] = v; }
     define(i, d);
 }
+// What writes register r ends what slot_held says of it.
+fn slot_forget(r: i64) { if r >= 0 && r < 16 { ctx.slot_held[r] = -1; } }
 // Variable v's memory into register d: an argument on the stack of 8 or 16
 // bits read with movzx or movsx of its bytes, which leaves it extended to
 // 32 bits as its type is (one instruction, as clang reads one: seven, eight,
@@ -2196,6 +2227,44 @@ fn select_check(i: i64) {
     panic_jump_to(if above { "a" } else { "ae" }, x.index);
 }
 
+// B2.4: a variable in a slot whose block's result is its value at the start
+// plus a constant, read by nothing else but comparisons with 0 for == or !=
+// fused into the branch: the slot added to in place (inc, dec or add of
+// memory), the branch reading the flags it leaves (ChaCha20's count of
+// double rounds: dec qword [rsp+16] and jne, as clang counts it, where a
+// load, an add, a store and a jne did). The value's `index` names the
+// variable.
+fn fuse_slot_rmw(first: i64, last: i64) {
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP && x.read && variable_register(x.index) < 0 && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 && (x.bits == 64 || x.bits == 32) {
+            let v = the_value(x.a);
+            let y = ctx.ir_values[v];
+            if (y.op == IR_ADD || y.op == IR_SUB) && y.bits == x.bits && y.a.past > 0 && y.b.past > 0 && ctx.ir_values[the_value(y.b)].op == IR_CONST && immediate_fits(ctx.ir_values[the_value(y.b)].constant, 64) {
+                let l = ctx.ir_values[the_value(y.a)];
+                if l.op == IR_LOAD && l.index == x.index && l.readers == 1 {
+                    // Every other reader a fused comparison of it with 0, == or !=.
+                    var ok = true;
+                    var j = first;
+                    while j <= last {
+                        let z = ctx.ir_values[j];
+                        if j != i && z.read && ((z.a.past > 0 && the_value(z.a) == v) || (z.b.past > 0 && the_value(z.b) == v) || (z.c.past > 0 && the_value(z.c) == v)) {
+                            let zero = z.b.past > 0 && ctx.ir_values[the_value(z.b)].op == IR_CONST && ctx.ir_values[the_value(z.b)].constant == 0 && the_value(z.a) == v;
+                            if !((z.op == IR_EQ || z.op == IR_NE) && z.fused && zero) { ok = false; }
+                        }
+                        j++;
+                    }
+                    if ok {
+                        ctx.ir_values[the_value(y.a)].fused = true;
+                        ctx.ir_values[v].fused = true; ctx.ir_values[v].rmw = true; ctx.ir_values[v].index = x.index;
+                    }
+                }
+            }
+        }
+        i++;
+    }
+}
 // Whether value f is read, from first to last, only as the base of loads and
 // stores.
 fn frame_base_only(f: i64, first: i64, last: i64) -> bool {
@@ -2426,12 +2495,14 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_cl_value = -1; now.asm_cl_mask = 0;
     now.asm_last = last; now.asm_pair_value = -1; now.asm_pair_register = -1; now.asm_tested = -1;
     now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; now.flags_arith = -1;
+    while ctx.slot_held.len < 16 { ctx.slot_held.push(-1); }
+    for r in 16 { ctx.slot_held[r] = -1; }
     now.asm_hoist_register = -1; now.asm_hoist_until = -1;
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     var i = first;
     while i <= last {
         ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
-        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0; ctx.ir_values[i].demand = 0;
+        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0; ctx.ir_values[i].demand = 0; ctx.ir_values[i].rmw = false;
         let rop = ctx.ir_values[i].op;
         if rop == IR_KEEP || rop == IR_ARG || rop == IR_EFFECT || i == last { ctx.ir_values[i].read = true; }
         i++;
@@ -2527,6 +2598,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         }
         i++;
     }
+    fuse_slot_rmw(first, last);
     // The last instruction that reads each value: a fused value's operands
     // are read where the value is, and the block's results at its end.
     i = last;
@@ -2608,11 +2680,24 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         // A variable in memory: stored where its value is computed.
         if x.op == IR_KEEP && variable_register(x.index) < 0 && in_memory(now.flow_vars + x.index) {
             let y = ctx.ir_values[the_value(x.a)];
+            if y.rmw {
+                // The variable's slot itself, added to (B2.4).
+                let c = ctx.ir_values[the_value(y.b)];
+                let k = if y.op == IR_SUB { wrapped(0 - c.constant, 64, true) as! i64 } else { wrapped(c.constant, 64, true) as! i64 };
+                let size = if x.bits == 64 { "qword " } else { "dword " };
+                if k == 1 || k == -1 { x86(if k == 1 { "inc" } else { "dec" }, str(size, variable_address(x.index))); }
+                else { x86("add", str(size, variable_address(x.index), ", ", k)); }
+                note_arith(the_value(x.a), if x.bits == 64 { 64 } else { 32 });
+                for r in 16 { if ctx.slot_held[r] == now.flow_vars + x.index { ctx.slot_held[r] = -1; } }
+                i++; continue;
+            }
             if !(y.op == IR_LOAD && y.index == x.index) {
                 var busy = 0;
                 var j = now.asm_first;
                 while j < i { let z = ctx.ir_values[j]; if z.home >= 0 && z.last_use >= i { busy |= 1 << z.home; } j++; }
                 store_value(variable_address(x.index), the_value(x.a), if x.bits == 64 { 64 } else { 32 }, busy);
+                for r in 16 { if ctx.slot_held[r] == now.flow_vars + x.index { ctx.slot_held[r] = -1; } }
+                if y.op != IR_CONST && y.home >= 0 && y.home < 16 && (x.bits == 64 || x.bits == 32) { ctx.slot_held[y.home] = now.flow_vars + x.index; }
             }
             i++; continue;
         }
@@ -2882,8 +2967,11 @@ fn flow_choose(entry: i64) -> bool {
             // Order 5's 48 (B2.4) only where no other fits.
             if t >= tries && best >= 0 { break; }
             let s0 = if t < tries { t } else { SOURCE_ORDER + t - tries };
-            let strategy = s0 + pass * SHARE_LOADS;
-            now.opt_share_loads = pass == 1;
+            // Shared loads first: of variants alike, theirs (each slot's
+            // load first in the block).
+            let share = passes == 2 && pass == 0;
+            let strategy = s0 + (if share { SHARE_LOADS } else { 0 });
+            now.opt_share_loads = share;
             let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(s0, 144), strategy_reverse(s0, 144));
             now.opt_share_loads = false;
             now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;

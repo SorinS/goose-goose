@@ -60,6 +60,7 @@ root struct Compiler {
     flow_call_slots: i64[>..<] = [],
     asm_candidates: AsmCandidate[>..<] = [],
     asm_callees: SpecId[>..<] = [],
+    slot_held: i64[>..<] = [],
 }
 var ctx = Compiler {};
 

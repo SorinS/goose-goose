@@ -68,6 +68,7 @@ struct IrValue {
     demand: i64 = 0,
     epoch: i64 = 0,
     seq: i64 = 0,
+    rmw: bool = false,
 }
 // A parameter's or local's value in the function being lowered.
 struct IrName { symbol: SymbolId, value: ValueId }
