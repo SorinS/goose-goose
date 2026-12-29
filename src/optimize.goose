@@ -151,6 +151,16 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
             if op == IR_SHL || !signed { return constant(bits, signed, 0); }
             return operation(op, bits, signed, the_value(x.a), some_value(count_constant((bits - 1) as u64)));
         }
+        // A narrowed value widened again with zeros, shifted left by at
+        // least the bits the narrowing dropped: the value shifted (B2.3:
+        // structs' swapped, its fields packed back into rax, is a rotate,
+        // as clang writes it).
+        if op == IR_SHL && x.op == IR_CONVERT && !x.signed && x.bits == bits {
+            let y = ctx.ir_values[the_value(x.a)];
+            if y.op == IR_CONVERT && y.bits < bits && y.a.past > 0 && ctx.ir_values[the_value(y.a)].bits == bits && n >= (bits - y.bits) as u64 {
+                return operation(IR_SHL, bits, signed, converted_to(the_value(y.a), bits, signed), some_value(count_constant(n)));
+            }
+        }
         // (z + c) << k is (z << k) + (c << k), which lea takes whole.
         if op == IR_SHL && x.op == IR_ADD && x.bits == bits && x.signed == signed && ctx.ir_values[the_value(x.b)].op == IR_CONST {
             let shifted = operation(IR_SHL, bits, signed, the_value(x.a), some_value(count_constant(n)));
@@ -264,6 +274,16 @@ recursive fn converted_to(v: ValueId, bits: i64, signed: bool) -> ValueId {
     if x.op == IR_CONVERT {
         let inner = ctx.ir_values[the_value(x.a)];
         if bits <= x.bits || (x.bits > inner.bits && (x.signed == inner.signed || !inner.signed)) { return converted_to(the_value(x.a), bits, signed); }
+        // A logical right shift by k narrowed to w bits and widened back
+        // (to its own width): the shift itself where its value fits in w bits
+        // (k >= width - w), and its top bit is clear where the narrow type
+        // is signed (B2.3: a struct's high field, taken from its eightbyte and
+        // packed again).
+        if bits > x.bits && inner.op == IR_SHR && !inner.signed && inner.bits == bits && inner.b.past > 0 && ctx.ir_values[the_value(inner.b)].op == IR_CONST {
+            let k = ctx.ir_values[the_value(inner.b)].constant & ((bits - 1) as u64);
+            let drop = (bits - x.bits) as u64;
+            if k > drop || (k == drop && !x.signed) { return converted_to(the_value(x.a), bits, signed); }
+        }
     }
     return numbered(IrValue { op: IR_CONVERT, bits: bits, signed: signed, a: some_value(v) });
 }
@@ -940,7 +960,13 @@ recursive fn rebuilt_memory(v: ValueId) -> ValueId {
 // Whether the bounds check of index a against length b, panicking where a
 // >= b (or a > b, `above`) as unsigned 64-bit values, always passes.
 fn check_holds(a: ValueId, b: ValueId, above: bool) -> bool {
-    let x = ctx.ir_values[a]; let y = ctx.ir_values[b];
+    var x = ctx.ir_values[a]; let y = ctx.ir_values[b];
+    // Through a zero extension of a value & k (arrays' low_index: a[i & 15]
+    // of a u8 i, which clang leaves unchecked).
+    if x.op == IR_CONVERT && x.a.past > 0 && !x.signed {
+        let z = ctx.ir_values[the_value(x.a)];
+        if z.op == IR_AND && !z.signed && z.bits < 64 { x = z; }
+    }
     if y.op != IR_CONST { return false; }
     let len = y.constant;
     if len >= 9223372036854775808 { return false; }

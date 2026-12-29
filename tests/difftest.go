@@ -301,6 +301,8 @@ var stackSlotPattern = regexp.MustCompile(`^(?:(byte|word|dword|qword) )?\[rsp(?
 
 // B2.3: an element or field, read or written: `[base+index*scale+disp]`
 // with a size where no register gives it.
+var aluMemory = map[string]bool{"add": true, "sub": true, "and": true, "or": true, "xor": true, "imul": true}
+
 var heapPattern = regexp.MustCompile(`^(?:(byte|word|dword|qword) )?(\[[^\]]+\])$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -524,12 +526,22 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 			return "mov" + suffix(ops[1].bits), [][]string{kinds(ops[1]), {"m" + strconv.Itoa(ops[1].bits)}}, nil
 		case mnemonic == "mov" && ops[0].heap && ops[0].bits > 0 && ops[1].imm != nil:
 			return "mov" + suffix(ops[0].bits), [][]string{{"imm"}, {"m" + strconv.Itoa(ops[0].bits)}}, nil
+		// An operation with a memory operand: a load folded into it (add,
+		// sub, and, or, xor, imul of a 32- or 64-bit register), or a
+		// read-modify-write of memory (add, sub, and, or, xor of a register
+		// or a sized immediate).
+		case aluMemory[mnemonic] && ops[0].reg && ops[1].heap && ops[1].bits == 0 && ops[0].bits >= 32:
+			return mnemonic + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[0].bits)}, kinds(ops[0])}, nil
+		case aluMemory[mnemonic] && mnemonic != "imul" && ops[0].heap && ops[0].bits == 0 && ops[1].reg:
+			return mnemonic + suffix(ops[1].bits), [][]string{kinds(ops[1]), {"m" + strconv.Itoa(ops[1].bits)}}, nil
+		case aluMemory[mnemonic] && mnemonic != "imul" && ops[0].heap && ops[0].bits > 0 && ops[1].imm != nil:
+			return mnemonic + suffix(ops[0].bits), [][]string{{"imm"}, {"m" + strconv.Itoa(ops[0].bits)}}, nil
 		}
-		return "", nil, fmt.Errorf("an element or field is loaded by mov into a 32- or 64-bit register or by movzx, movsx or movsxd, or stored from a register or as a sized immediate")
+		return "", nil, fmt.Errorf("an element or field is loaded by mov into a 32- or 64-bit register or by movzx, movsx or movsxd, or stored from a register or as a sized immediate, or is the memory operand of add, sub, and, or, xor or imul")
 	}
 	for _, o := range ops {
 		if o.heap {
-			return "", nil, fmt.Errorf("only mov, movzx, movsx and movsxd read or write an element or field")
+			return "", nil, fmt.Errorf("only mov, movzx, movsx, movsxd, add, sub, and, or, xor and imul read or write an element or field")
 		}
 	}
 	// An argument on the stack of 8 or 16 bits: movzx or movsx of its bytes.

@@ -837,10 +837,22 @@ fn select_binary(i: i64) {
     let commutes = x.op != IR_SUB;
     if commutes && ctx.ir_values[a].op == IR_CONST && ctx.ir_values[b].op != IR_CONST { let t = a; a = b; b = t; }
     let width = x86_width(x);
-    if x.op == IR_ADD && select_add(i, a, b, width) { return; }
     let mnemonic = x86_mnemonic(x.op);
-    let right = ctx.ir_values[b];
     let logic = x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+    // A load fused here: the instruction's memory operand (B2.3).
+    if ctx.ir_values[a].op == IR_MLOAD && ctx.ir_values[a].fused && commutes { let t = a; a = b; b = t; }
+    if ctx.ir_values[b].op == IR_MLOAD && ctx.ir_values[b].fused {
+        let ra = operand_register(a, i, width);
+        now.asm_scratch |= 1 << ra;
+        let addr = place_address_at(b, i);
+        let d = in_place(a, ra, i, width);
+        x86(mnemonic, str(x86_register(d, width), ", ", addr));
+        wrote(d, width);
+        if logic { note_logic(i, width); }
+        define(i, d); return;
+    }
+    if x.op == IR_ADD && select_add(i, a, b, width) { return; }
+    let right = ctx.ir_values[b];
     // A mask of the low 8, 16 or 32 bits into another register is movzx,
     // or mov of 32 bits: a copy and a mask in one.
     if x.op == IR_AND && right.op == IR_CONST && ctx.ir_values[a].op != IR_CONST {
@@ -1811,6 +1823,66 @@ fn select_udiv(i: i64) {
 
 // ---- B2.3: loads, stores, bounds checks (memory.goose) ----------------------
 
+// Whether no store lies strictly between values j and k of the block.
+fn no_store_between(j: i64, k: i64) -> bool {
+    var q = j + 1;
+    while q < k { if ctx.ir_values[q].op == IR_MSTORE { return false; } q++; }
+    return true;
+}
+fn same_place(x: IrValue, y: IrValue) -> bool { return x.a.past == y.a.past && x.b.past == y.b.past && x.constant == y.constant && x.index == y.index; }
+fn fuse_memory(first: i64, last: i64) {
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        let logic = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+        // A store of op(load of its place, y).
+        if x.read && x.op == IR_MSTORE && x.c.past > 0 && x.bits >= 8 {
+            let v = the_value(x.c); let y = ctx.ir_values[v];
+            let rmw = y.op == IR_ADD || y.op == IR_SUB || y.op == IR_AND || y.op == IR_OR || y.op == IR_XOR;
+            if rmw && y.readers == 1 && !y.fused && y.bits == x.bits && y.b.past > 0 {
+                for k in 2 {
+                    if k == 1 && y.op == IR_SUB { continue; }
+                    let l = the_value(if k == 0 { y.a } else { y.b });
+                    let z = ctx.ir_values[l];
+                    if z.op == IR_MLOAD && z.readers == 1 && !z.fused && z.bits == x.bits && same_place(z, x) && no_store_between(l, i) && !ctx.ir_values[v].fused {
+                        ctx.ir_values[l].fused = true; ctx.ir_values[v].fused = true;
+                    }
+                }
+            }
+        }
+        i++;
+    }
+    // Then a load that op alone reads, where no store took it.
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        let logic = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+        if x.read && !x.fused && logic || (x.read && !x.fused && x.op == IR_MUL) {
+            for k in 2 {
+                if k == 0 && x.op == IR_SUB { continue; }
+                let operand = if k == 0 { x.a } else { x.b };
+                if operand.past == 0 { continue; }
+                let l = the_value(operand);
+                let z = ctx.ir_values[l];
+                if z.op == IR_MLOAD && z.readers == 1 && !z.fused && !z.boolean && (z.bits == 32 || z.bits == 64) && x86_width(x) == z.bits && no_store_between(l, i) {
+                    // The other operand in a register (not a constant).
+                    let other = ctx.ir_values[the_value(if k == 0 { x.b } else { x.a })];
+                    if other.op != IR_CONST && !other.fused { ctx.ir_values[l].fused = true; break; }
+                }
+            }
+        }
+        i++;
+    }
+}
+// The address of load or store j at instruction i, its registers kept busy.
+fn place_address_at(j: ValueId, i: i64) -> const u8[:] {
+    let x = ctx.ir_values[j];
+    let rb = ctx.ir_values[the_value(x.a)].home;
+    now.asm_scratch |= 1 << rb;
+    var ri = -1;
+    if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
+    return address(rb, ri, x.index, x.constant as! i64);
+}
 // The register a load computes its value in at instruction i: the one its
 // value would best be computed in where that is free or read last here, else
 // the base's or the index's where read last here (a load reads its address
@@ -1866,6 +1938,22 @@ fn select_mstore(i: i64) {
     let v = ctx.ir_values[the_value(x.c)];
     let addr = place_address(i);
     let size = if x.bits == 8 { "byte " } else if x.bits == 16 { "word " } else if x.bits == 32 { "dword " } else { "qword " };
+    // A read-modify-write (fuse_memory): op of the place and the other
+    // operand, an immediate where one of the width holds it.
+    if v.fused && (v.op == IR_ADD || v.op == IR_SUB || v.op == IR_AND || v.op == IR_OR || v.op == IR_XOR) {
+        let l = ctx.ir_values[the_value(v.a)];
+        let other = if l.op == IR_MLOAD && l.fused { the_value(v.b) } else { the_value(v.a) };
+        let y = ctx.ir_values[other];
+        let logic = v.op == IR_AND || v.op == IR_OR || v.op == IR_XOR;
+        if y.op == IR_CONST && y.home < 0 && (x.bits < 64 || immediate_fits(y.constant, 64)) {
+            let c = if logic { y.constant & width_mask(x.bits) } else { wrapped(y.constant, x.bits, true) & width_mask(x.bits) };
+            x86(x86_mnemonic(v.op), str(size, addr, ", ", if x.bits == 64 { str(y.constant as! i64) } else if logic { str(c) } else { str(wrapped(y.constant, x.bits, true) as! i64) }));
+            return;
+        }
+        let r = operand_register(other, i, if x.bits == 64 { 64 } else { 32 });
+        x86(x86_mnemonic(v.op), str(addr, ", ", x86_register(r, x.bits)));
+        return;
+    }
     if v.op == IR_CONST && v.home < 0 {
         let c = v.constant & width_mask(x.bits);
         if x.bits < 64 || immediate_fits(c, 64) {
@@ -2142,6 +2230,13 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         }
         i++;
     }
+    // B2.3: a load of 32 or 64 bits that one + - & | ^ * reads alone, as its
+    // second operand (or either, where it commutes), is that instruction's
+    // memory operand (first_last: mov and add of memory, as clang writes it);
+    // and a store of + - & | ^ of a load of the same place and something
+    // else, each read there alone, is the operation on memory (set_lo:
+    // add dword [rdi+4], 1). Neither moves a load past a store.
+    fuse_memory(first, last);
     // A comparison every reader of which is a branch or a select (as its
     // condition) is compared again at each, rather than kept as a boolean.
     i = first;
@@ -2191,7 +2286,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
                 if ctx.ir_values[o].fused {
                     let y = ctx.ir_values[o];
                     if y.a.past > 0 && ctx.ir_values[the_value(y.a)].last_use < 0 { ctx.ir_values[the_value(y.a)].last_use = at; }
-                    if is_compare(y.op) && y.b.past > 0 && ctx.ir_values[the_value(y.b)].last_use < 0 { ctx.ir_values[the_value(y.b)].last_use = at; }
+                    if (is_compare(y.op) || y.op == IR_MLOAD || y.op == IR_ADD || y.op == IR_SUB || y.op == IR_AND || y.op == IR_OR || y.op == IR_XOR) && y.b.past > 0 && ctx.ir_values[the_value(y.b)].last_use < 0 { ctx.ir_values[the_value(y.b)].last_use = at; }
                     // A test's & fused into its comparison: its operands too.
                     if is_compare(y.op) && ctx.ir_values[the_value(y.a)].fused && ctx.ir_values[the_value(y.a)].op == IR_AND {
                         let z = ctx.ir_values[the_value(y.a)];
