@@ -1,12 +1,12 @@
 // B1 corpus: the shapes of function the backend takes and the ones it
 // leaves in C. Taken: no parameters to five, unused parameters, constants
-// that need each way of loading one, a tail value instead of a return,
-// var bindings, grouping, an operand used twice, many values live at once,
-// and both instances of a generic function. Left in C: everything else.
+// that need each way of loading one, a tail value instead of a return, var
+// bindings, grouping, an operand used twice, many values live at once, both
+// instances of a generic function, and (B2.1) an if, booleans, assignments.
 // asm: zero seven big_const neg_const imm_const u32_const ident second
 // asm: none_used five tail vars parens twice sum_sq live8 gadd dead sums_live
-// Not in asm: too_many_live calls divides chooses compares reads_global
-// Not in asm: assigns nested six_params takes_bool from_slot
+// asm: chooses compares assigns takes_bool
+// Not in asm: too_many_live calls divides reads_global nested six_params from_slot
 
 fn zero() -> u32 { return 0; }
 fn seven() -> i8 { return -7; }
