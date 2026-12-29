@@ -64,6 +64,12 @@ fn folded(op: i64, bits: i64, signed: bool, x: u64, y: u64) -> u64 {
     if op == IR_NOT { return wrapped(~x, bits, signed); }
     let n = y & ((bits - 1) as u64);
     if op == IR_SHL { return wrapped(x << n, bits, signed); }
+    if op == IR_ROTL || op == IR_ROTR {
+        let v = x & width_mask(bits);
+        let k = if op == IR_ROTL { n } else { ((bits as u64) - n) & ((bits - 1) as u64) };
+        if k == 0 { return x; }
+        return wrapped((v << k) | (v >> ((bits as u64) - k)), bits, signed);
+    }
     if signed { return wrapped(((x as! i64) >> n) as! u64, bits, signed); }
     return x >> n;
 }
@@ -78,15 +84,23 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
         if x.op == op && x.bits == bits && x.signed == signed { return the_value(x.a); }
         return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first) });
     }
-    if op == IR_SHL || op == IR_SHR {
+    if op == IR_SHL || op == IR_SHR || op == IR_ROTL || op == IR_ROTR {
         let count = ctx.ir_values[the_value(second)];
         if count.op != IR_CONST {
-            if x.op == IR_CONST && x.constant == 0 { return first; }
+            if x.op == IR_CONST && (x.constant == 0 || ((op == IR_ROTL || op == IR_ROTR) && x.constant == all_ones(bits, signed))) { return first; }
             return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: second });
         }
         let n = count.constant & ((bits - 1) as u64);
         if n == 0 { return first; }
         if x.op == IR_CONST { return constant(bits, signed, folded(op, bits, signed, x.constant, n)); }
+        // A rotate by a constant is one left; of a rotate by a constant, one.
+        if op == IR_ROTR { return operation(IR_ROTL, bits, signed, first, some_value(count_constant(((bits as u64) - n) & ((bits - 1) as u64)))); }
+        if op == IR_ROTL {
+            if x.op == IR_ROTL && x.bits == bits && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+                return operation(IR_ROTL, bits, signed, the_value(x.a), some_value(count_constant((n + ctx.ir_values[the_value(x.b)].constant) & ((bits - 1) as u64))));
+            }
+            return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: some_value(count_constant(n)) });
+        }
         // A shift by a constant of the same shift by a constant: one shift,
         // or for a total of the width or more, what shifting each bit out
         // leaves.
@@ -214,6 +228,57 @@ fn combined(op: i64, bits: i64, signed: bool, mark: i64, kind: u64) -> MaybeValu
     }
     return MaybeValue {};
 }
+// Whether count m, of any integer type, is w - n or -n for a width w, w a
+// multiple of the width modulo the count's type: then m and -n are the same
+// modulo the width, as the count's width is at least 8 and so a multiple of
+// the width (8, 16, 32 or 64) modulo it.
+fn negated_count(m: ValueId, n: ValueId, bits: i64) -> bool {
+    let x = ctx.ir_values[m];
+    if x.op == IR_NEG && the_value(x.a) == n { return true; }
+    if x.op != IR_SUB || the_value(x.b) != n { return false; }
+    let c = ctx.ir_values[the_value(x.a)];
+    return c.op == IR_CONST && c.constant & ((bits - 1) as u64) == 0;
+}
+// Rotates among the added terms of a chain after `mark`: x << k and
+// x >> (w - k) of an unsigned x, constants with k not a multiple of the
+// width, combined by +, ^ or |, are a rotate left by k, as their bits do
+// not overlap; and combined by |, x << n and x >> (w - n) are a rotate left
+// by n, and x >> n and x << (w - n) one right by n, for any count n: a
+// count that is a multiple of the width shifts by none, and x | x is x.
+fn rotates(fam: i64, bits: i64, mark: i64) {
+    var i = mark;
+    while i < ctx.ir_terms.len {
+        let p = ctx.ir_values[ctx.ir_terms[i].value];
+        if ctx.ir_terms[i].count == 1 && (p.op == IR_SHL || p.op == IR_SHR) && !p.signed {
+            var j = i + 1;
+            while j < ctx.ir_terms.len {
+                let q = ctx.ir_values[ctx.ir_terms[j].value];
+                if ctx.ir_terms[j].count == 1 && (q.op == IR_SHL || q.op == IR_SHR) && q.op != p.op && q.a.past == p.a.past {
+                    let left = if p.op == IR_SHL { p } else { q };
+                    let right = if p.op == IR_SHL { q } else { p };
+                    let x = the_value(left.a);
+                    let lc = ctx.ir_values[the_value(left.b)]; let rc = ctx.ir_values[the_value(right.b)];
+                    var rotate = MaybeValue {};
+                    if lc.op == IR_CONST && rc.op == IR_CONST {
+                        let k = lc.constant & ((bits - 1) as u64);
+                        if k != 0 && k + (rc.constant & ((bits - 1) as u64)) == bits as u64 { rotate = some_value(operation(IR_ROTL, bits, false, x, some_value(count_constant(k)))); }
+                    } else if fam == IR_OR && lc.op != IR_CONST && negated_count(the_value(right.b), the_value(left.b), bits) {
+                        rotate = some_value(operation(IR_ROTL, bits, false, x, left.b));
+                    } else if fam == IR_OR && rc.op != IR_CONST && negated_count(the_value(left.b), the_value(right.b), bits) {
+                        rotate = some_value(operation(IR_ROTR, bits, false, x, right.b));
+                    }
+                    if rotate.past > 0 {
+                        ctx.ir_terms[i].value = the_value(rotate);
+                        ctx.ir_terms[j].count = 0;
+                        break;
+                    }
+                }
+                j++;
+            }
+        }
+        i++;
+    }
+}
 // A chain's value: its terms gathered, the constants among them folded into
 // one, the terms that cancel left out, a term counted more than once
 // multiplied, and the rest combined ready soonest first: for + and -, those
@@ -260,6 +325,7 @@ recursive fn chain(v: ValueId) -> ValueId {
             i++;
         }
     }
+    if fam != IR_AND { rotates(fam, bits, mark); }
     let op = if fam == IR_ADD { IR_ADD } else { fam };
     var result = combined(op, bits, signed, mark, 1);
     if fam == IR_ADD {

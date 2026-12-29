@@ -18,6 +18,10 @@ const IR_NEG = 11;
 const IR_NOT = 12;
 const IR_CONVERT = 13;
 const IR_RETURN = 14;
+// Rotates, which optimize.goose makes of shifts: a's bits rotated left or
+// right by b modulo the width.
+const IR_ROTL = 15;
+const IR_ROTR = 16;
 
 // `index` is a parameter's position, and `constant` a constant's value as
 // its register holds it, sign- or zero-extended from the width. A shift's

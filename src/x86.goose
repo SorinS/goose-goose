@@ -484,6 +484,26 @@ fn select_shift(i: i64) {
     }
     define(i, d);
 }
+// A rotate, in place: by a constant, or by cl, which x86 masks to 5 bits
+// for 8-, 16- and 32-bit rotates and to 6 for 64-bit ones, a rotate by
+// that modulo the width, as the IR's count is taken. An 8- or 16-bit value
+// is rotated in its 8- or 16-bit register, the one write of part of a
+// register: bits 8 or 16 up stay as they were.
+fn select_rotate(i: i64) {
+    let x = ctx.ir_values[i];
+    let a = the_value(x.a); let b = the_value(x.b);
+    let count = ctx.ir_values[b];
+    let name = if x.op == IR_ROTL { "rol" } else { "ror" };
+    let width = x86_width(x);
+    if count.op != IR_CONST { x86("mov", str("ecx, ", x86_register(operand_register(b, i, 32), 32))); }
+    let d = in_place(a, operand_register(a, i, width), i, width);
+    let before = ctx.asm_bits[d];
+    if count.op == IR_CONST { x86(name, str(x86_register(d, x.bits), ", ", (count.constant & ((x.bits - 1) as u64)) as! i64)); }
+    else { x86(name, str(x86_register(d, x.bits), ", cl")); }
+    if x.bits >= 32 { wrote(d, width); }
+    else { set_bits(d, RegisterBits { zero_from: if before.zero_from > x.bits { before.zero_from } else { x.bits }, sign32_from: if before.sign32_from > x.bits { before.sign32_from } else { 32 }, sign64_from: if before.sign64_from > x.bits { before.sign64_from } else { 64 } }); }
+    define(i, d);
+}
 // A conversion: a's own register where the conversion narrows, keeps the
 // width, or widens a value its register already holds extended as the C
 // extends it (zeros above an unsigned value, copies of the sign above a
@@ -523,7 +543,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     while i >= first {
         let x = ctx.ir_values[i];
         if x.read {
-            if (x.op == IR_SHL || x.op == IR_SHR) && ctx.ir_values[the_value(x.b)].op != IR_CONST { now.asm_cl = true; }
+            if (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) && ctx.ir_values[the_value(x.b)].op != IR_CONST { now.asm_cl = true; }
             for operand in [x.a, x.b] {
                 if operand.past == 0 { continue; }
                 ctx.ir_values[the_value(operand)].read = true;
@@ -609,6 +629,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR { select_binary(i); }
         else if x.op == IR_NEG || x.op == IR_NOT { select_unary(i); }
         else if x.op == IR_SHL || x.op == IR_SHR { select_shift(i); }
+        else if x.op == IR_ROTL || x.op == IR_ROTR { select_rotate(i); }
         else if x.op == IR_CONVERT { select_convert(i); }
         i++;
     }
