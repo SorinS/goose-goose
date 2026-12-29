@@ -580,12 +580,14 @@ fn flow_read_at(v: i64, old: MaybeValue) -> ValueId {
     return flow_read(v);
 }
 // The operators an arm of only cheap assignments and bindings computes,
-// at most three statements; -1 where it is anything else.
+// at most three statements; -1 where it is anything else. An empty arm, or
+// a pure expression whose value is discarded (`if x < y { x; }`), computes
+// nothing.
 fn flow_arm_cost(part: MaybeNode) -> i64 {
     let x = ctx.nodes[the_node(part)];
     if x.tag != N_BLOCK || x.a.past > 0 { return -1; }
     let count = child_count(the_node(part));
-    if count == 0 || count > 3 { return -1; }
+    if count > 3 { return -1; }
     var cost = 0;
     var e = x.first.past;
     while e > 0 {
@@ -607,6 +609,8 @@ fn flow_arm_cost(part: MaybeNode) -> i64 {
             let r = flow_cheap(the_node(first_child(the_node(y.b))), 2);
             if r < 0 { return -1; }
             cost = cost + 2 - r;
+        } else if y.tag == N_EXPR_STMT {
+            if y.a.past > 0 && !flow_pure(the_node(y.a)) { return -1; }
         } else { return -1; }
         e = ctx.edges[e - 1].next.past;
     }
