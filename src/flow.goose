@@ -1562,6 +1562,11 @@ fn flow_color(cl: bool) -> bool {
                 }
             }
         }
+        // An argument on the stack stays in its slot of the caller's frame,
+        // read where it is read, as clang reads one: loaded on entry, the ten
+        // arguments of calls' ten took two registers the callee saves more
+        // than clang's code, which was 12% faster.
+        if live && ctx.ir_vars[v].stack_param >= 0 { k++; continue; }
         if live {
             let x = ctx.ir_vars[v];
             // The registers it may not take: rcx where a shift needs cl, those
