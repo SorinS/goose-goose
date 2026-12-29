@@ -1,5 +1,18 @@
 // Recursive descent plus precedence climbing. Recursive activations own only
 // fixed-size state; list cells and syntax nodes live in the outside arenas.
+//
+// The statement and declaration dispatch and the forms goose_in_goose did
+// not parse are ported from hiss 6077184 (frontend/parser.goose; Apache-2.0,
+// copyright Lemon4ksan): parse_one_stmt, parse_ctrl_stmt and
+// parse_assign_or_expr_stmt (several targets), parse_defer_stmt,
+// parse_const_for_stmt, parse_const_if_stmt, parse_const_assert_stmt,
+// parse_struct_lit_fields (`..`), parse_match_pat_chain (several patterns),
+// parse_for_binders (typed binders), parse_generic_params_range (`i64 N`),
+// scan_fn_prefix and parse_extern_block, and parse_top_item's namespace
+// alias, re-expressed over goose-goose's cursor, tokens and node table, as
+// each function below says. Types, generic arguments, operator precedence
+// and the qualifiers' order stay goose-goose's own: hiss keeps types as
+// text, and is more permissive than goose in each (see the notes below).
 
 fn here() -> TokenId { return now.cursor as TokenId; }
 fn behind() -> TokenId { return (now.cursor as i64 - 1) as TokenId; }
@@ -18,7 +31,7 @@ fn expect(s: const u8[:]) -> TokenId {
     return t;
 }
 fn reserved(s: const u8[:]) -> bool {
-    for word in ["fn", "thread_fn", "recursive", "extern", "struct", "enum", "type", "import", "namespace", "let", "var", "const", "reusable", "if", "else", "while", "for", "in", "loop", "block", "guard", "match", "return", "break", "continue", "true", "false", "null", "self", "as", "pad"] {
+    for word in ["fn", "thread_fn", "recursive", "extern", "export", "simd", "struct", "enum", "type", "import", "namespace", "let", "var", "const", "reusable", "if", "else", "while", "for", "in", "loop", "block", "guard", "match", "defer", "return", "break", "continue", "true", "false", "null", "self", "as", "pad"] {
         if s == word { return true; }
     }
     return false;
@@ -65,6 +78,14 @@ fn index_type_syntax(base: NodeId) -> NodeId {
     return n;
 }
 recursive fn parse_type() -> NodeId {
+    // `linear T` (spec 5.5) parses; goose-goose refuses it where it resolves.
+    let linear = at("linear") && !ahead(",") && !ahead(">") && !ahead(")") && !ahead("=") && !ahead(";") && !ahead("{");
+    if linear { now.cursor++; }
+    let n = parse_type_after_linear();
+    if linear { ctx.nodes[n].flags |= TYPE_LINEAR; }
+    return n;
+}
+recursive fn parse_type_after_linear() -> NodeId {
     let qualified = take("const");
     var applied = false;
     var n = if take("(") { let inner = parse_type(); expect(")"); inner }
@@ -231,6 +252,9 @@ recursive fn expression(minimum: i64, constructs: bool, statement: bool) -> Node
             var style = 0;
             if !at("}") {
                 loop {
+                    // `..` last: the fields not written take their
+                    // defaults (hiss: parse_struct_lit_fields, its rest flag).
+                    if take("..") { ctx.nodes[n].flags |= CONSTRUCT_REST; break; }
                     let item = node(N_INIT, here());
                     if ctx.tokens[here()].kind == TK_NAME && ahead(":") {
                         if style == 2 { error_at(here(), "cannot mix named and positional fields"); }
@@ -279,11 +303,24 @@ recursive fn primary(constructs: bool) -> NodeId {
         var tag = N_LOOP; if ctx.tokens[t].text == "block" { tag = N_EARLY; }
         let n = node(tag, t); ctx.nodes[n].a = some_node(parse_block()); return n;
     }
+    // `simd for`, `par for` and `par simd for` (spec 11.3) parse; goose-goose
+    // refuses them where it checks them.
+    var parallel = false;
+    if at("simd") && ahead("for") { now.cursor++; parallel = true; }
+    else if at("par") && (ahead("for") || ahead("simd")) { now.cursor++; take("simd"); parallel = true; }
     if take("for") {
         let n = node(N_FOR, t);
-        if take("&") { ctx.nodes[n].flags = 1; }
-        ctx.nodes[n].a = some_node(node(N_NAME, identifier()));
-        if take(",") { child(n, node(N_NAME, identifier())); }
+        if parallel { ctx.nodes[n].flags |= FOR_PARALLEL; }
+        if take("&") { ctx.nodes[n].flags |= 1; }
+        // A binder may name its type (hiss: parse_for_binders' typed form).
+        let binder = node(N_NAME, identifier());
+        ctx.nodes[n].a = some_node(binder);
+        if take(":") { ctx.nodes[binder].a = some_node(parse_type()); ctx.nodes[n].flags |= FOR_TYPED; }
+        if take(",") {
+            let index = node(N_NAME, identifier());
+            if take(":") { ctx.nodes[index].a = some_node(parse_type()); ctx.nodes[n].flags |= FOR_TYPED; }
+            child(n, index);
+        }
         expect("in"); ctx.nodes[n].b = some_node(expression(0, false, false));
         if take("..") {
             let r = node(N_RANGE, behind()); ctx.nodes[r].a = ctx.nodes[n].b; ctx.nodes[r].b = some_node(expression(0, false, false)); ctx.nodes[n].b = some_node(r);
@@ -305,16 +342,10 @@ recursive fn primary(constructs: bool) -> NodeId {
         let n = node(N_MATCH, t); ctx.nodes[n].a = some_node(expression(0, false, false)); expect("{");
         while !at("}") {
             let arm = node(N_ARM, here());
-            if ctx.tokens[here()].kind == TK_NAME {
-                ctx.nodes[arm].a = some_node(name_node(N_NAME));
-                if take("&") { ctx.nodes[arm].flags = 1; }
-                if !at("=>") { ctx.nodes[arm].b = some_node(node(N_NAME, identifier())); }
-            } else {
-                ctx.nodes[arm].a = some_node(expression(5, false, false));
-                if take("..") {
-                    let r = node(N_RANGE, behind()); ctx.nodes[r].a = ctx.nodes[arm].a; ctx.nodes[r].b = some_node(expression(5, false, false)); ctx.nodes[arm].a = some_node(r);
-                }
-            }
+            ctx.nodes[arm].a = some_node(match_pattern(arm));
+            // Several patterns, `1, 2 => ...` (hiss: parse_match_pat_chain):
+            // the first in a, the others in the arm's list.
+            while take(",") { child(arm, match_pattern(arm)); }
             expect("=>"); ctx.nodes[arm].c = some_node(expression(0, true, false)); child(n, arm);
             if !take(",") { break; }
         }
@@ -344,6 +375,21 @@ recursive fn primary(constructs: bool) -> NodeId {
     return primary(constructs);
 }
 
+// One pattern of a match arm (hiss: parse_match_pat_item): a variant, its
+// binder and `&` (`Circle c`, `Circle &c`), or a value or range of them.
+recursive fn match_pattern(arm: NodeId) -> NodeId {
+    if ctx.tokens[here()].kind == TK_NAME && !at("true") && !at("false") && !at("null") {
+        let name = name_node(N_NAME);
+        if take("&") { ctx.nodes[arm].flags = 1; }
+        if ctx.tokens[here()].kind == TK_NAME { ctx.nodes[arm].b = some_node(node(N_NAME, identifier())); }
+        return name;
+    }
+    var pattern = expression(5, false, false);
+    if take("..") {
+        let r = node(N_RANGE, behind()); ctx.nodes[r].a = some_node(pattern); ctx.nodes[r].b = some_node(expression(5, false, false)); pattern = r;
+    }
+    return pattern;
+}
 recursive fn function_value() -> NodeId {
     let n = node(N_FUNVAL, expect("{"));
     let params = node(N_BLOCK, here()); ctx.nodes[n].a = some_node(params);
@@ -373,6 +419,20 @@ fn long_distance() -> bool {
     now.cursor--;
     return t.text == "::" || (t.kind == TK_NAME && !reserved(t.text));
 }
+// Whether the next token is of a kind, and whether the one after a string
+// is s: `extern "lib" {` begins an extern block.
+fn ahead_kind(kind: i64) -> bool {
+    now.cursor++;
+    let found = ctx.tokens[here()].kind == kind;
+    now.cursor--;
+    return found;
+}
+fn after_string_is(s: const u8[:]) -> bool {
+    now.cursor++;
+    let found = ahead(s);
+    now.cursor--;
+    return found;
+}
 fn assignment_op(s: const u8[:]) -> bool {
     for op in ["=", ".=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--"] { if s == op { return true; } }
     return false;
@@ -392,24 +452,130 @@ recursive fn binding() -> NodeId {
     }
     expect(";"); return n;
 }
+// A block's statements and its value (hiss: parse_block_range and
+// parse_one_stmt): declarations; guard, which takes the rest of the block;
+// defer; a nested function; the `const` forms; else an assignment or an
+// expression. The last expression with no `;` is the block's value.
 recursive fn block_contents(t: TokenId) -> NodeId {
     let n = node(N_BLOCK, t);
     while !at("}") {
         if take(";") { continue; }
+        if at("const") && (ahead("for") || ahead("if")) { child(n, const_statement()); continue; }
+        if at("const") && ahead("assert") && !after_name_is("=") && !after_name_is(":") { child(n, const_assert()); continue; }
         if at("let") || at("var") || at("const") || at("reusable") { child(n, binding()); continue; }
-        if function_ahead() { child(n, function_decl(true)); continue; }
+        if function_ahead() { child(n, function_decl(true, false)); continue; }
         if at("guard") { guard_statement(n); return n; }
-        let e = expression(0, true, true);
-        if assignment_op(ctx.tokens[here()].text) {
-            let a = node(N_ASSIGN, here()); now.cursor++; ctx.nodes[a].a = some_node(e);
-            if ctx.tokens[ctx.nodes[a].token].text != "++" && ctx.tokens[ctx.nodes[a].token].text != "--" { ctx.nodes[a].b = some_node(expression(0, true, false)); ctx.nodes[the_node(ctx.nodes[a].b)].standalone = true; }
-            expect(";"); child(n, a);
-        } else if take(";") { let s = node(N_EXPR_STMT, ctx.nodes[e].token); ctx.nodes[s].a = some_node(e); ctx.nodes[e].standalone = true; child(n, s); }
-        else if at("}") { ctx.nodes[n].a = some_node(e); break; }
-        else if ended(e) { child(n, e); }
-        else { error_at(here(), "expected ';' after statement"); }
+        if at("defer") { child(n, defer_statement()); continue; }
+        if statement(n) { break; }
     }
     expect("}"); return n;
+}
+// Whether the token two ahead is s (after a `const assert`, `=` or `:`
+// makes `assert` a constant's name).
+fn after_name_is(s: const u8[:]) -> bool {
+    now.cursor++;
+    let found = ahead(s);
+    now.cursor--;
+    return found;
+}
+// An assignment, of one target or several (hiss:
+// parse_assign_or_expr_stmt, its multi-target flag), or an expression;
+// true where it is the block's value.
+recursive fn statement(n: NodeId) -> bool {
+    let e = expression(0, true, true);
+    if at(",") {
+        // `x, xs[i] = f();`: the call first, then each target in order;
+        // only `=` takes several (spec 7.1).
+        let m = node(N_MULTI_ASSIGN, ctx.nodes[e].token);
+        child(m, e);
+        while take(",") { child(m, expression(0, true, false)); }
+        if !at("=") { error_at(here(), "several targets take only `=`"); }
+        now.cursor++;
+        ctx.nodes[m].a = some_node(expression(0, true, false));
+        expect(";"); child(n, m);
+        return false;
+    }
+    if assignment_op(ctx.tokens[here()].text) {
+        let a = node(N_ASSIGN, here()); now.cursor++; ctx.nodes[a].a = some_node(e);
+        if ctx.tokens[ctx.nodes[a].token].text != "++" && ctx.tokens[ctx.nodes[a].token].text != "--" { ctx.nodes[a].b = some_node(expression(0, true, false)); ctx.nodes[the_node(ctx.nodes[a].b)].standalone = true; }
+        expect(";"); child(n, a);
+        return false;
+    }
+    if take(";") { let s = node(N_EXPR_STMT, ctx.nodes[e].token); ctx.nodes[s].a = some_node(e); ctx.nodes[e].standalone = true; child(n, s); return false; }
+    if at("}") { ctx.nodes[n].a = some_node(e); return true; }
+    if ended(e) { child(n, e); return false; }
+    error_at(here(), "expected ';' after statement");
+    return false;
+}
+// `defer { ... }` or `defer statement` (hiss: parse_defer_stmt), its body a
+// block in a.
+recursive fn defer_statement() -> NodeId {
+    let d = node(N_DEFER, here()); now.cursor++;
+    if at("{") { ctx.nodes[d].a = some_node(parse_block()); take(";"); return d; }
+    let body = node(N_BLOCK, here());
+    statement(body);
+    ctx.nodes[d].a = some_node(body);
+    return d;
+}
+// `const for <N, ...> in source { ... }` and `const if c { ... } else ...`
+// (hiss: parse_const_for_stmt, parse_const_if_stmt). A const for's binders
+// are in its list, its source in b (`[c1, c2]`, or a name with type
+// arguments: fields<T>, variants<T>, types<...>) and its body in c; a const
+// if is an N_IF of N_CONST_IF's tag, its else a block or another.
+recursive fn const_statement() -> NodeId {
+    let t = here(); now.cursor++;
+    if take("for") {
+        let n = node(N_CONST_FOR, t);
+        expect("<");
+        loop { child(n, node(N_NAME, identifier())); if !take(",") || at(">") { break; } }
+        close_angle();
+        expect("in");
+        ctx.nodes[n].b = some_node(expression(0, false, false));
+        ctx.nodes[n].c = some_node(parse_block());
+        return n;
+    }
+    expect("if");
+    let n = node(N_CONST_IF, t);
+    ctx.nodes[n].a = some_node(const_condition());
+    ctx.nodes[n].b = some_node(parse_block());
+    if take("else") {
+        if at("if") { error_at(here(), "a plain `else if` follows a `const if`: write `else const if`"); }
+        if at("const") && ahead("if") { ctx.nodes[n].c = some_node(const_statement()); }
+        else { ctx.nodes[n].c = some_node(parse_block()); }
+    }
+    return n;
+}
+// A const if's or const assert's condition (spec 6.5): `!`, `&&`, `||` and
+// parentheses over comparisons of constants and the queries
+// has_default<A>, same<T, U> and holds_linear<T>, whose names are names
+// elsewhere and whose type arguments take no call.
+recursive fn const_condition() -> NodeId {
+    var left = const_conjunction();
+    while at("||") { let n = node(N_BINARY, here()); now.cursor++; ctx.nodes[n].a = some_node(left); ctx.nodes[n].b = some_node(const_conjunction()); left = n; }
+    return left;
+}
+recursive fn const_conjunction() -> NodeId {
+    var left = const_operand();
+    while at("&&") { let n = node(N_BINARY, here()); now.cursor++; ctx.nodes[n].a = some_node(left); ctx.nodes[n].b = some_node(const_operand()); left = n; }
+    return left;
+}
+recursive fn const_operand() -> NodeId {
+    if at("!") { let n = node(N_UNARY, here()); now.cursor++; ctx.nodes[n].a = some_node(const_operand()); return n; }
+    if at("(") { let n = node(N_UNARY, here()); now.cursor++; ctx.nodes[n].a = some_node(const_condition()); expect(")"); return n; }
+    if (at("has_default") || at("same") || at("holds_linear")) && ahead("<") {
+        let q = name_node(N_NAME); expect("<"); parse_type_args(q); return q;
+    }
+    return expression(3, false, false);
+}
+// `const assert c, "message";` (hiss: parse_const_assert_stmt).
+recursive fn const_assert() -> NodeId {
+    let n = node(N_CONST_ASSERT, here()); now.cursor++; now.cursor++;
+    ctx.nodes[n].a = some_node(const_condition());
+    expect(",");
+    if ctx.tokens[here()].kind != TK_STRING { error_at(here(), "expected the assertion's message, a string"); }
+    ctx.nodes[n].b = some_node(node(N_STRING, here())); now.cursor++;
+    expect(";");
+    return n;
 }
 recursive fn parse_block() -> NodeId { let t = expect("{"); return block_contents(t); }
 // `guard c; rest` is `if c { rest }` and `guard c else { s } rest` is
@@ -427,7 +593,12 @@ recursive fn guard_statement(n: NodeId) {
 recursive fn generics(n: NodeId) {
     if !take("<") { return; }
     loop {
+        // `i64 N`, a literal parameter (spec 7.7; hiss:
+        // parse_generic_params_range's const form).
+        var literal = false;
+        if at("i64") && ctx.tokens[here()].kind == TK_NAME { now.cursor++; if ctx.tokens[here()].kind == TK_NAME && !at(",") { literal = true; } else { now.cursor--; } }
         let g = node(N_GENERIC, identifier());
+        if literal { ctx.nodes[g].flags |= GENERIC_LITERAL; }
         if take(":") { ctx.nodes[g].a = some_node(parse_type()); }
         child(n, g);
         if !take(",") || at(">") || at(">>") { break; }
@@ -460,8 +631,9 @@ fn function_qualifiers(flags: i64) -> i64 {
     }
     return result;
 }
-recursive fn function_decl(nested: bool) -> NodeId {
-    var flags = 0;
+recursive fn function_decl(nested: bool, member: bool) -> NodeId {
+    // A function of an extern block is extern without the word.
+    var flags = if member { 2 } else { 0 };
     var foreign_name = MaybeToken {};
     let t = here();
     // The qualifiers and goose's rules for them. Some change nothing
@@ -528,7 +700,13 @@ recursive fn function_decl(nested: bool) -> NodeId {
             var mutable = false; if take("var") { mutable = true; }
             let p = node(N_PARAM, identifier());
             if mutable { ctx.nodes[p].flags = 1; }
-            if take(":") { ctx.nodes[p].a = some_node(parse_type()); }
+            if take(":") {
+                // `distinct T` (spec 7.1) parses; goose-goose refuses it.
+                if at("distinct") && !ahead(",") && !ahead(")") && !ahead("=") { now.cursor++; ctx.nodes[p].flags |= PARAM_DISTINCT; }
+                ctx.nodes[p].a = some_node(parse_type());
+            } else if flags & FN_CORO != 0 {
+                error_at(ctx.nodes[p].token, str("coro fn parameter ", ctx.tokens[ctx.nodes[p].token].text, " needs a type: the parameters are the fields of the coroutine's frame"));
+            }
             // A default value: a call may leave the trailing ones out.
             if take("=") {
                 if ctx.nodes[p].a.past == 0 { error_at(behind(), "a parameter with a default has a type"); }
@@ -546,11 +724,40 @@ recursive fn function_decl(nested: bool) -> NodeId {
         let results = node(N_BLOCK, here()); ctx.nodes[n].b = some_node(results);
         loop { child(results, parse_type()); if !take(",") { break; } }
     }
+    // A coro fn's `yield T` and `resume T`, and `requires c` (spec 7.16,
+    // 7.17), parse; goose-goose refuses both kinds of function.
+    if flags & FN_CORO != 0 && take("yield") { parse_type(); }
+    if flags & FN_CORO != 0 && take("resume") { parse_type(); }
+    if at("requires") && flags & 2 == 0 { now.cursor++; expression(0, false, false); ctx.nodes[n].flags |= FN_REQUIRES; }
     if flags & 2 != 0 {
         if take("=") && ctx.tokens[here()].kind == TK_STRING { ctx.nodes[n].foreign_name = some_token(here()); now.cursor++; }
         expect(";");
+    } else if flags & FN_CORO != 0 {
+        // A coroutine's body, which goose-goose does not compile, is
+        // skipped to its closing brace rather than parsed (its yields).
+        expect("{");
+        var depth = 1;
+        while depth > 0 {
+            if ctx.tokens[here()].kind == TK_END { error_at(here(), "expected '}'"); }
+            if at("{") { depth++; } else if at("}") { depth--; }
+            now.cursor++;
+        }
     } else { ctx.nodes[n].c = some_node(parse_block()); }
     now.current_namespace = old_namespace;
+    return n;
+}
+// `extern "library" { fn ...; }` (hiss: parse_extern_block), its functions
+// in its list, each extern and named by its library.
+recursive fn extern_block() -> NodeId {
+    let n = node(N_EXTERN_BLOCK, here()); now.cursor++;
+    ctx.nodes[n].foreign_name = some_token(here()); now.cursor++;
+    expect("{");
+    while !at("}") {
+        if take(";") { continue; }
+        if at("extern") { error_at(here(), "a declaration in an extern block is written without extern: the block's extern covers it"); }
+        child(n, function_decl(false, true));
+    }
+    expect("}");
     return n;
 }
 recursive fn fields(n: NodeId) {
@@ -572,6 +779,9 @@ recursive fn fields(n: NodeId) {
     }
     expect("}");
 }
+// A file's declarations (hiss: parse_module and parse_top_item): its
+// namespace, or a namespace alias; imports; functions and extern blocks;
+// structs and enums; type aliases; globals.
 fn parse(file: SourceId) {
     now.cursor = ctx.sources[file].first; now.parse_limit = ctx.sources[file].limit; now.current_namespace = MaybeToken {};
     var had_namespace = false;
@@ -579,6 +789,12 @@ fn parse(file: SourceId) {
     while ctx.tokens[here()].kind != TK_END {
         if take(";") { continue; }
         if take("namespace") {
+            // `namespace m = other;`, an alias of this file's (spec 11.1).
+            if ahead("=") {
+                let n = node(N_NS_ALIAS, identifier()); expect("=");
+                ctx.nodes[n].a = some_node(node(N_NAME, identifier())); expect(";");
+                ctx.declarations.push(n); continue;
+            }
             if had_namespace || had_declaration { error_at(here(), "namespace must precede declarations and occur once"); }
             now.current_namespace = some_token(identifier()); had_namespace = true; expect(";"); continue;
         }
@@ -595,7 +811,8 @@ fn parse(file: SourceId) {
             expect(";"); ctx.declarations.push(n); continue;
         }
         had_declaration = true;
-        if function_ahead() { ctx.declarations.push(function_decl(false)); }
+        if at("extern") && ahead_kind(TK_STRING) && after_string_is("{") { ctx.declarations.push(extern_block()); }
+        else if function_ahead() { ctx.declarations.push(function_decl(false, false)); }
         else if at("struct") || at("enum") || (at("root") && ahead("struct")) {
             let root = take("root");
             var tag = N_ENUM; if !take("enum") { expect("struct"); tag = N_STRUCT; }
@@ -617,8 +834,9 @@ fn parse(file: SourceId) {
         } else if take("type") {
             let n = name_node(N_ALIAS); expect("="); ctx.nodes[n].a = some_node(parse_type()); expect(";"); ctx.declarations.push(n);
         } else if at("let") || at("var") || at("const") || at("reusable") {
+            // Without an initializer, only a var with its type (spec D).
             let n = binding();
-            if ctx.nodes[n].b.past == 0 { error_at(ctx.nodes[n].token, "global declarations require an initializer"); }
+            if ctx.nodes[n].b.past == 0 && (ctx.nodes[n].flags & 1 == 0 || ctx.nodes[n].a.past == 0) { error_at(ctx.nodes[n].token, "global declarations require an initializer"); }
             ctx.declarations.push(n);
         }
         else { error_at(here(), "expected top-level declaration"); }

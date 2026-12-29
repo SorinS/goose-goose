@@ -86,6 +86,15 @@ const N_RANGE = 51;
 const N_PAD = 52;
 const N_SELF = 53;
 const N_TYPE_INDEX = 54;
+// The forms ported from hiss's parser that goose-goose parses and does not
+// compile yet: the checker refuses each where it meets it.
+const N_DEFER = 55;
+const N_CONST_FOR = 56;
+const N_CONST_IF = 57;
+const N_CONST_ASSERT = 58;
+const N_MULTI_ASSIGN = 59;
+const N_EXTERN_BLOCK = 60;
+const N_NS_ALIAS = 61;
 
 // Flags of a struct declaration's node; 1 is a name written with `::`.
 const NODE_ROOT = 2;
@@ -107,8 +116,18 @@ const FN_EXPORT = 512;
 const FN_CORO = 1024;
 const FN_UNSUPPORTED = 1920;
 // Flags of a parameter's node besides 1 (var): its default is being added
-// to a call, which a default it leads to must not take again.
+// to a call, which a default it leads to must not take again; `distinct`.
 const PARAM_EXPANDING = 2;
+const PARAM_DISTINCT = 4;
+// A function's `requires` clause, a struct literal's `..`, a for's `simd`
+// or `par` and its binders' types, a literal generic parameter (`i64 N`),
+// and a type's `linear`.
+const FN_REQUIRES = 2048;
+const CONSTRUCT_REST = 1;
+const FOR_PARALLEL = 2;
+const FOR_TYPED = 4;
+const GENERIC_LITERAL = 1;
+const TYPE_LINEAR = 32;
 
 struct Node {
     tag: i64,

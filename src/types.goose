@@ -279,6 +279,7 @@ recursive fn resolve_type(n: NodeId, scope: ScopeId) -> TypeId {
 }
 recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) -> TypeId {
     let syntax = ctx.nodes[n];
+    if syntax.flags & TYPE_LINEAR != 0 && syntax.tag != N_TYPE_INDEX { error_at(syntax.token, "not supported by goose-goose yet: linear types"); }
     var resolved = MaybeType {};
     if syntax.tag == N_TYPE {
         resolved = builtin_type(ctx.tokens[syntax.token].text);
@@ -343,6 +344,7 @@ recursive fn instantiate_struct(decl: NodeId, written: MaybeEdge, caller_scope: 
     }
     var types = MaybeTypeEdge {}; var last = 0 as TypeEdgeEnd;
     while param > 0 && supplied > 0 {
+        if ctx.nodes[ctx.edges[param - 1].value].flags & GENERIC_LITERAL != 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: literal parameters"); }
         if ctx.nodes[ctx.edges[param - 1].value].a.past > 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: constrained type parameters"); }
         let ty = resolve_type(ctx.edges[supplied - 1].value, caller_scope);
         ctx.type_edges.push(TypeEdge { value: ty });

@@ -435,6 +435,12 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     } else if tag == N_EXPR_STMT { let inner = check_expression(the_node(x.a), scope, MaybeType {}); if ctx.types[inner.ty].kind == T_BOTTOM { v = inner; } }
     else if tag == N_BIND { check_binding(n, scope); }
     else if tag == N_ASSIGN { check_assignment(n, scope); }
+    else if tag == N_DEFER { error_at(x.token, "not supported by goose-goose yet: defer"); }
+    else if tag == N_CONST_FOR { error_at(x.token, "not supported by goose-goose yet: const for"); }
+    else if tag == N_CONST_IF { error_at(x.token, "not supported by goose-goose yet: const if"); }
+    else if tag == N_CONST_ASSERT { error_at(x.token, "not supported by goose-goose yet: const assert"); }
+    else if tag == N_MULTI_ASSIGN { error_at(x.token, "not supported by goose-goose yet: an assignment of several results"); }
+    else if tag == N_MATCH { error_at(x.token, "not supported by goose-goose yet: match"); }
     else if tag == N_FUNCTION {
         let s = the_symbol(ctx.nodes[n].symbol);
         ctx.symbols[s].state = 2; ctx.symbols[s].capture_limit = ctx.symbols.len;
@@ -493,6 +499,7 @@ recursive fn check_array(n: NodeId, scope: ScopeId, expected: MaybeType) -> Valu
     return Value { ty: the_type(ty), held: root };
 }
 recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
+    if ctx.nodes[n].flags & CONSTRUCT_REST != 0 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: a struct literal's `..`"); }
     let name = the_node(ctx.nodes[n].a);
     if ctx.nodes[name].tag != N_NAME { error_at(ctx.nodes[name].token, "not supported by goose-goose yet: variant constructors"); }
     if lookup(name, scope, 1).past == 0 { error_at(ctx.nodes[name].token, "unknown constructor"); }
@@ -619,6 +626,8 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
 }
 recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     let x = ctx.nodes[n];
+    if x.tag == N_FOR && x.flags & FOR_PARALLEL != 0 { error_at(x.token, "not supported by goose-goose yet: simd and par loops"); }
+    if x.tag == N_FOR && x.flags & FOR_TYPED != 0 { error_at(x.token, "not supported by goose-goose yet: a for binder with a type"); }
     now.loop_depth++;
     if x.tag == N_WHILE { require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type()); check_expression(the_node(x.b), scope, some_type(void_type())); }
     else if x.tag == N_LOOP || x.tag == N_EARLY { check_expression(the_node(x.a), scope, some_type(void_type())); }
@@ -808,6 +817,13 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
 recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: ScopeId) -> SpecId {
     let decl = the_node(ctx.symbols[symbol].decl);
     if ctx.nodes[decl].first.past > 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: generic functions"); }
+    if ctx.nodes[decl].flags & FN_REQUIRES != 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: requires"); }
+    var q = ctx.nodes[the_node(ctx.nodes[decl].a)].first.past;
+    while q > 0 {
+        let param = ctx.nodes[ctx.edges[q - 1].value];
+        if param.flags & PARAM_DISTINCT != 0 { error_at(param.token, "not supported by goose-goose yet: distinct parameters"); }
+        q = ctx.edges[q - 1].next.past;
+    }
     let qualifiers = ctx.nodes[decl].flags & FN_UNSUPPORTED;
     if qualifiers != 0 {
         let word = if qualifiers & FN_TRUSTED != 0 { "trusted (linear handles)" } else if qualifiers & FN_CHECKFREE != 0 { "checkfree, which needs goose's bounds-check elimination" } else if qualifiers & FN_EXPORT != 0 { "export" } else { "coroutines" };
@@ -923,6 +939,12 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
 }
 fn check_program() {
     for n in ctx.declarations { if ctx.nodes[n].tag == N_FUNCTION && ctx.tokens[ctx.nodes[n].token].text == "format" { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: custom formatting dispatch"); } }
+    for n in ctx.declarations {
+        let d = ctx.nodes[n];
+        if d.tag == N_EXTERN_BLOCK { error_at(d.token, "not supported by goose-goose yet: extern blocks"); }
+        if d.tag == N_NS_ALIAS { error_at(d.token, "not supported by goose-goose yet: namespace aliases"); }
+        if d.tag == N_BIND && d.b.past == 0 { error_at(d.token, "not supported by goose-goose yet: a global without an initializer"); }
+    }
     initialization_order(0 as SourceId);
     for n in ctx.global_order { check_binding(n, global_scope()); }
     var main_symbol = MaybeSymbol {};
