@@ -300,11 +300,15 @@ type signature struct {
 	params      []string // the last is the stack base, which nothing reads
 	goose       []string // the parameters' Goose types, from the .asm file's header
 	gooseResult string   // and the result's
+	panics      bool     // its code can panic on an index or a slice's bounds (B2.4: an index into a local array, of an integer argument)
 }
 
 // Whether a function takes or returns memory (B2.3): a reference (&N), a
 // slice ([:]S) or a struct ({N}) among its header's types.
 func (s signature) memory() bool {
+	if s.panics {
+		return true
+	}
 	for _, g := range append(append([]string{}, s.goose...), s.gooseResult) {
 		if strings.HasPrefix(g, "&") || strings.HasPrefix(g, "[:]") || strings.HasPrefix(g, "{") {
 			return true
@@ -405,6 +409,17 @@ func gooseName(asmFile string) string {
 
 // The parameters' Goose types an .asm file's header names: `; goose-goose:
 // name(u8, bool) -> u32, ...`.
+// Whether a function's .asm file calls a bounds or a slice panic (B2.4: an
+// index into a local array may come from an integer argument, which the
+// timing then picks as it picks those of memory, checked not to panic).
+func asmPanics(asmFile string) bool {
+	data, err := os.ReadFile(asmFile)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(data), "gg_asm_index_out_of_bounds") || strings.Contains(string(data), "gg_asm_slice_out_of_bounds")
+}
+
 func gooseParams(asmFile string) []string {
 	data, err := os.ReadFile(asmFile)
 	if err != nil {
@@ -721,6 +736,12 @@ func memoryTimer(sig signature) string {
 			}
 			if lat && chained < 0 && k == 0 {
 				zs = " ^ x"
+				// B2.4: where the integer may be an index (the code has a
+				// bounds panic), 0 once x is known, so that the argument stays
+				// the one setup checked.
+				if sig.panics {
+					zs = " ^ zero_of(x)"
+				}
 			}
 			out = strings.ReplaceAll(out, fmt.Sprintf("Z%d)", k), z+")")
 			out = strings.ReplaceAll(out, fmt.Sprintf("Z%d,", k), z+",")
@@ -915,6 +936,7 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	for k := range sigs {
 		sigs[k].goose = gooseParams(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
 		sigs[k].gooseResult = gooseResult(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
+		sigs[k].panics = asmPanics(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
 	}
 	// A program with functions of memory has its C's panics return to the
 	// timing program while it picks arguments that do not panic.
