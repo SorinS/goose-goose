@@ -6,7 +6,7 @@
 # that has no accepts line. go run tests/goosetests.go -update rewrites it.
 commit 55c1b442f617f9d57e5a05b0d0d897b94e636b23
 
-# 51 programs whose C path matches
+# 53 programs whose C path matches
 match codegen/fixed_array_bulk_fill.goose
 match codegen/growth_seen_through_holder.goose
 match codegen/growth_through_two_parameters.goose
@@ -53,13 +53,15 @@ match runtime/resize_negative.goose
 match syntax/float_literal_spelling.goose
 match syntax/namespace_comparisons.goose
 match syntax/namespaces_lib.goose
+match syntax/numeric_separators.goose
 match syntax/raw_strings_crlf.goose
 match syntax/root_identifier.goose
+match syntax/utf8_bom.goose
 match typing/extern_symbol_deprecated.goose
 match typing/let_contents.goose
 match typing/nested_call_depth.goose
 
-# 16 programs whose C-and-assembly path matches, and their functions in assembly
+# 17 programs whose C-and-assembly path matches, and their functions in assembly
 asm codegen/local_name_suffixes.goose 3
 asm codegen/local_type_name_collision.goose 1
 asm codegen/narrow_shift_sign.goose 2
@@ -69,6 +71,7 @@ asm lifetimes/growshrink_literal_views.goose 2
 asm optimizer/bce_slice_always_aborts.goose 1
 asm optimizer/bce_slice_empty_range.goose 2
 asm optimizer/reassoc_discarded_value.goose 4
+asm runtime/float_text_digits.goose 1
 asm runtime/resize_fill_overflow.goose 1
 asm runtime/resize_negative.goose 1
 asm syntax/namespace_comparisons.goose 2
@@ -77,7 +80,7 @@ asm syntax/root_identifier.goose 3
 asm typing/let_contents.goose 2
 asm typing/nested_call_depth.goose 3
 
-# 97 rejection tests goose-goose accepts
+# 90 rejection tests goose-goose accepts
 accepts errors/extern_symbol_twice.goose
 accepts errors_tc/array_fill_limit.goose
 accepts errors_tc/balanced_shrink_mark_nested_written.goose
@@ -89,13 +92,7 @@ accepts errors_tc/const_element_reference_write.goose
 accepts errors_tc/const_field_bound_write.goose
 accepts errors_tc/const_field_for_write.goose
 accepts errors_tc/const_field_slice_write.goose
-accepts errors_tc/const_name_fill_local.goose
-accepts errors_tc/const_name_generic_body.goose
-accepts errors_tc/const_name_global_block.goose
-accepts errors_tc/const_name_nested_body.goose
-accepts errors_tc/const_name_nested_param_type.goose
 accepts errors_tc/const_name_signature_result.goose
-accepts errors_tc/const_name_size_parameter.goose
 accepts errors_tc/const_slice_field_assign.goose
 accepts errors_tc/const_slice_field_reference.goose
 accepts errors_tc/copy_ref_across_recursive_cycle.goose
@@ -112,7 +109,6 @@ accepts errors_tc/elementwise_compound_mixed.goose
 accepts errors_tc/empty_array_branch_slice.goose
 accepts errors_tc/extern_symbol_ident.goose
 accepts errors_tc/extern_symbol_keyword.goose
-accepts errors_tc/field_default_default_call.goose
 accepts errors_tc/for_sequence_call.goose
 accepts errors_tc/for_sequence_callee.goose
 accepts errors_tc/for_sequence_callee_growonly.goose
