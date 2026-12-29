@@ -43,17 +43,41 @@ an integer, and whose body is `let` and `var` bindings and a return, of
 registers the caller saves. Every instruction is of a form Doppio's
 allowed-instruction list marks `allowed`, and none is spelled the way nasm
 assembles as another instruction (`imul r, imm`, `mov r64, n` for
-n < 2^32, `movsxd rax, eax`), so that the bytes are the program the text
-says. A 32-bit value's upper half is left undefined, as SysV leaves an
-argument's, until something needs it: a conversion to 64 bits, or the
-result, which leaves rax zero-extended.
+n < 2^32, `movsxd rax, eax`, `movsx eax, ax`), so that the bytes are the
+program the text says.
+
+The functions follow SysV's calling convention as it is written: the
+arguments in rdi, rsi, rdx, rcx and r8, the result in rax, and of each
+only the bits its type has:
+
+| type | an argument | the result |
+|---|---|---|
+| 8- or 16-bit | its low 8 or 16 bits; nothing is assumed above them | its low 8 or 16 bits; nothing is promised above them |
+| 32-bit | its low 32 bits; nothing is assumed of the upper half | zero-extended to 64 bits |
+| 64-bit | the whole register | the whole register |
+
+clang relies on callers having extended 8- and 16-bit arguments to 32
+bits, as both C compilers' callers do, but the ABI does not promise it, so
+the backend does not rely on it. Callers built by clang (on Linux and on
+macOS) and by GCC extend an 8- or 16-bit result themselves, so the
+backend leaves it as it was computed, as both compilers do on Linux. A
+32-bit result zero-extended is the proofs' contract, and costs nothing:
+writing a 32-bit register zeroes its upper half. Inside a function, a
+value of fewer than 64 bits is the low bits of its register, computed in
+32 bits, and its bits above are made what the value needs only where
+something reads them: an 8- or 16-bit value shifted right is zero- or
+sign-extended first, a value converted to a wider type is extended as the
+C extends it, and a 32-bit result leaves rax zero-extended. What each
+register's bits are known to be (a mask, a right shift and an extension
+leave some bits known) saves an extension where they already are.
 
 difftest assembles those files with `ASM` and links them, as ELF on Linux
 x86-64 and as Mach-O, run under Rosetta, on macOS. It checks each file's
 form, then (d) calls each function from C with random arguments whose bits
-above their type are random too, against its C version: C callers pass
-32-bit arguments already extended and read only eax, so the program runs
-alone would not see a missing extension.
+above their type are random too, against its C version, and checks the
+bits of rax the convention promises, no less: C callers pass 8-, 16- and
+32-bit arguments already extended and extend what they read, so the
+program run alone would not see a missing extension.
 
 ## Speed: make bench
 

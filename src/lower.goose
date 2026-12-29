@@ -26,10 +26,8 @@ const IR_RETURN = 14;
 // optimize.goose's: how many values the result reads read this one, the
 // last that does, the value that replaces it, and how many cycles after the
 // arguments it is ready at the soonest.
-// The rest is the backend's: the value whose register holds this one,
-// what that register holds above a value of fewer than 64 bits (x86.goose's
-// EXT_*), whether the result reads it, the last instruction that reads that
-// register, and the register.
+// The rest is the backend's: whether the result reads it, the last
+// instruction that reads it, and its register.
 struct IrValue {
     op: i64,
     bits: i64,
@@ -42,8 +40,6 @@ struct IrValue {
     user: MaybeValue = MaybeValue {},
     map: MaybeValue = MaybeValue {},
     depth: i64 = 0,
-    same: MaybeValue = MaybeValue {},
-    ext: i64 = 0,
     read: bool = false,
     last_use: i64 = -1,
     home: i64 = -1,

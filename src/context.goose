@@ -28,6 +28,7 @@ root struct Compiler {
     ir_names: IrName[>..] = [],
     ir_terms: IrTerm[>..<] = [],
     asm_text: u8[>..] = [],
+    asm_bits: RegisterBits[>..] = [],
 }
 var ctx = Compiler {};
 

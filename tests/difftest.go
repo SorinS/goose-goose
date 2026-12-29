@@ -13,11 +13,13 @@
 //	(d) each function in assembly is called from C, as an extern function
 //	    of 64-bit arguments and result, with random arguments whose bits
 //	    above their type are random too, as SysV allows, against its C
-//	    version from (b) called as declared. The full rax must be what the
-//	    backend's model says: a 32-bit result zero-extended (the proofs'
-//	    contract), an 8- or 16-bit one extended as its type is, and a 64-bit
-//	    one whole. (c) cannot see this, since C callers pass 32-bit arguments
-//	    already extended and read only eax.
+//	    version from (b) called as declared. rax must hold what the
+//	    backend's convention promises, no less: an 8- or 16-bit result's
+//	    low 8 or 16 bits, whatever is above them (SysV promises no more, and
+//	    C callers extend the result themselves); a 32-bit result
+//	    zero-extended (the proofs' contract); a 64-bit one whole. (c) cannot
+//	    see this, since C callers pass 8-, 16- and 32-bit arguments already
+//	    extended and extend what they read.
 //
 // Before (c) is linked, every .asm file is
 // checked against the form Graken's asm_text_nasm reads (goose-graken's
@@ -615,16 +617,26 @@ func renamedC(cFile, prefix string, sigs []signature) (string, error) {
 	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + text, nil
 }
 
-// The C expression of a function's result as the full rax the backend's
-// model gives it, from its C version's value v.
+// The bits of rax the backend's convention promises for a result of a C
+// type, and the C expression of them from its C version's value v: an 8-
+// or 16-bit result's low bits, a 32-bit one zero-extended, a 64-bit one
+// whole.
+func resultMask(result string) string {
+	switch result {
+	case "int8_t", "uint8_t":
+		return "0xffu"
+	case "int16_t", "uint16_t":
+		return "0xffffu"
+	}
+	return "0xffffffffffffffffu"
+}
+
 func modelResult(result, v string) string {
 	switch result {
-	case "int8_t", "int16_t", "int64_t":
-		return "(uint64_t)(int64_t)" + v
-	case "int32_t":
+	case "int32_t", "uint32_t":
 		return "(uint64_t)(uint32_t)" + v
 	}
-	return "(uint64_t)" + v
+	return "((uint64_t)" + v + " & " + resultMask(result) + ")"
 }
 
 // The C program of (d).
@@ -664,9 +676,9 @@ static uint64_t pick(void) {
 		}
 		args = append(args, "next()")
 		typed = append(typed, "0")
-		fmt.Fprintf(&b, "\t\tuint64_t got = gg_function_%s(%s);\n", sig.id, strings.Join(args, ", "))
+		fmt.Fprintf(&b, "\t\tuint64_t got = gg_function_%s(%s) & %s;\n", sig.id, strings.Join(args, ", "), resultMask(sig.result))
 		fmt.Fprintf(&b, "\t\tuint64_t want = %s;\n", modelResult(sig.result, fmt.Sprintf("c_gg_function_%s(%s)", sig.id, strings.Join(typed, ", "))))
-		fmt.Fprintf(&b, "\t\tif (got != want && bad++ < 3) printf(\"gg_function_%s(%s) gives rax %%#llx, its C %%#llx\\n\"%s, (unsigned long long)got, (unsigned long long)want);\n",
+		fmt.Fprintf(&b, "\t\tif (got != want && bad++ < 3) printf(\"gg_function_%s(%s) gives %%#llx in the bits of rax it promises, its C %%#llx\\n\"%s, (unsigned long long)got, (unsigned long long)want);\n",
 			sig.id, strings.Join(format, ", "), strings.Join(show, ""))
 		b.WriteString("\t}\n\treturn bad;\n}\n")
 	}
