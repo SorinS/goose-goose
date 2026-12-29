@@ -8,3 +8,14 @@ docs/goose_in_goose.md.
 
 The files in src/ have been changed since that commit; the git history
 records each change.
+
+Parts of its front end are ported from hiss (https://github.com/Lemon4ksan/hiss),
+at commit 6077184 (0.7.3), licensed under the Apache License, Version 2.0:
+    hiss
+    Copyright 2026 Lemon4ksan (Komolov Arsenii)
+They are re-expressed in goose-goose's own syntax tree and tables, as the
+comments at each say: in src/lexer.goose the number scanner and the
+byte-order mark (hiss's frontend/lexer.goose); in src/parser.goose the
+statement and declaration dispatch and the forms it names (hiss's
+frontend/parser.goose); in src/driver.goose the git sources' cache
+directory (hiss's frontend/imports.goose).
