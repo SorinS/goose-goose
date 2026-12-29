@@ -5,7 +5,7 @@
 //	(a) the host goose, `goose run program.goose`;
 //	(b) goose-goose's C (`-o out.c`), built with the C compiler;
 //	(c) goose-goose's C with `-s dir`, which leaves out the functions the
-//	    backend takes and writes each as dir/gg_function_<id>.asm, NASM
+//	    backend takes and writes each as dir/gg_<name>_<id>.asm, NASM
 //	    text, assembled by the assembler (-as, nasm by default) and linked.
 //
 // All three must match exactly. Then
@@ -27,8 +27,8 @@
 // Before (c) is linked, every .asm file is
 // checked against the form Graken's asm_text_nasm reads (goose-graken's
 // Graken/Nasm/AsmText.lean, which follows Doppio's AsmRead): `section
-// .text`, `global gg_function_<id>`, the label, then instructions and NASM
-// local labels (`.L3:`, the function's `gg_function_<id>.L3`), the last
+// .text`, `global gg_<name>_<id>`, the label, then instructions and NASM
+// local labels (`.L3:`, the function's `gg_<name>_<id>.L3`), the last
 // instruction a `ret` or a `jmp`; jumps only to the file's own local
 // labels; the registers the caller saves, and those it does not (rbx, r12
 // to r15) only where the function pushes them first and pops them, in the
@@ -291,7 +291,7 @@ var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 // What an assembly function may call (B2.2): another goose function, or
 // one of the runtime's helpers the C defines with external linkage. The
 // panic of a zero divisor does not return, and may end the file.
-var externNamePattern = regexp.MustCompile(`^(gg_function_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds)$`)
+var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds)$`)
 
 // The panic paths' calls, which do not return: of a zero divisor, and
 // (B2.3) of an index and a slice's bounds.
@@ -307,6 +307,10 @@ var aluMemory = map[string]bool{"add": true, "sub": true, "and": true, "or": tru
 
 var heapPattern = regexp.MustCompile(`^(?:(byte|word|dword|qword) )?(\[[^\]]+\])$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// A function's symbol (B2.5's function_symbol): gg_, its Goose name, _ and
+// its specialization.
+var functionSymbol = regexp.MustCompile(`^gg_[A-Za-z0-9_]*_[0-9]+$`)
 
 // A number as goose-goose writes one, in decimal (or 0x hex), which nasm
 // and AsmRead's parseInt read alike.
@@ -659,8 +663,8 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 		return "", nil, err
 	}
 	symbol := strings.TrimSuffix(filepath.Base(path), ".asm")
-	if !namePattern.MatchString(symbol) || strings.Contains(symbol, "__") || !strings.HasPrefix(symbol, "gg_function_") {
-		return "", nil, fmt.Errorf("%s: not a file gg_function_<id>.asm", path)
+	if !namePattern.MatchString(symbol) || !functionSymbol.MatchString(symbol) {
+		return "", nil, fmt.Errorf("%s: not a file gg_<name>_<id>.asm", path)
 	}
 	var function string
 	var forms []string
@@ -717,7 +721,7 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 	for at < len(lines) && strings.HasPrefix(lines[at], "extern ") {
 		name := strings.TrimPrefix(lines[at], "extern ")
 		if !externNamePattern.MatchString(name) || externs[name] {
-			return "", nil, fmt.Errorf("%s: %q: an extern names another gg_function_<id> or a gg_asm_ helper, once", path, lines[at])
+			return "", nil, fmt.Errorf("%s: %q: an extern names another gg_<name>_<id> or a gg_asm_ helper, once", path, lines[at])
 		}
 		externs[name] = true
 		at++
@@ -985,13 +989,14 @@ type report struct {
 // parameter types, the last of which is the stack base nothing reads.
 type signature struct {
 	id          string
+	sym         string // its symbol, gg_<name>_<id> (function_symbol)
 	result      string
 	params      []string
 	goose       []string // the parameters' Goose types, from the .asm file's header
 	gooseResult string   // and the result's
 }
 
-var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
+var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) (gg_[A-Za-z0-9_]*_([0-9]+))\((.*)\);$`)
 
 // The functions h.c declares extern.
 func externs(hFile string) ([]signature, error) {
@@ -1001,8 +1006,8 @@ func externs(hFile string) ([]signature, error) {
 	}
 	var out []signature
 	for _, m := range externPattern.FindAllStringSubmatch(string(data), -1) {
-		sig := signature{id: m[2], result: m[1]}
-		for _, p := range strings.Split(m[3], ", ") {
+		sig := signature{id: m[3], sym: m[2], result: m[1]}
+		for _, p := range strings.Split(m[4], ", ") {
 			words := strings.Fields(p)
 			sig.params = append(sig.params, strings.Join(words[:len(words)-1], " "))
 		}
@@ -1066,17 +1071,17 @@ func renamedC(cFile, prefix string, sigs []signature) (string, error) {
 func renamedText(text, prefix string, sigs []signature) (string, error) {
 	var copies strings.Builder
 	for _, sig := range sigs {
-		start := regexp.MustCompile(`(?m)^static [a-z0-9_]+ gg_function_` + sig.id + `\(.*\) \{$`).FindStringIndex(text)
+		start := regexp.MustCompile(`(?m)^static [a-z0-9_]+ ` + sig.sym + `\(.*\) \{$`).FindStringIndex(text)
 		if start == nil {
-			return "", fmt.Errorf("no definition of gg_function_%s in the C", sig.id)
+			return "", fmt.Errorf("no definition of %s in the C", sig.sym)
 		}
 		end := strings.Index(text[start[0]:], "\n}\n")
 		if end < 0 {
-			return "", fmt.Errorf("gg_function_%s's definition has no end", sig.id)
+			return "", fmt.Errorf("%s's definition has no end", sig.sym)
 		}
 		body := text[start[0] : start[0]+end+3]
-		name := regexp.MustCompile(`^static ([a-z0-9_]+) gg_function_` + sig.id + `\(`)
-		copies.WriteString(name.ReplaceAllString(body, "__attribute__((noinline)) $1 "+prefix+"gg_function_"+sig.id+"("))
+		name := regexp.MustCompile(`^static ([a-z0-9_]+) ` + sig.sym + `\(`)
+		copies.WriteString(name.ReplaceAllString(body, "__attribute__((noinline)) $1 "+prefix+sig.sym+"("))
 	}
 	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + text + copies.String(), nil
 }
@@ -1323,8 +1328,8 @@ func abiCheckFunction(sig signature) string {
 	case resKind == "struct" && !resMemory && resBytes > 8:
 		rawResult = "gg_pair"
 	}
-	fmt.Fprintf(&b, "extern %s gg_function_%s(%s);\n", rawResult, sig.id, strings.Join(rawTypes, ", "))
-	fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, sig.id, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "extern %s %s(%s);\n", rawResult, sig.sym, strings.Join(rawTypes, ", "))
+	fmt.Fprintf(&b, "extern %s c_%s(%s);\n", sig.result, sig.sym, strings.Join(sig.params, ", "))
 	fmt.Fprintf(&b, "static int check_%s(long calls) {\n\tint bad = 0;\n\tfor (long k = 0; k < calls; k++) {\n", sig.id)
 	for _, l := range setup {
 		b.WriteString("\t\t" + l + "\n")
@@ -1335,8 +1340,8 @@ func abiCheckFunction(sig signature) string {
 		room = resBytes
 	}
 	fmt.Fprintf(&b, "\t\tunsigned char got_bytes[%d] = {0}, want_bytes[%d] = {0};\n", room, room)
-	call := fmt.Sprintf("gg_function_%s(%s)", sig.id, strings.Join(raw, ", "))
-	ccall := fmt.Sprintf("c_gg_function_%s(%s)", sig.id, strings.Join(typed, ", "))
+	call := fmt.Sprintf("%s(%s)", sig.sym, strings.Join(raw, ", "))
+	ccall := fmt.Sprintf("c_%s(%s)", sig.sym, strings.Join(typed, ", "))
 	b.WriteString("\t\tchecking = 1;\n")
 	switch {
 	case sig.result == "void":
@@ -1366,8 +1371,8 @@ func abiCheckFunction(sig signature) string {
 		// A struct is its bytes: the same, or not.
 		fmt.Fprintf(&b, "\t\tgot = want = 0;\n\t\tif (memcmp(got_bytes, want_bytes, %d)) { got = 1; want = 2; }\n", resBytes)
 	}
-	fmt.Fprintf(&b, "\t\tif ((got_panic != want_panic || (!got_panic && got != want) || memory_bad) && bad++ < 3) printf(\"gg_function_%s(%s) gives %%#llx%%s in the bits of rax it promises, its C %%#llx%%s%%s\\n\"%s, (unsigned long long)got, got_panic ? \" (a panic)\" : \"\", (unsigned long long)want, want_panic ? \" (a panic)\" : \"\", memory_bad ? \"; the memory differs, or a canary is broken\" : \"\");\n",
-		sig.id, strings.Join(format, ", "), strings.Join(show, ""))
+	fmt.Fprintf(&b, "\t\tif ((got_panic != want_panic || (!got_panic && got != want) || memory_bad) && bad++ < 3) printf(\"%s(%s) gives %%#llx%%s in the bits of rax it promises, its C %%#llx%%s%%s\\n\"%s, (unsigned long long)got, got_panic ? \" (a panic)\" : \"\", (unsigned long long)want, want_panic ? \" (a panic)\" : \"\", memory_bad ? \"; the memory differs, or a canary is broken\" : \"\");\n",
+		sig.sym, strings.Join(format, ", "), strings.Join(show, ""))
 	b.WriteString("\t}\n\treturn bad;\n}\n")
 	return b.String()
 }
@@ -1409,7 +1414,7 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 		return fmt.Errorf("h.c declares %d functions extern, and there are %d objects", len(sigs), len(objects))
 	}
 	for k := range sigs {
-		asmFile := filepath.Join(filepath.Dir(objects[0]), "gg_function_"+sigs[k].id+".asm")
+		asmFile := filepath.Join(filepath.Dir(objects[0]), sigs[k].sym+".asm")
 		sigs[k].goose = gooseParams(asmFile)
 		sigs[k].gooseResult = gooseResult(asmFile)
 	}

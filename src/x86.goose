@@ -1344,7 +1344,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     }
     if !now.asm_dry {
         let spec = ctx.specializations[id];
-        let name = save_text(str("gg_function_", id));
+        let name = function_symbol(id);
         let token = ctx.tokens[ctx.symbols[spec.symbol].token];
         format(ctx.asm_text, "; goose-goose: ", token.text, "(");
         for p in parameters {
@@ -1465,7 +1465,7 @@ fn strategy_flags(s: i64, base: i64) {
 fn strategy_reverse(s: i64, base: i64) -> bool { return s < SOURCE_ORDER && strategy_t(s, base) % 72 >= 36; }
 
 // Lowers and assembles each function the backend takes, into one file
-// gg_function_<id>.asm each in the directory, and marks it to be declared
+// gg_<name>_<id>.asm each in the directory (function_symbol), and marks it to be declared
 // extern in the C, without a body.
 fn assemble_program(directory: const u8[:]) {
     let separator = if directory.len > 0 && directory[directory.len - 1] == '/' { "" } else { "/" };
@@ -1479,7 +1479,7 @@ fn assemble_program(directory: const u8[:]) {
             // B2.1: a function with control flow, or booleans, or anything
             // else flow.goose takes.
             now.flow_why = "";
-            let taken = flow_assemble(id, save_text(str(directory, separator, "gg_function_", id, ".asm")));
+            let taken = flow_assemble(id, save_text(str(directory, separator, function_symbol(id), ".asm")));
             if !taken && now.flow_trace { write_stderr(str("why: ", ctx.tokens[ctx.symbols[spec.symbol].token].text, " (specialization ", id, "): ", if now.flow_why.len > 0 { now.flow_why } else { "?" }, "\n")); }
             continue;
         }
@@ -1522,7 +1522,7 @@ fn assemble_program(directory: const u8[:]) {
             // takes it, each binding's value a variable, which a stack slot
             // holds where no register is free (B2.2).
             now.flow_split = true;
-            flow_assemble(id, save_text(str(directory, separator, "gg_function_", id, ".asm")));
+            flow_assemble(id, save_text(str(directory, separator, function_symbol(id), ".asm")));
             now.flow_split = false;
             continue;
         }
@@ -1544,7 +1544,7 @@ fn assemble_program(directory: const u8[:]) {
         // faster than its C.) --all lifts it.
         if now.asm_products >= 4 && !now.flow_all { continue; }
         ctx.flow_callees.resize(0);
-        asm_candidate(id, save_text(str(directory, separator, "gg_function_", id, ".asm")), start, 0);
+        asm_candidate(id, save_text(str(directory, separator, function_symbol(id), ".asm")), start, 0);
     }
     asm_ship();
 }
@@ -2459,10 +2459,10 @@ fn call_exit(b: i64, first: i64, last: i64) {
     if tail_call(b, first, last) {
         if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
         for r in [RBP, R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
-        x86("jmp", save_text(str("gg_function_", callee)));
+        x86("jmp", function_symbol(callee as SpecId));
         return;
     }
-    x86("call", if callee >= 0 { save_text(str("gg_function_", callee)) } else { helper_name(-1 - callee) });
+    x86("call", if callee >= 0 { function_symbol(callee as SpecId) } else { helper_name(-1 - callee) });
     for r in 16 { if r != RBX && r < R12 { ctx.asm_bits[r] = RegisterBits {}; } }
     emit_jump(b, blk.target);
 }
@@ -3336,7 +3336,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // The file.
     let start = ctx.asm_text.len;
     let spec = ctx.specializations[id];
-    let name = save_text(str("gg_function_", id));
+    let name = function_symbol(id);
     let token = ctx.tokens[ctx.symbols[spec.symbol].token];
     format(ctx.asm_text, "; goose-goose: ", token.text, "(");
     // Each parameter's type as the tests' harnesses read it: an integer's,
@@ -3363,7 +3363,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         if !seen { called.push(t.index); }
     }
     for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] { if kinds & (1 << k) != 0 { called.push(-1 - k); } }
-    for c in called { format(ctx.asm_text, "extern ", if c >= 0 { save_text(str("gg_function_", c)) } else { helper_name(-1 - c) }, "\n"); }
+    for c in called { format(ctx.asm_text, "extern ", if c >= 0 { function_symbol(c as SpecId) } else { helper_name(-1 - c) }, "\n"); }
     format(ctx.asm_text, name, ":\n");
     uop_cache_reset();
     now.asm_pos_written = -1; now.asm_pos = src_pos(ctx.symbols[spec.symbol].token);

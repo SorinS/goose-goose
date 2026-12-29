@@ -18,6 +18,19 @@ fn c_type(ty: TypeId) -> const u8[:] {
     return save_text(str("gg_type_", ty));
 }
 fn c_name(symbol: SymbolId) -> const u8[:] { return save_text(str("v", symbol)); }
+// The symbol of a function, in the C and in the assembly (B2.5): gg_, its
+// Goose name, _ and its specialization, so that debuggers, profilers and
+// linkers show which function it is (`gg_qr_step_3`). A name is an
+// identifier, which NASM, ELF, Mach-O (behind --gprefix's `_`) and Graken's
+// reader take as a label. The specialization makes it unique, and keeps it
+// apart from the C's own families of that shape (gg_eq_N, gg_render_N,
+// gg_equal_elements_N, gg_type_N, struct gg_frame_N): a function named after
+// one of those is that name and _fn.
+fn function_symbol(id: SpecId) -> const u8[:] {
+    let name = ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text;
+    let clash = name == "eq" || name == "render" || name == "equal_elements" || name == "type" || name == "frame";
+    return save_text(str("gg_", name, if clash { "_fn_" } else { "_" }, id));
+}
 // The specialization whose activation holds a symbol, or a function's own.
 fn symbol_function(symbol: SymbolId) -> MaybeSpec { return ctx.scopes[ctx.symbols[symbol].scope].function; }
 fn enclosing_function(spec: MaybeSpec) -> MaybeSpec { return symbol_function(ctx.specializations[the_spec(spec)].symbol); }
@@ -412,7 +425,7 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
     let ret = if result != 0 && size_class == 0 { temporary(result) } else { "" };
     emit("  "); if ret.len > 0 { emit(str(ret, " = ")); }
     if decl.flags & 2 != 0 { emit(ctx.tokens[the_token(if decl.foreign_name.past > 0 { decl.foreign_name } else { some_token(decl.token) })].text); }
-    else { emit(str("gg_function_", id)); }
+    else { emit(function_symbol(id)); }
     emit("(");
     var comma = false;
     for i in argument_mark..arguments.len {
@@ -537,7 +550,7 @@ fn c_signature(id: SpecId) {
     let spec = ctx.specializations[id]; let result = the_type(spec.result);
     // In assembly: declared extern. Called from assembly: defined with
     // external linkage, so that the assembly's call reaches it.
-    emit(str(if spec.assembly { "extern " } else if spec.called_from_assembly { "" } else { "static " }, if ctx.types[result].size_class > 0 { "void" } else { c_type(result) }, " gg_function_", id, "("));
+    emit(str(if spec.assembly { "extern " } else if spec.called_from_assembly { "" } else { "static " }, if ctx.types[result].size_class > 0 { "void" } else { c_type(result) }, " ", function_symbol(id), "("));
     var e = ctx.nodes[spec.parameters].first.past; var comma = false;
     while e > 0 {
         let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol);
@@ -662,7 +675,7 @@ fn generate_c() {
     for spec, i in ctx.specializations {
         let symbol = ctx.symbols[spec.symbol]; if symbol.ns.past == 0 && symbol.scope == 0 && ctx.tokens[symbol.token].text == "main" { main_id = i; }
     }
-    emit(str("  gg_function_", main_id, "(frame.base + ", now.c_slots, ");\n  return 0;\n}\n"));
+    emit(str("  ", function_symbol(main_id as SpecId), "(frame.base + ", now.c_slots, ");\n  return 0;\n}\n"));
     ctx.c_final.append("static int gg_program(int argc, char **argv) {\n");
     ctx.c_final.append(ctx.c_declarations[declaration_start..]); ctx.c_final.append(ctx.c_output[body_start..]);
     ctx.c_final.append("int main(int argc, char **argv) {\n#ifdef _MSC_VER\n  __try { return gg_program(argc, argv); }\n  __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {\n    _resetstkoflw(); gg_fail(\"native call stack overflow\"); return 1;\n  }\n#else\n  return gg_program(argc, argv);\n#endif\n}\n");

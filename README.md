@@ -37,7 +37,10 @@ build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--l
 With `-s asmdir` (a directory that exists), each function the x86-64
 backend takes (src/lower.goose lowers it, src/optimize.goose simplifies
 it, src/x86.goose selects its instructions) is written as
-`asmdir/gg_function_<id>.asm`, NASM text in the form Graken's
+`asmdir/gg_<name>_<id>.asm` (its Goose name and its specialization, the
+function's symbol in the C and in the assembly since B2.5: `gg_qr_step_3`;
+a function named eq, render, equal_elements, type or frame, the C's own
+families of that shape, is `gg_<name>_fn_<id>`), NASM text in the form Graken's
 `asm_text_nasm` reads (`section .text`, `global`, the label, the
 instructions and `ret`), and the C declares it `extern` instead of defining
 it. With `--lines` each run of instructions that come from one Goose
@@ -101,7 +104,7 @@ one write of part of a register besides the narrow rotate; a small `if` (an
 cheap assignments) is a select, `cmov`; loops are rotated as clang lays
 them out, the test at the bottom and a copy of it before the loop; labels
 are NASM local labels, `.L3`, which Graken's reader scopes as
-`gg_function_<id>.L3`.
+`gg_<name>_<id>.L3`.
 
 Since B2.2 the backend also takes calls, any number of parameters, more
 variables than registers, and `/` and `%`. A call of a goose function
@@ -111,7 +114,7 @@ does, each kept across the calls of the arguments after it (and the left
 operand of an operator across the calls of its right one), then moved
 into rdi, rsi, rdx, rcx, r8 and r9 or stored to the stack as one parallel
 move with the variables live across the call, and the call is `call
-gg_function_<id>`, declared with an `extern` line, the result in rax at
+gg_<name>_<id>`, declared with an `extern` line, the result in rax at
 the next block's start. Every call passes on the stack base, the argument
 goose-goose's C gives every function after its own: an assembly function
 uses none of the runtime's stack slots, so its callees' base is its own.
@@ -812,7 +815,7 @@ hence the narrow rule; a first version put two nops there, 17 bytes
   the start of its body, its arguments the parameters' new values
   (scalars, references, slices, structs); one that returns a call of
   another that its C calls too (recursion) pops what it pushed and jumps,
-  `jmp gg_function_<id>`, the callee returning to its caller. Not of a
+  `jmp gg_<name>_<id>`, the callee returning to its caller. Not of a
   32-bit result (a C callee need not zero-extend it), nor with arguments on
   the stack.
 - **Local arrays**: one variable for each element (at most 32) where every

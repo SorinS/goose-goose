@@ -254,7 +254,7 @@ func layoutCount() int {
 func layoutOffset(k int) int { return 16 * (k % 4) }
 func asmFirst(k int) bool    { return k >= 4 }
 
-var copyLabel = regexp.MustCompile(`(?m)^_?[cd]_gg_function_[0-9]+:`)
+var copyLabel = regexp.MustCompile(`(?m)^_?[cd]_gg_[A-Za-z0-9_]*_[0-9]+:`)
 
 // The C copies' assembly (the C compiler's -S output) with each copy's label
 // moved `offset` bytes past the 64-byte boundary its .p2align 6 gives it, by
@@ -276,7 +276,7 @@ func timingAsm(text string, offset int) string {
 	if offset == 0 {
 		return text
 	}
-	label := regexp.MustCompile(`(?m)^gg_function_[0-9]+:$`)
+	label := regexp.MustCompile(`(?m)^gg_[A-Za-z0-9_]*_[0-9]+:$`)
 	loc := label.FindStringIndex(text)
 	if loc == nil {
 		return text
@@ -296,6 +296,7 @@ func linkFlags(args []string) []string {
 // A function in assembly, as h.c declares it extern.
 type signature struct {
 	id          string
+	sym         string // its symbol, gg_<name>_<id> (goose-goose's function_symbol)
 	result      string
 	params      []string // the last is the stack base, which nothing reads
 	goose       []string // the parameters' Goose types, from the .asm file's header
@@ -347,7 +348,7 @@ func typeSection(cText string) string {
 	return cText[start : start+end]
 }
 
-var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
+var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) (gg_[A-Za-z0-9_]*_([0-9]+))\((.*)\);$`)
 
 func externs(hFile string) ([]signature, error) {
 	data, err := os.ReadFile(hFile)
@@ -356,8 +357,8 @@ func externs(hFile string) ([]signature, error) {
 	}
 	var out []signature
 	for _, m := range externPattern.FindAllStringSubmatch(string(data), -1) {
-		sig := signature{id: m[2], result: m[1]}
-		for _, p := range strings.Split(m[3], ", ") {
+		sig := signature{id: m[3], sym: m[2], result: m[1]}
+		for _, p := range strings.Split(m[4], ", ") {
 			words := strings.Fields(p)
 			sig.params = append(sig.params, strings.Join(words[:len(words)-1], " "))
 		}
@@ -375,7 +376,7 @@ func externs(hFile string) ([]signature, error) {
 func renamedC(cText, prefix string, sigs []signature) string {
 	var copies strings.Builder
 	for _, sig := range sigs {
-		start := regexp.MustCompile(`(?m)^static [a-z0-9_]+ gg_function_` + sig.id + `\(.*\) \{$`).FindStringIndex(cText)
+		start := regexp.MustCompile(`(?m)^static [a-z0-9_]+ ` + sig.sym + `\(.*\) \{$`).FindStringIndex(cText)
 		if start == nil {
 			continue
 		}
@@ -384,8 +385,8 @@ func renamedC(cText, prefix string, sigs []signature) string {
 			continue
 		}
 		body := cText[start[0] : start[0]+end+3]
-		name := regexp.MustCompile(`^static ([a-z0-9_]+) gg_function_` + sig.id + `\(`)
-		copies.WriteString(name.ReplaceAllString(body, "__attribute__((noinline)) $1 "+prefix+"gg_function_"+sig.id+"("))
+		name := regexp.MustCompile(`^static ([a-z0-9_]+) ` + sig.sym + `\(`)
+		copies.WriteString(name.ReplaceAllString(body, "__attribute__((noinline)) $1 "+prefix+sig.sym+"("))
 	}
 	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + cText + copies.String()
 }
@@ -481,7 +482,7 @@ func cInstructions(object string) (map[string]int, map[string]string, error) {
 		return nil, nil, fmt.Errorf("objdump: %s", tail(r.stderr, 5))
 	}
 	counts, text := map[string]int{}, map[string]string{}
-	symbol := regexp.MustCompile(`^[0-9a-f]+ <_?c_gg_function_([0-9]+)>:$`)
+	symbol := regexp.MustCompile(`^[0-9a-f]+ <_?c_gg_[A-Za-z0-9_]*_([0-9]+)>:$`)
 	insn := regexp.MustCompile(`^\s+[0-9a-f]+:\s+(.*)$`)
 	current := ""
 	var body []string
@@ -586,10 +587,11 @@ static inline uint64_t zero_of(uint64_t x) { uint64_t z = x; __asm__ volatile("a
 		n := len(sig.params) - 1
 		id := sig.id
 		fmt.Fprintf(&b, "typedef %s (*fp_%s)(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-		fmt.Fprintf(&b, "extern %s gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-		fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-		fmt.Fprintf(&b, "extern %s d_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-		fmt.Fprintf(&b, "static fp_%s volatile fps_%s[3] = {gg_function_%s, c_gg_function_%s, d_gg_function_%s};\n", id, id, id, id, id)
+		sym := sig.sym
+		fmt.Fprintf(&b, "extern %s %s(%s);\n", sig.result, sym, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "extern %s c_%s(%s);\n", sig.result, sym, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "extern %s d_%s(%s);\n", sig.result, sym, strings.Join(sig.params, ", "))
+		fmt.Fprintf(&b, "static fp_%s volatile fps_%s[3] = {%s, c_%s, d_%s};\n", id, id, sym, sym, sym)
 		var thrArgs, latArgs []string
 		for k := 0; k < n; k++ {
 			// A boolean argument is 0 or 1, as a Goose caller passes it.
@@ -689,10 +691,11 @@ func memoryTimer(sig signature) string {
 	id := sig.id
 	n := len(sig.params) - 1
 	fmt.Fprintf(&b, "typedef %s (*fp_%s)(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-	fmt.Fprintf(&b, "extern %s gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-	fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-	fmt.Fprintf(&b, "extern %s d_gg_function_%s(%s);\n", sig.result, id, strings.Join(sig.params, ", "))
-	fmt.Fprintf(&b, "static fp_%s volatile fps_%s[3] = {gg_function_%s, c_gg_function_%s, d_gg_function_%s};\n", id, id, id, id, id)
+	sym := sig.sym
+	fmt.Fprintf(&b, "extern %s %s(%s);\n", sig.result, sym, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "extern %s c_%s(%s);\n", sig.result, sym, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "extern %s d_%s(%s);\n", sig.result, sym, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "static fp_%s volatile fps_%s[3] = {%s, c_%s, d_%s};\n", id, id, sym, sym, sym)
 	fmt.Fprintf(&b, "static uint64_t A_%s[%d][N]; static long L_%s[%d][N]; static unsigned char B_%s[%d][2048];\n", id, n+1, id, n+1, id, n+1)
 	var args []string
 	var draw []string
@@ -764,8 +767,8 @@ func memoryTimer(sig signature) string {
 	for _, d := range draw {
 		b.WriteString("\t\t\t" + d + "\n")
 	}
-	fmt.Fprintf(&b, "\t\t\tbench_guard = 1;\n\t\t\tif (!setjmp(bench_jump)) { uint64_t x = 0; sink += %s; ok = 1; }\n\t\t\tbench_guard = 0;\n\t\t}\n", value(fmt.Sprintf("c_gg_function_%s(%s)", id, expand(false))))
-	fmt.Fprintf(&b, "\t\tif (!ok) { fprintf(stderr, \"bench: gg_function_%s: no arguments that do not panic\\n\"); exit(3); }\n\t}\n}\n", id)
+	fmt.Fprintf(&b, "\t\t\tbench_guard = 1;\n\t\t\tif (!setjmp(bench_jump)) { uint64_t x = 0; sink += %s; ok = 1; }\n\t\t\tbench_guard = 0;\n\t\t}\n", value(fmt.Sprintf("c_%s(%s)", sig.sym, expand(false))))
+	fmt.Fprintf(&b, "\t\tif (!ok) { fprintf(stderr, \"bench: %s: no arguments that do not panic\\n\"); exit(3); }\n\t}\n}\n", sig.sym)
 	fmt.Fprintf(&b, "__attribute__((noinline)) static uint64_t thr_%s(fp_%s f, long n) { uint64_t x = 0; for (long i = 0; i < n; i++) { long j = i & (N - 1); x += %s; } return x; }\n", id, id, value("f("+expand(false)+")"))
 	fmt.Fprintf(&b, "__attribute__((noinline)) static uint64_t lat_%s(fp_%s f, long n) { uint64_t x = 0; for (long i = 0; i < n; i++) { long j = i & (N - 1); x = %s; } return x; }\n", id, id, value("f("+expand(true)+")"))
 	fmt.Fprintf(&b, "static uint64_t time_%s(int mode, int who, long n) { fp_%s f = fps_%s[who]; uint64_t t0 = now(); sink += mode ? lat_%s(f, n) : thr_%s(f, n); return now() - t0; }\n", id, id, id, id, id)
@@ -935,9 +938,9 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 		return nil, err
 	}
 	for k := range sigs {
-		sigs[k].goose = gooseParams(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
-		sigs[k].gooseResult = gooseResult(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
-		sigs[k].panics = asmPanics(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
+		sigs[k].goose = gooseParams(filepath.Join(sDir, sigs[k].sym+".asm"))
+		sigs[k].gooseResult = gooseResult(filepath.Join(sDir, sigs[k].sym+".asm"))
+		sigs[k].panics = asmPanics(filepath.Join(sDir, sigs[k].sym+".asm"))
 	}
 	// A program with functions of memory has its C's panics return to the
 	// timing program while it picks arguments that do not panic.
@@ -1090,7 +1093,7 @@ func applyOverrides(files []string) error {
 	if *overrides == "" {
 		return nil
 	}
-	label := regexp.MustCompile(`gg_function_[0-9]+`)
+	label := regexp.MustCompile(`gg_[A-Za-z0-9_]*_[0-9]+`)
 	for _, v := range strings.Split(*overrides, ",") {
 		text, err := os.ReadFile(v)
 		if err != nil {
@@ -1119,14 +1122,14 @@ func listCode(pb *programBench, sigs []signature, sDir, cObject string, code *st
 		return err
 	}
 	for _, sig := range sigs {
-		asmFile := filepath.Join(sDir, "gg_function_"+sig.id+".asm")
+		asmFile := filepath.Join(sDir, sig.sym+".asm")
 		f := &function{program: pb.name, name: gooseName(asmFile), id: sig.id, params: len(sig.params) - 1, cInsns: cCounts[sig.id]}
 		var asmText string
 		f.asmInsns, asmText = asmInstructions(asmFile)
 		pb.functions = append(pb.functions, f)
 		pb.byID[sig.id] = f
-		fmt.Fprintf(code, "== %s %s (gg_function_%s): assembly %d instructions, C %d\n-- assembly\n%s\n-- C (%s %s)\n%s\n\n",
-			pb.name, f.name, sig.id, f.asmInsns, f.cInsns, asmText, *cc, *copt, cText[sig.id])
+		fmt.Fprintf(code, "== %s %s (%s): assembly %d instructions, C %d\n-- assembly\n%s\n-- C (%s %s)\n%s\n\n",
+			pb.name, f.name, sig.sym, f.asmInsns, f.cInsns, asmText, *cc, *copt, cText[sig.id])
 	}
 	return nil
 }
