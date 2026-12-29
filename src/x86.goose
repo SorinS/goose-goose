@@ -1941,6 +1941,18 @@ fn no_store_between(j: i64, k: i64) -> bool {
     while q < k { if ctx.ir_values[q].op == IR_MSTORE { return false; } q++; }
     return true;
 }
+// B2.4: whether no store strictly between values j and k may write a byte
+// of load j (one to other bytes of the same base does not).
+fn no_aliasing_store_between(j: i64, k: i64) -> bool {
+    let l = ctx.ir_values[j];
+    var q = j + 1;
+    while q < k {
+        let z = ctx.ir_values[q];
+        if z.op == IR_MSTORE && z.read && !disjoint_places(z, l) { return false; }
+        q++;
+    }
+    return true;
+}
 fn same_place(x: IrValue, y: IrValue) -> bool { return x.a.past == y.a.past && x.b.past == y.b.past && x.constant == y.constant && x.index == y.index; }
 fn fuse_memory(first: i64, last: i64) {
     var i = first;
@@ -1956,7 +1968,7 @@ fn fuse_memory(first: i64, last: i64) {
                     if k == 1 && y.op == IR_SUB { continue; }
                     let l = the_value(if k == 0 { y.a } else { y.b });
                     let z = ctx.ir_values[l];
-                    if z.op == IR_MLOAD && z.readers == 1 && !z.fused && z.bits == x.bits && same_place(z, x) && no_store_between(l, i) && !ctx.ir_values[v].fused {
+                    if z.op == IR_MLOAD && z.readers == 1 && !z.fused && z.bits == x.bits && same_place(z, x) && no_aliasing_store_between(l, i) && !ctx.ir_values[v].fused {
                         ctx.ir_values[l].fused = true; ctx.ir_values[v].fused = true;
                     }
                 }

@@ -596,6 +596,9 @@ recursive fn chain(v: ValueId) -> ValueId {
         } else { ctx.ir_terms[i].count = 1; }
         i++;
     }
+    // Adjacent narrow loads of one place's bytes, each shifted to its bytes'
+    // place, as one wider load (B2.4).
+    if fam == IR_OR || fam == IR_ADD { combined_loads(bits, signed, mark, fam == IR_ADD); }
     if fam == IR_ADD {
         factored(bits, signed, mark);
         // A term z + c counted k times is z counted k times and k * c.
@@ -1034,24 +1037,157 @@ recursive fn rebuilt_memory(v: ValueId) -> ValueId {
             }
         }
     }
-    // A load just after a store of the same place and width, with no store
-    // between: the value stored (arrays' bump32, a[i] += 1 then a[i], which
-    // clang returns from the register; read back through memory it timed
-    // 68% slower in latency).
+    // A load after a store of the same place and width, with no store
+    // between that may write any of its bytes: the value stored (arrays'
+    // bump32, a[i] += 1 then a[i], which clang returns from the register;
+    // read back through memory it timed 68% slower in latency). Since B2.4
+    // past stores to other bytes of the same base (ChaCha20's state, each
+    // word stored by one quarter round and read by the next of the other
+    // round).
     if x.op == IR_MLOAD {
         var j = ctx.ir_values.len;
         while j > now.opt_first {
             j--;
             let z = ctx.ir_values[j];
-            if z.op != IR_MSTORE { continue; }
-            if z.epoch + 1 == y.epoch && z.bits == y.bits && z.boolean == y.boolean && z.a.past == y.a.past && z.b.past == y.b.past && z.constant == y.constant && z.index == y.index && z.c.past > 0 {
+            if z.op != IR_MSTORE || z.epoch >= y.epoch { continue; }
+            if z.bits == y.bits && z.boolean == y.boolean && z.a.past == y.a.past && z.b.past == y.b.past && z.constant == y.constant && z.index == y.index && z.c.past > 0 {
                 let v = the_value(z.c);
                 if ctx.ir_values[v].bits == y.bits && ctx.ir_values[v].signed == y.signed { return v; }
+                break;
             }
-            break;
+            if !disjoint_places(z, y) { break; }
         }
     }
     return numbered(y);
+}
+// B2.4: a term of an | or + chain that is a narrow load's bytes at their
+// place: an unsigned load of 8 or 16 bits zero-extended, shifted left by a
+// multiple of 8 or not. Its load, or none, and the shift.
+struct LoadPiece { load: MaybeValue = MaybeValue {}, shift: i64 = 0 }
+fn term_piece(t: IrTerm, add: bool) -> LoadPiece {
+    if t.count == 1 { return load_piece(t.value); }
+    // A + chain's coefficient 2^k, k a multiple of 8: a shift by k.
+    if !add || t.count == 0 || t.count & (t.count - 1) != 0 { return LoadPiece {}; }
+    let k = log2(t.count) as! i64;
+    if k % 8 != 0 { return LoadPiece {}; }
+    var p = load_piece(t.value);
+    if p.load.past == 0 || p.shift != 0 { return LoadPiece {}; }
+    p.shift = k;
+    return p;
+}
+fn load_piece(v: ValueId) -> LoadPiece {
+    var x = ctx.ir_values[v];
+    var shift = 0;
+    if x.op == IR_SHL && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+        let k = ctx.ir_values[the_value(x.b)].constant & ((x.bits - 1) as u64);
+        if k % 8 != 0 { return LoadPiece {}; }
+        shift = k as! i64;
+        x = ctx.ir_values[the_value(x.a)];
+    }
+    if x.op != IR_CONVERT || x.signed || x.a.past == 0 { return LoadPiece {}; }
+    let l = ctx.ir_values[the_value(x.a)];
+    if l.op != IR_MLOAD || l.signed || l.boolean || (l.bits != 8 && l.bits != 16) { return LoadPiece {}; }
+    return LoadPiece { load: x.a, shift: shift };
+}
+// The terms of a chain from `mark` that are pieces of one place's
+// consecutive bytes, the first at shift 0 and each the next width up, taken
+// as one load of 16, 32 or 64 bits, zero-extended (t[0] | t[1] << 8, t[0] +
+// t[1] * 256: one 16-bit load, as clang reads them). Each piece's load had
+// its check (they stay, and come first), and no store lies between them
+// (one epoch).
+fn combined_loads(bits: i64, signed: bool, mark: i64, add: bool) {
+    let end = ctx.ir_terms.len;
+    var i = mark;
+    while i < end {
+        let t = ctx.ir_terms[i];
+        let p0 = term_piece(t, add);
+        if p0.load.past == 0 || p0.shift != 0 { i++; continue; }
+        let l0 = ctx.ir_values[the_value(p0.load)];
+        let w = l0.bits;
+        // The longest run from l0: pieces j = 1.. at disp + j * w / 8 and
+        // shift j * w.
+        var n = 1;
+        var more = true;
+        while more && (n + 1) * w <= bits && (n + 1) * w <= 64 {
+            more = false;
+            var j = mark;
+            while j < end {
+                let u = ctx.ir_terms[j];
+                let pj = term_piece(u, add);
+                if pj.load.past > 0 && pj.shift == n * w {
+                    let lj = ctx.ir_values[the_value(pj.load)];
+                    if lj.bits == w && lj.a.past == l0.a.past && lj.b.past == l0.b.past && (lj.b.past == 0 || lj.index == l0.index) && lj.epoch == l0.epoch && (lj.constant as! i64) == (l0.constant as! i64) + n * (w / 8) { more = true; }
+                }
+                j++;
+            }
+            if more { n++; }
+        }
+        // A width a load has: 16, 32 or 64 bits.
+        while n > 1 && n * w != 16 && n * w != 32 && n * w != 64 { n--; }
+        if n < 2 { i++; continue; }
+        var seq = l0.seq;
+        for k in 1..n {
+            var j = mark;
+            while j < end {
+                let u = ctx.ir_terms[j];
+                let pj = term_piece(u, add);
+                if pj.load.past > 0 && pj.shift == k * w {
+                    let lj = ctx.ir_values[the_value(pj.load)];
+                    if lj.bits == w && lj.a.past == l0.a.past && lj.b.past == l0.b.past && (lj.b.past == 0 || lj.index == l0.index) && lj.epoch == l0.epoch && (lj.constant as! i64) == (l0.constant as! i64) + k * (w / 8) {
+                        if lj.seq < seq { seq = lj.seq; }
+                        ctx.ir_terms[j].count = 0;
+                        break;
+                    }
+                }
+                j++;
+            }
+        }
+        var wide = l0;
+        wide.bits = n * w; wide.signed = false; wide.seq = seq;
+        wide.map = MaybeValue {}; wide.uses = 0; wide.user = MaybeValue {};
+        let load = numbered(wide);
+        ctx.ir_values[load].seq = seq;
+        ctx.ir_terms[i].value = converted_to(load, bits, signed);
+        ctx.ir_terms[i].count = 1;
+        i++;
+    }
+}
+// B2.4: whether two loads or stores touch no byte in common, as far as
+// their addresses show: the same base and the same index (or none), their
+// displacements apart by at least the one's width.
+fn disjoint_places(x: IrValue, y: IrValue) -> bool {
+    if x.a.past != y.a.past || x.b.past != y.b.past || (x.b.past > 0 && x.index != y.index) { return false; }
+    let xs = x.constant as! i64; let ys = y.constant as! i64;
+    let xn = if x.bits < 8 { 1 } else { x.bits / 8 }; let yn = if y.bits < 8 { 1 } else { y.bits / 8 };
+    return xs + xn <= ys || ys + yn <= xs;
+}
+// B2.4: whether store s is dead: a later store of the block writes the
+// same bytes, and between them (in the block's order) no load may read them
+// and no check or division may panic (gg_fail sees the memory).
+fn dead_store(s: ValueId) -> bool {
+    let x = ctx.ir_values[s];
+    if x.op != IR_MSTORE { return false; }
+    var later = -1;
+    var j = now.opt_first;
+    while j < ctx.ir_values.len {
+        let z = ctx.ir_values[j];
+        if z.op == IR_MSTORE && z.seq > x.seq && z.bits == x.bits && z.a.past == x.a.past && z.b.past == x.b.past && z.constant == x.constant && (z.b.past == 0 || z.index == x.index) {
+            if later < 0 || z.seq < ctx.ir_values[later].seq { later = j; }
+        }
+        j++;
+    }
+    if later < 0 { return false; }
+    let until = ctx.ir_values[later].seq;
+    j = now.opt_first;
+    while j < ctx.ir_values.len {
+        let z = ctx.ir_values[j];
+        if z.seq > x.seq && z.seq < until {
+            if z.op == IR_MLOAD && !disjoint_places(z, x) { return false; }
+            if z.op == IR_CHECK || z.op == IR_UDIV || z.op == IR_UMOD { return false; }
+        }
+        j++;
+    }
+    return true;
 }
 // Whether the bounds check of index a against length b, panicking where a
 // >= b (or a > b, `above`) as unsigned 64-bit values, always passes.
@@ -1398,7 +1534,10 @@ fn optimize_block(b: i64) -> ValueId {
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if (x.op == IR_KEEP && x.uses > 0) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(rebuilt(the_value(x.a))), boolean: x.boolean, index: x.index }); }
+        // A store a later one overwrites, nothing reading it between: none
+        // (B2.4).
+        let dead = x.op == IR_EFFECT && dead_store(rebuilt(the_value(x.a)));
+        if ((x.op == IR_KEEP && x.uses > 0) || x.op == IR_ARG || x.op == IR_EFFECT) && !dead { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(rebuilt(the_value(x.a))), boolean: x.boolean, index: x.index }); }
         i++;
     }
     for k in 0..(ctx.ir_vars.len - now.flow_vars) {
