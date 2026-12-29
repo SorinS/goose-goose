@@ -269,5 +269,8 @@ struct Progress {
     ir_pos: i64 = 0,
     asm_pos: i64 = 0,
     asm_pos_written: i64 = -1,
+    // `--line-prefix=OLD=NEW`: OLD at the start of a %line's file made NEW.
+    asm_line_old: const u8[:] = "",
+    asm_line_new: const u8[:] = "",
 }
 var now = Progress {};

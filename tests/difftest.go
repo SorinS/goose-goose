@@ -649,8 +649,9 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 // Checks one .asm file as goose-goose writes it: the layout, the registers,
 // and each instruction's form. Returns the Goose function's name, from the
 // header comment, and the forms used (as AT&T keys).
-// `%line N+0 file` (goose-goose's --lines), the line a positive number.
-var lineDirectivePattern = regexp.MustCompile(`^%line [1-9][0-9]*\+0 [^ ]+\.goose$`)
+// `%line N+0 file` (goose-goose's --lines), the line a positive number,
+// the file bare where it has no blank, quote, backquote or %, else quoted.
+var lineDirectivePattern = regexp.MustCompile(`^%line [1-9][0-9]{0,9}\+0 ([^ '"` + "`" + `%]+|'[^']+'|"[^"]+")$`)
 
 func checkAssembly(path string, allowedForms map[string]bool) (string, []string, error) {
 	data, err := os.ReadFile(path)

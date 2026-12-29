@@ -114,10 +114,29 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
 // `--lines`: nasm's `%line N+0 file` before an instruction from Goose line N
 // of file where the last one written was from another (a value's `pos`; 0,
 // none, keeps the last). goose-asm's -g line tables point at the Goose
-// source by it. Fillers and labels take none. Off, nothing is written.
+// source by it. Fillers and labels take none. Off, nothing is written. The
+// file is the path the source was read by, with `--line-prefix=OLD=NEW`'s
+// OLD at its start made NEW; written bare where it has no blank, quote,
+// backquote or %, else in single or double quotes, as Graken's reader takes
+// it (a name with both quotes, a line past 2^31 or a name ending in a
+// backslash, which nasm would join to the next line, gets no %line).
 fn line_mark(pos: i64) {
     if !now.asm_lines || now.asm_dry || pos == 0 || pos == now.asm_pos_written { return; }
-    format(ctx.asm_text, "%line ", pos & 4294967295, "+0 ", ctx.sources[pos >> 32].path, "\n");
+    let line = pos & 4294967295;
+    var name = ctx.sources[pos >> 32].path;
+    let old = now.asm_line_old;
+    if old.len > 0 && name.len >= old.len && name[..old.len] == old { name = save_text(str(now.asm_line_new, name[old.len..])); }
+    var bare = true; var single = false; var double = false;
+    for c in name {
+        if c == ' ' || c == '\t' || c == '\'' || c == '"' || c == '`' || c == '%' { bare = false; }
+        if c == '\'' { single = true; }
+        if c == '"' { double = true; }
+        if c < 32 || c == 127 { return; }
+    }
+    if name.len == 0 || line <= 0 || line >= 2147483648 || name[name.len - 1] == '\\' || (single && double) { return; }
+    if bare { format(ctx.asm_text, "%line ", line, "+0 ", name, "\n"); }
+    else if !single { format(ctx.asm_text, "%line ", line, "+0 '", name, "'\n"); }
+    else { format(ctx.asm_text, "%line ", line, "+0 \"", name, "\"\n"); }
     now.asm_pos_written = pos;
 }
 // The position of a value about to be selected, where it has one.

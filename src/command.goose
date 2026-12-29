@@ -10,7 +10,7 @@ fn run_commands() {
     var argument_storage: u8[>..] = [];
     let arguments = args(argument_storage);
     if arguments.len == 2 && arguments[1] == "--help" {
-        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines]]] input.goose");
+        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose");
         return;
     }
     if arguments.len == 2 && arguments[1].len > 0 && arguments[1][0] != '-' {
@@ -33,7 +33,9 @@ fn run_commands() {
     // does not take stays in C, on stderr. --lines: nasm's `%line N+0 file`
     // before each run of instructions from Goose line N (goose-asm's -g line
     // tables then point at the Goose source); off by default, since Graken's
-    // NASM reader does not take %line yet.
+    // NASM reader does not take %line yet. --line-prefix=OLD=NEW: a %line's
+    // file that starts with OLD starts with NEW instead (the path as given
+    // otherwise, so that files kept elsewhere carry no local path).
     if arguments.len >= 7 && arguments[1] == "-o" && arguments[3] == "-s" {
         var ok = true;
         for k in 5..(arguments.len - 1) {
@@ -41,6 +43,13 @@ fn run_commands() {
             else if arguments[k] == "--leaves" { now.asm_leaves = true; }
             else if arguments[k] == "--why" { now.flow_trace = true; }
             else if arguments[k] == "--lines" { now.asm_lines = true; }
+            else if arguments[k].len > 14 && arguments[k][..14] == "--line-prefix=" {
+                // OLD=NEW: the first = after OLD splits them.
+                let map = arguments[k][14..];
+                var eq = 0;
+                while eq < map.len && map[eq] != '=' { eq++; }
+                if eq == 0 || eq >= map.len { ok = false; } else { now.asm_line_old = save_text(map[..eq]); now.asm_line_new = save_text(map[(eq + 1)..]); }
+            }
             else { ok = false; }
         }
         if ok { compile_command(COMMAND_ASSEMBLE, arguments[arguments.len - 1], arguments[2], arguments[4]); return; }
@@ -52,6 +61,6 @@ fn run_commands() {
         if arguments[1] == "--tokens" { mode = COMMAND_TOKENS; }
         if mode >= 0 { compile_command(mode, arguments[2], "", ""); return; }
     }
-    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines]]] input.goose\n");
+    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose\n");
     exit(2);
 }
