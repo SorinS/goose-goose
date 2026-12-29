@@ -395,6 +395,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         if tag == N_SLICE { v.ty = slice_type(element, a.readonly); v.place = MaybeSymbol {}; }
     } else if tag == N_ARRAY || tag == N_FILL || tag == N_LIMITED { v = check_array(n, scope, expected); }
     else if tag == N_CONSTRUCT { v = check_construct(n, scope); }
+    else if tag == N_CALL && x.flags & CALL_TYPED_DEFAULT != 0 { v.ty = the_type(x.ty); }
     else if tag == N_CALL { v = check_call(n, scope); }
     else if tag == N_BLOCK { v = check_block(n, scope, expected); }
     else if tag == N_IF {
@@ -498,8 +499,8 @@ recursive fn check_array(n: NodeId, scope: ScopeId, expected: MaybeType) -> Valu
     if ty.past == 0 { error_at(x.token, "invalid array element type"); }
     return Value { ty: the_type(ty), held: root };
 }
-recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
-    if ctx.nodes[n].flags & CONSTRUCT_REST != 0 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: a struct literal's `..`"); }
+// The struct type a literal names.
+recursive fn construct_type(n: NodeId, scope: ScopeId) -> TypeId {
     let name = the_node(ctx.nodes[n].a);
     if ctx.nodes[name].tag != N_NAME { error_at(ctx.nodes[name].token, "not supported by goose-goose yet: variant constructors"); }
     if lookup(name, scope, 1).past == 0 { error_at(ctx.nodes[name].token, "unknown constructor"); }
@@ -508,6 +509,76 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
     ctx.nodes[type_name].first = ctx.nodes[name].first;
     let ty = resolve_type(type_name, scope);
     if ctx.types[ty].kind != T_STRUCT { error_at(ctx.nodes[n].token, "constructor needs a struct type"); }
+    return ty;
+}
+// A token the checker makes, at another's place: a literal's spelling and
+// value.
+fn synthetic_token(kind: i64, text: const u8[:], at: TokenId, integer: u64) -> TokenId {
+    let t = ctx.tokens[at];
+    ctx.tokens.push(Token { kind: kind, text: text, file: t.file, offset: t.offset, line: t.line, column: t.column, integer: integer });
+    return (ctx.tokens.len - 1) as TokenId;
+}
+// Whether a type declares a field default anywhere in it, which
+// default<T>() and a literal's `..` apply (spec 4.2).
+recursive fn declares_defaults(ty: TypeId) -> bool {
+    let t = ctx.types[ty];
+    if t.kind == T_ARRAY && t.flags == 0 { return declares_defaults(the_type(t.element)); }
+    if t.kind != T_STRUCT { return false; }
+    var f = t.first.past;
+    while f > 0 { if ctx.fielddefs[f - 1].initializer.past > 0 || declares_defaults(ctx.fielddefs[f - 1].ty) { return true; } f = ctx.fielddefs[f - 1].next.past; }
+    return false;
+}
+// Whether a type has a default value: none holds a reference without a
+// declared default (spec 4.2).
+recursive fn has_default_value(ty: TypeId) -> bool {
+    let t = ctx.types[ty];
+    if t.kind == T_REFERENCE { return false; }
+    if t.kind == T_ARRAY && t.flags == 0 { return has_default_value(the_type(t.element)); }
+    if t.kind == T_STRUCT {
+        var f = t.first.past;
+        while f > 0 { if ctx.fielddefs[f - 1].initializer.past == 0 && !has_default_value(ctx.fielddefs[f - 1].ty) { return false; } f = ctx.fielddefs[f - 1].next.past; }
+    }
+    return true;
+}
+// The default value of a type (spec 4.2), as an expression of the forms the
+// rest of the compiler already knows: 0, 0.0 or false; a fill of a fixed
+// array; a struct literal of its fields' declared defaults and default
+// values (one of no fields written, `..`, of the type itself); the empty
+// array; a slice zeroed, as default<T>() zeroes. A reference has none, nor
+// an index (zero need not name an element of its array).
+recursive fn default_value_node(ty: TypeId, at: TokenId) -> NodeId {
+    let t = ctx.types[ty];
+    if t.kind == T_INTEGER {
+        if is_index(ty) { error_at(at, "cannot zero-fill an index type"); }
+        return node(N_INT, synthetic_token(TK_INT, "0", at, 0));
+    }
+    if t.kind == T_FLOAT { return node(N_FLOAT, synthetic_token(TK_FLOAT, "0.0", at, 0)); }
+    if t.kind == T_BOOL { return node(N_BOOL, synthetic_token(TK_NAME, "false", at, 0)); }
+    if t.kind == T_STRUCT {
+        let n = node(N_CONSTRUCT, at);
+        ctx.nodes[n].flags = CONSTRUCT_REST | CONSTRUCT_TYPED; ctx.nodes[n].ty = some_type(ty);
+        return n;
+    }
+    if t.kind == T_ARRAY && t.flags == 0 {
+        let n = node(N_FILL, at);
+        ctx.nodes[n].a = some_node(default_value_node(the_type(t.element), at));
+        ctx.nodes[n].b = some_node(node(N_INT, synthetic_token(TK_INT, "0", at, t.count as u64)));
+        return n;
+    }
+    if t.kind == T_ARRAY && t.flags >= 3 { return node(N_ARRAY, at); }
+    if t.kind == T_SLICE {
+        let n = node(N_CALL, at);
+        ctx.nodes[n].a = some_node(node(N_NAME, at));
+        ctx.nodes[n].builtin = 27; ctx.nodes[n].flags = CALL_TYPED_DEFAULT; ctx.nodes[n].ty = some_type(ty);
+        return n;
+    }
+    if t.kind == T_REFERENCE { error_at(at, "a reference has no default value"); }
+    error_at(at, "not supported by goose-goose yet: the default value of this type");
+    return node(N_INT, at);
+}
+recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
+    let rest = ctx.nodes[n].flags & CONSTRUCT_REST != 0;
+    let ty = if ctx.nodes[n].flags & CONSTRUCT_TYPED != 0 { the_type(ctx.nodes[n].ty) } else { construct_type(n, scope) };
     var f = ctx.types[ty].first.past; var e = ctx.nodes[n].first.past;
     ctx.nodes[n].first = MaybeEdge {}; ctx.nodes[n].last = MaybeEdge {};
     var root = MaybeSymbol {};
@@ -520,9 +591,14 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
         }
         var init_scope = scope;
         if init.past == 0 {
-            if field.initializer.past == 0 { error_at(ctx.nodes[n].token, str("missing field '", ctx.tokens[field.token].text, "'")); }
-            init = clone_part(field.initializer);
-            init_scope = ctx.types[ty].scope;
+            if field.initializer.past > 0 {
+                init = clone_part(field.initializer);
+                init_scope = ctx.types[ty].scope;
+            } else if rest {
+                // `..`: the field's type's default value (spec 4.2).
+                if !has_default_value(field.ty) { error_at(ctx.nodes[n].token, str("field '", ctx.tokens[field.token].text, "' has no default value: its type holds a reference")); }
+                init = some_node(default_value_node(field.ty, field.token));
+            } else { error_at(ctx.nodes[n].token, str("missing field '", ctx.tokens[field.token].text, "'")); }
         }
         let added = node(N_INIT, field.token); ctx.nodes[added].a = init; ctx.nodes[added].field.past = f; child(n, added);
         let value = the_node(init);
@@ -778,6 +854,15 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
             let t = first_child(callee); if t.past == 0 { error_at(token, "default requires a type argument"); }
             let ty = resolve_type(the_node(t), scope);
             if contains_index(ty) { error_at(token, "cannot zero-fill an index type"); }
+            if !has_default_value(ty) { error_at(token, "this type has no default value: it holds a reference without a declared default"); }
+            // The value a T has before anything is written to it, its
+            // declared field defaults applied (spec 4.2): zeroes where it
+            // declares none.
+            if declares_defaults(ty) {
+                let d = default_value_node(ty, token);
+                ctx.nodes[n] = ctx.nodes[d];
+                return check_expression(n, scope, some_type(ty));
+            }
             ctx.nodes[n].builtin = 27; return Value { ty: ty };
         }
         if child_count(n) != 1 { error_at(token, "builtin takes one argument"); }
