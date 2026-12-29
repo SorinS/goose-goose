@@ -414,6 +414,14 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
     if void && !statement { flow_fail(); return MaybeValue {}; }
     let straight = inline_straight(id);
     now.flow_new = true;
+    // A parameter or result of 8 or 16 bits (the eligibility rule's).
+    if ir_bits(rt) == 8 || ir_bits(rt) == 16 { now.flow_narrow_inline = true; }
+    var q = ctx.nodes[spec.parameters].first.past;
+    while q > 0 {
+        let b = ir_bits(symbol_type(the_symbol(ctx.nodes[ctx.edges[q - 1].value].symbol)));
+        if b == 8 || b == 16 { now.flow_narrow_inline = true; }
+        q = ctx.edges[q - 1].next.past;
+    }
     let mark = ctx.flow_carries.len;
     var e = x.first.past; var p = ctx.nodes[spec.parameters].first.past;
     while e > 0 && p > 0 {

@@ -1814,7 +1814,7 @@ fn flow_function(id: SpecId) -> bool {
     ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0); ctx.flow_call_slots.resize(0);
     now.flow_base_var = -1; now.flow_calls = 0; now.flow_divides = false; now.flow_helpers = 0; now.flow_max_args = 0;
     now.flow_fields = ctx.flow_fields.len; ctx.flow_struct_values.resize(0);
-    now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false; now.flow_rodata = false; now.flow_unrolled = false;
+    now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false; now.flow_rodata = false; now.flow_unrolled = false; now.flow_narrow_inline = false;
     now.flow_result_struct = MaybeType {}; now.flow_result_hidden = -1;
     now.flow_spec = some_spec(id); ctx.flow_inlines.resize(0); now.flow_area = 0; now.flow_depth = 0; now.flow_new = false;
     now.flow_result_bits = flow_bits(result); now.flow_result_signed = flow_signed(result); now.flow_result_boolean = flow_boolean(result);

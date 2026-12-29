@@ -3300,6 +3300,14 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // for_const 1.26, tests/b5's copy_sum 1.16 and dot4 1.12) and none
     // faster.
     if !now.flow_all && now.flow_unrolled { flow_why_rule("eligibility: an unrolled loop"); now.flow_mode = false; return false; }
+    // And one that inlines a callee with an 8- or 16-bit parameter or result
+    // (inline.goose's flow_inline): the C compilers fold the conversions at
+    // the call into the callee's arithmetic. Of the twelve such functions of
+    // the tests, the first final runs timed five slower than clang's or
+    // GCC's code (calls' nested_args 1.20 and 1.17, call_ten 1.08 and 1.06,
+    // call_six 1.08 against GCC, narrow_results 1.17 against GCC, inline's
+    // order 1.10 against clang) and none faster than both.
+    if !now.flow_all && now.flow_narrow_inline { flow_why_rule("eligibility: an inlined callee of 8- or 16-bit parameters or result"); now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.
