@@ -199,5 +199,15 @@ struct Progress {
     asm_eliminable: bool = false,
     asm_inplace: i64 = 0,
     asm_tested: i64 = -1,
+    uop_memory_rex: bool = false,
+    uop_offset: i64 = 0,
+    uop_fuses: bool = false,
+    uop_ways: i64 = 0,
+    uop_window0: i64 = -1,
+    uop_used0: i64 = 0,
+    uop_room0: i64 = 0,
+    uop_window16: i64 = -1,
+    uop_used16: i64 = 0,
+    uop_room16: i64 = 0,
 }
 var now = Progress {};

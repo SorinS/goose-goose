@@ -78,9 +78,223 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     if mnemonic[0] == 'j' && mnemonic != "jmp" { now.flow_branches++; }
     if mnemonic.len > 4 && mnemonic[..4] == "cmov" { now.flow_cmovs++; }
+    uop_cache_count(save_text(mnemonic), save_text(operands));
     if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
+}
+
+// ---- The µop cache ----------------------------------------------------------
+//
+// Intel's cores from Sandy Bridge to Coffee Lake (the i7-8700 the gate runs
+// on) keep decoded instructions in a µop cache of ways of 6 µops, each way
+// holding instructions that start in one 32-byte window of code, an
+// instruction's µops in one way, a call, jmp or ret the last of its way;
+// a window takes at most three ways, and code that needs more is decoded
+// again by the legacy decoders on every pass. counts' types and rcx_masked
+// needed four ways in their first window, and timed 11% to 15% slower than
+// GCC's code; the same instructions with one `and` encoded 3 bytes longer,
+// or the function 16 bytes further on, timed 11% and 5% faster than it.
+// Each instruction is measured as nasm assembles it (jumps short) and its
+// µops counted as Skylake's: 3 for a shift by cl, 2 for a rotate by cl or
+// by 1, for cmova, cmovbe, seta and setbe, for mul, for call and for a mov
+// of a 64-bit immediate (two slots), 4 taken in the cache for div, and a
+// jcc after cmp, test, add, sub or and none (fused); 1 for the others. The
+// count runs from the function's start at offset 0 of a window and at 16:
+// an object's .text is 16-byte aligned, and either can be where it lands.
+
+// The register an operand names, 0 to 15, or -1.
+fn register_number(t: const u8[:]) -> i64 {
+    if t.len < 2 { return -1; }
+    if t[0] == 'r' && digit(t[1]) {
+        var n = 0; var k = 1;
+        while k < t.len && digit(t[k]) { n = n * 10 + (t[k] - '0'); k++; }
+        if k == t.len || (k + 1 == t.len && (t[k] == 'd' || t[k] == 'w' || t[k] == 'b')) { return n; }
+        return -1;
+    }
+    let names = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
+    let low = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
+    for r in 8 {
+        if t == names[r] || t == low[r] { return r; }
+        if t.len == 3 && (t[0] == 'r' || t[0] == 'e') && t[1..] == names[r] { return r; }
+    }
+    return -1;
+}
+// The width in bits of a register register_number found.
+fn register_width(t: const u8[:]) -> i64 {
+    let c = t[t.len - 1];
+    if t[0] == 'r' && digit(t[1]) { return if c == 'd' { 32 } else if c == 'w' { 16 } else if c == 'b' { 8 } else { 64 }; }
+    if t.len == 3 && t[0] == 'r' { return 64; }
+    if t.len == 3 && t[0] == 'e' { return 32; }
+    if c == 'l' { return 8; }
+    return 16;
+}
+// Whether naming it takes a REX prefix: r8 to r15, and spl, bpl, sil, dil.
+fn register_rex(t: const u8[:]) -> bool {
+    let r = register_number(t);
+    return r >= 8 || (r >= 4 && register_width(t) == 8);
+}
+fn is_number(t: const u8[:]) -> bool { return t.len > 0 && (digit(t[0]) || (t.len > 1 && t[0] == '-' && digit(t[1]))); }
+fn number_value(t: const u8[:]) -> u64 {
+    var v = 0 as u64;
+    var k = if t[0] == '-' { 1 } else { 0 };
+    while k < t.len && digit(t[k]) { v = v * 10 + (t[k] - '0'); k++; }
+    return if t[0] == '-' { ~v + 1 } else { v };
+}
+// Whether an immediate fits a sign-extended byte at the operation's width.
+fn byte_immediate(v: u64, width: i64) -> bool {
+    let s = wrapped(v, width, true) as! i64;
+    return s >= -128 && s <= 127;
+}
+fn is_memory(t: const u8[:]) -> bool { return t.len > 0 && t[t.len - 1] == ']'; }
+// A memory operand's size word, in bits; 0 for none.
+fn memory_size(t: const u8[:]) -> i64 {
+    if t.len > 5 && t[..5] == "byte " { return 8; }
+    if t.len > 5 && t[..5] == "word " { return 16; }
+    if t.len > 6 && t[..6] == "dword " { return 32; }
+    if t.len > 6 && t[..6] == "qword " { return 64; }
+    return 0;
+}
+// A memory operand's bytes after the opcode: ModRM, a SIB byte where there
+// is an index or the base is rsp (4) or r12, and the displacement, of
+// none, 1 or 4 bytes (4 where there is no base, and 1 for rbp (5) or r13
+// with none);
+// and in now.uop_memory_rex whether its registers take a REX prefix.
+fn memory_bytes(t: const u8[:]) -> i64 {
+    var k = 0;
+    while t[k] != '[' { k++; }
+    k++;
+    var base = -1; var index = -1; var disp = 0; var negative = false;
+    while k < t.len && t[k] != ']' {
+        if t[k] == '+' || t[k] == '-' { negative = t[k] == '-'; k++; continue; }
+        var e = k;
+        while e < t.len && t[e] != '+' && t[e] != '-' && t[e] != ']' { e++; }
+        let term = t[k..e];
+        var star = 0;
+        while star < term.len && term[star] != '*' { star++; }
+        if star < term.len { index = register_number(term[..star]); }
+        else if digit(term[0]) { disp += if negative { 0 - (number_value(term) as! i64) } else { number_value(term) as! i64 }; }
+        else if base < 0 { base = register_number(term); }
+        else { index = register_number(term); }
+        k = e;
+    }
+    now.uop_memory_rex = base >= 8 || index >= 8;
+    var n = 1;
+    if index >= 0 || base == 4 || base == R12 { n++; }
+    if base < 0 { return n + 4; }
+    if disp == 0 && base != 5 && base != R13 { return n; }
+    return n + (if disp >= -128 && disp <= 127 { 1 } else { 4 });
+}
+// An instruction's length as nasm assembles it, of the forms the backend
+// writes; a jump short.
+fn instruction_bytes(mnemonic: const u8[:], operands: const u8[:]) -> i64 {
+    if mnemonic == "ret" { return 1; }
+    if mnemonic == "call" { return 5; }
+    if mnemonic[0] == 'j' { return 2; }
+    var a = operands; var b = operands[..0]; var c = operands[..0];
+    var k = 0;
+    while k < a.len && a[k] != ',' { k++; }
+    if k < a.len {
+        b = a[k + 2..]; a = a[..k];
+        k = 0;
+        while k < b.len && b[k] != ',' { k++; }
+        if k < b.len { c = b[k + 2..]; b = b[..k]; }
+    }
+    if mnemonic == "push" || mnemonic == "pop" { return if register_number(a) >= 8 { 2 } else { 1 }; }
+    var width = 0;
+    if register_number(a) >= 0 { width = register_width(a); }
+    else if register_number(b) >= 0 { width = register_width(b); }
+    else if is_memory(a) { width = memory_size(a); }
+    now.uop_memory_rex = false;
+    var tail = 1;
+    if is_memory(a) { tail = memory_bytes(a); }
+    else if is_memory(b) { tail = memory_bytes(b); }
+    let regs_rex = register_rex(a) || register_rex(b) || now.uop_memory_rex;
+    let wide = width == 64;
+    let rex = if regs_rex || wide { 1 } else { 0 };
+    let p66 = if width == 16 && mnemonic != "movzx" && mnemonic != "movsx" { 1 } else { 0 };
+    if mnemonic == "movzx" || mnemonic == "movsx" { return (if regs_rex || register_width(a) == 64 { 1 } else { 0 }) + 2 + tail; }
+    if mnemonic == "movsxd" { return 1 + 1 + tail; }
+    if mnemonic == "lea" { return rex + 1 + tail; }
+    if mnemonic == "mov" {
+        if is_number(b) && !is_memory(a) {
+            if width == 64 {
+                let s = number_value(b) as! i64;
+                if s >= -2147483648 && s <= 2147483647 { return 1 + 1 + 1 + 4; }
+                return 1 + 1 + 8;
+            }
+            if width == 8 { return (if regs_rex { 1 } else { 0 }) + 2; }
+            return (if regs_rex { 1 } else { 0 }) + 1 + 4;
+        }
+        if is_number(b) {
+            let size = memory_size(a);
+            return (if size == 16 { 1 } else { 0 }) + (if size == 64 || regs_rex { 1 } else { 0 }) + 1 + tail + (if size == 8 { 1 } else if size == 16 { 2 } else { 4 });
+        }
+        return p66 + rex + 1 + tail;
+    }
+    let alu = mnemonic == "add" || mnemonic == "or" || mnemonic == "adc" || mnemonic == "sbb" || mnemonic == "and" || mnemonic == "sub" || mnemonic == "xor" || mnemonic == "cmp";
+    if alu || mnemonic == "test" {
+        if !is_number(b) { return p66 + rex + 1 + tail; }
+        let accumulator = register_number(a) == RAX && !is_memory(a);
+        let word = if width == 16 { 2 } else { 4 };
+        if width == 8 { return if accumulator { 2 } else { rex + 1 + tail + 1 }; }
+        if mnemonic == "test" { return if accumulator { p66 + rex + 1 + word } else { p66 + rex + 1 + tail + word }; }
+        if byte_immediate(number_value(b), width) { return p66 + rex + 1 + tail + 1; }
+        return if accumulator { p66 + rex + 1 + word } else { p66 + rex + 1 + tail + word };
+    }
+    if mnemonic == "imul" {
+        if c.len > 0 { return rex + 1 + tail + (if byte_immediate(number_value(c), width) { 1 } else { 4 }); }
+        return rex + 2 + tail;
+    }
+    if mnemonic == "shl" || mnemonic == "shr" || mnemonic == "sar" || mnemonic == "rol" || mnemonic == "ror" {
+        return p66 + rex + 1 + tail + (if b == "cl" || b == "1" { 0 } else { 1 });
+    }
+    if (mnemonic.len > 3 && mnemonic[..3] == "set") { return (if regs_rex { 1 } else { 0 }) + 2 + tail; }
+    if (mnemonic.len > 4 && mnemonic[..4] == "cmov") { return rex + 2 + tail; }
+    return p66 + rex + 1 + tail;
+}
+// Its µops as the cache holds them, as above.
+fn instruction_uops(mnemonic: const u8[:], operands: const u8[:], bytes: i64) -> i64 {
+    let by_cl = operands.len > 4 && operands[operands.len - 4..] == ", cl";
+    let by_one = operands.len > 3 && operands[operands.len - 3..] == ", 1";
+    if (mnemonic == "shl" || mnemonic == "shr" || mnemonic == "sar") && by_cl { return 3; }
+    if (mnemonic == "rol" || mnemonic == "ror") && (by_cl || by_one) { return 2; }
+    if mnemonic == "cmova" || mnemonic == "cmovbe" || mnemonic == "cmovnbe" || mnemonic == "cmovna" || mnemonic == "seta" || mnemonic == "setbe" || mnemonic == "setnbe" || mnemonic == "setna" { return 2; }
+    if mnemonic == "div" || mnemonic == "idiv" { return 4; }
+    if mnemonic == "mul" || mnemonic == "call" { return 2; }
+    if mnemonic == "mov" && bytes == 10 { return 2; }
+    if mnemonic[0] == 'j' && mnemonic != "jmp" && now.uop_fuses { return 0; }
+    return 1;
+}
+fn uop_cache_reset() {
+    now.uop_offset = 0; now.uop_fuses = false; now.uop_ways = 0;
+    now.uop_window0 = -1; now.uop_used0 = 0; now.uop_room0 = 0;
+    now.uop_window16 = -1; now.uop_used16 = 0; now.uop_room16 = 0;
+}
+// Counts an instruction into the ways of its window, from each start; the
+// most any window needs is now.uop_ways. x86 saves the text first, so that
+// what measures it is one specialization, not one for each of x86's.
+fn uop_cache_count(mnemonic: const u8[:], operands: const u8[:]) {
+    let bytes = instruction_bytes(mnemonic, operands);
+    let u = instruction_uops(mnemonic, operands, bytes);
+    let ends = mnemonic == "jmp" || mnemonic == "ret" || mnemonic == "call";
+    for s in 2 {
+        let window = (now.uop_offset + 16 * s) / 32;
+        var current = if s == 0 { now.uop_window0 } else { now.uop_window16 };
+        var used = if s == 0 { now.uop_used0 } else { now.uop_used16 };
+        var room = if s == 0 { now.uop_room0 } else { now.uop_room16 };
+        if window != current { current = window; used = 0; room = 0; }
+        if u > 0 {
+            if u > room { used++; room = 6; }
+            room -= u;
+            if ends { room = 0; }
+        }
+        if used > now.uop_ways { now.uop_ways = used; }
+        if s == 0 { now.uop_window0 = current; now.uop_used0 = used; now.uop_room0 = room; }
+        else { now.uop_window16 = current; now.uop_used16 = used; now.uop_room16 = room; }
+    }
+    now.uop_offset += bytes;
+    now.uop_fuses = mnemonic == "cmp" || mnemonic == "test" || mnemonic == "add" || mnemonic == "sub" || mnemonic == "and";
 }
 fn type_name(bits: i64, signed: bool) -> const u8[:] { return save_text(str(if signed { "i" } else { "u" }, bits)); }
 
@@ -697,6 +911,7 @@ fn select_convert(i: i64) {
 fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_failed = false; now.asm_cl = false;
     now.asm_cl_value = -1; now.asm_cl_mask = 0;
+    uop_cache_reset();
     while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     // Back from the return: which values are read, the last instruction
@@ -798,9 +1013,9 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     // cl, is a count cl already holds; it stays there, and moves to a free
     // register only where cl is about to change and something reads it
     // later as a value (vacate_rcx). Moved at once, the copy was dead where
-    // the fourth is only a count (arrives, rcx_negated, types: 7.6% and 12.5%
-    // slower than clang's code), and took the register the result could be
-    // computed in.
+    // the fourth is only a count (arrives and rcx_negated, 7.6% and 12.5%
+    // slower than clang's code with it), and took the register the result
+    // could be computed in.
     i = first;
     while i < first + parameters {
         let x = ctx.ir_values[i];
@@ -888,8 +1103,10 @@ fn assemble_program(directory: const u8[:]) {
         // those alike (the constant loaded first, unless that does not fit).
         // Each on the function simplified twice: chains combined as before,
         // and with a leaf combined first with a term that does not read it
-        // (soonest_apart), kept only where it is shorter.
-        var best = -1; var fewest = 0; var least_inplace = 0;
+        // (soonest_apart), kept only where it is shorter. Before all that,
+        // code that fits the µop cache wins over code that does not, at
+        // either offset of its start (uop_cache_count).
+        var best = -1; var fewest = 0; var least_inplace = 0; var best_cached = false;
         var simplified = 0 as ValueId; var simple_first = 0;
         for apart in 2 {
             now.opt_apart = apart == 1;
@@ -901,7 +1118,9 @@ fn assemble_program(directory: const u8[:]) {
                 now.asm_eliminable = strategy >= 36;
                 let fits = assemble_function(id, now.opt_first, ret);
                 now.asm_dry = false;
-                if fits && (best < 0 || now.asm_count < fewest || (now.asm_count == fewest && now.asm_inplace < least_inplace)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; simplified = s; simple_first = sf; }
+                let cached = now.uop_ways <= 3;
+                let shorter = now.asm_count < fewest || (now.asm_count == fewest && now.asm_inplace < least_inplace);
+                if fits && (best < 0 || (cached && !best_cached) || (cached == best_cached && shorter)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; simplified = s; simple_first = sf; best_cached = cached; }
             }
         }
         now.opt_apart = false;
