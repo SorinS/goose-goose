@@ -28,11 +28,13 @@
 //     for the C, and on Linux the assembly objects' .text realigned to 64 by
 //     objcopy (a copy for timing; the bytes are the same). Only the code then
 //     differs. The whole programs are built as they would be, -O2 alone.
-//   - Instructions a call: the .asm file's lines, and the C version's
-//     instructions up to its ret, from objdump of its object. Both are
-//     straight-line code, so these are what a call executes. (perf stat's
-//     counters need perf_event_paranoid <= 2, or root, where they are not
-//     available.)
+//   - Instructions: the .asm file's instruction lines (labels left out),
+//     and the C version's instructions from objdump of its object, up to
+//     the next symbol, the padding after its last ret or jmp left out. For
+//     straight-line code these are what a call executes; for a function
+//     with branches or loops they are its size, not what a call executes.
+//     (perf stat's counters need perf_event_paranoid <= 2, or root, where
+//     they are not available.)
 //   - The gate. A function fails if its assembly is slower than its C by
 //     more than the noise threshold in either mode. Each failure is timed
 //     again with -recheck times the runs, and only failures that stay count.
@@ -236,6 +238,7 @@ type signature struct {
 	id     string
 	result string
 	params []string // the last is the stack base, which nothing reads
+	goose  []string // the parameters' Goose types, from the .asm file's header
 }
 
 var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
@@ -287,7 +290,29 @@ func gooseName(asmFile string) string {
 	return "?"
 }
 
-// The instructions of an .asm file (all after the label but comments).
+// The parameters' Goose types an .asm file's header names: `; goose-goose:
+// name(u8, bool) -> u32, ...`.
+func gooseParams(asmFile string) []string {
+	data, err := os.ReadFile(asmFile)
+	if err != nil {
+		return nil
+	}
+	line := strings.SplitN(string(data), "\n", 2)[0]
+	open, close := strings.IndexByte(line, '('), strings.IndexByte(line, ')')
+	if open < 0 || close < open {
+		return nil
+	}
+	var out []string
+	for _, t := range strings.Split(line[open+1:close], ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// The instructions of an .asm file (all after the label but comments and
+// local labels).
 func asmInstructions(asmFile string) (int, string) {
 	data, err := os.ReadFile(asmFile)
 	if err != nil {
@@ -315,8 +340,9 @@ func asmInstructions(asmFile string) (int, string) {
 	return n, strings.Join(body, "\n")
 }
 
-// Each C version's instructions up to its first ret, from objdump, in Intel
-// syntax as the .asm files are.
+// Each C version's instructions, from objdump, in Intel syntax as the .asm
+// files are: all of them up to the next symbol, but the padding (nops,
+// int3) after the last ret or unconditional jmp.
 func cInstructions(object string) (map[string]int, map[string]string, error) {
 	r, err := run("", "objdump", "-d", "--no-show-raw-insn", "-M", "intel", object)
 	if err != nil {
@@ -328,17 +354,32 @@ func cInstructions(object string) (map[string]int, map[string]string, error) {
 	counts, text := map[string]int{}, map[string]string{}
 	symbol := regexp.MustCompile(`^[0-9a-f]+ <_?c_gg_function_([0-9]+)>:$`)
 	insn := regexp.MustCompile(`^\s+[0-9a-f]+:\s+(.*)$`)
-	current, done := "", false
+	current := ""
 	var body []string
 	flush := func() {
-		if current != "" {
-			text[current] = strings.Join(body, "\n")
+		if current == "" {
+			return
 		}
+		// The padding after the last ret or jmp is not the function's.
+		end := len(body)
+		for end > 0 {
+			ins := strings.TrimSpace(body[end-1])
+			if strings.HasPrefix(ins, "ret") || strings.HasPrefix(ins, "jmp") {
+				break
+			}
+			if !strings.HasPrefix(ins, "nop") && !strings.HasPrefix(ins, "int3") && !strings.HasPrefix(ins, "data16") && !strings.HasPrefix(ins, "xchg ax,ax") && !strings.HasPrefix(ins, "cs nop") {
+				break
+			}
+			end--
+		}
+		body = body[:end]
+		counts[current] = len(body)
+		text[current] = strings.Join(body, "\n")
 	}
 	for _, line := range strings.Split(string(r.stdout), "\n") {
 		if m := symbol.FindStringSubmatch(line); m != nil {
 			flush()
-			current, done, body = m[1], false, nil
+			current, body = m[1], nil
 			continue
 		}
 		if strings.HasSuffix(line, ">:") {
@@ -346,16 +387,11 @@ func cInstructions(object string) (map[string]int, map[string]string, error) {
 			current = ""
 			continue
 		}
-		if current == "" || done {
+		if current == "" {
 			continue
 		}
 		if m := insn.FindStringSubmatch(line); m != nil {
-			ins := strings.Join(strings.Fields(m[1]), " ")
-			counts[current]++
-			body = append(body, "\t"+ins)
-			if strings.HasPrefix(ins, "ret") {
-				done = true
-			}
+			body = append(body, "\t"+strings.Join(strings.Fields(m[1]), " "))
 		}
 	}
 	flush()
@@ -398,11 +434,16 @@ static void warm(uint64_t ns) { uint64_t end = now() + ns, x = 1; while (now() <
 		fmt.Fprintf(&b, "static fp_%s volatile fps_%s[3] = {gg_function_%s, c_gg_function_%s, d_gg_function_%s};\n", id, id, id, id, id)
 		var thrArgs, latArgs []string
 		for k := 0; k < n; k++ {
-			thrArgs = append(thrArgs, fmt.Sprintf("(%s)R[%d][j]", sig.params[k], k))
+			// A boolean argument is 0 or 1, as a Goose caller passes it.
+			mask := ""
+			if k < len(sig.goose) && sig.goose[k] == "bool" {
+				mask = " & 1"
+			}
+			thrArgs = append(thrArgs, fmt.Sprintf("(%s)(R[%d][j]%s)", sig.params[k], k, mask))
 			if k == 0 {
-				latArgs = append(latArgs, fmt.Sprintf("(%s)(R[0][j] ^ x)", sig.params[k]))
+				latArgs = append(latArgs, fmt.Sprintf("(%s)((R[0][j] ^ x)%s)", sig.params[k], mask))
 			} else {
-				latArgs = append(latArgs, fmt.Sprintf("(%s)R[%d][j]", sig.params[k], k))
+				latArgs = append(latArgs, fmt.Sprintf("(%s)(R[%d][j]%s)", sig.params[k], k, mask))
 			}
 		}
 		thrArgs = append(thrArgs, "0")
@@ -547,6 +588,9 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	sigs, err := externs(hFile)
 	if err != nil {
 		return nil, err
+	}
+	for k := range sigs {
+		sigs[k].goose = gooseParams(filepath.Join(sDir, "gg_function_"+sigs[k].id+".asm"))
 	}
 	if len(sigs) != len(files) {
 		return nil, fmt.Errorf("%s: h.c declares %d functions extern, and there are %d .asm files", name, len(sigs), len(files))
