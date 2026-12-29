@@ -9,6 +9,7 @@ root struct Compiler {
     edges: Edge[>..] = [],
     declarations: NodeId[>..] = [],
     imports: Import[>..] = [],
+    packages: Package[>..] = [],
     types: Type[>..] = [],
     type_edges: TypeEdge[>..] = [],
     fielddefs: Field[>..] = [],

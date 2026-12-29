@@ -501,6 +501,11 @@ fn parse(file: SourceId) {
             let n = node(N_IMPORT, behind());
             if take(".") { ctx.nodes[n].flags = 1; }
             loop { child(n, node(N_NAME, identifier())); if !take(".") { break; } }
+            // `import name from "source";` declares a package (one name).
+            if ctx.nodes[n].flags == 0 && child_count(n) == 1 && at("from") && ctx.tokens[(now.cursor + 1) as TokenId].kind == TK_STRING {
+                now.cursor++;
+                ctx.nodes[n].flags = IMPORT_SOURCED; ctx.nodes[n].foreign_name = some_token(here()); now.cursor++;
+            }
             expect(";"); ctx.declarations.push(n); continue;
         }
         had_declaration = true;

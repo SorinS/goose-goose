@@ -7,7 +7,14 @@ struct Source {
     first: TokenEnd = 0 as TokenEnd,
     limit: TokenEnd = 0 as TokenEnd,
     visited: bool = false,
+    // The package the file belongs to, in ctx.packages: 0 is the program's
+    // own, 1 the standard library, and the others those the root declares.
+    package: i64 = 0,
 }
+// A package: its name, the directory its modules are under (with a
+// trailing separator, or empty for the current directory), and for one the
+// root declares, the source it gave.
+struct Package { name: const u8[:], root: const u8[:], source: const u8[:] = "" }
 
 struct Import { from: SourceId, to: SourceId }
 
@@ -79,6 +86,10 @@ const N_TYPE_INDEX = 54;
 
 // Flags of a struct declaration's node; 1 is a name written with `::`.
 const NODE_ROOT = 2;
+// Flags of an import's node: 1 is relative to the importing file, and this
+// one declares a package, `import name from "source";` (its foreign_name
+// is the source's token).
+const IMPORT_SOURCED = 2;
 
 struct Node {
     tag: i64,

@@ -120,6 +120,8 @@ fn runtime_source() -> const u8[:] {
     static void gs_os_write_stderr(gg_slice s) { gg_write(stderr,s); }
     static void gs_os_flush_stdout(void) { fflush(stdout); }
     static int64_t gs_os_arg_count(void) { return gg_argc; }
+    /* Before gs_os_arg, which ends the runtime: difftest takes what follows it as the C's types. */
+    static uint8_t gs_os_getenv(gg_slice name,gg_reference out) { char*n=gg_cstring(name);const char*v=getenv(n);free(n);if(!v)return 0;gg_append(out,v,(int64_t)strlen(v),1);return 1; }
     static void gs_os_arg(int64_t i,gg_reference out) { if(i>=0 && i<gg_argc)gg_append(out,gg_argv[i],(int64_t)strlen(gg_argv[i]),1); }
     """;
 }

@@ -22,11 +22,12 @@
 //     no thread pool), `runtime-debug` (with GS_DEBUG=1), `all-levels`
 //     (also at -O1), `dump-runtime` (the parser's dump), `no-jit` (TinyCC).
 //     `warning:` lists goose's warnings, which goose-goose does not give.
-//   - checked with `stage1 --check`, run in an empty directory: goose-goose
-//     looks for the standard library in ./stdlib, so no program finds it,
-//     wherever the test folder is. A program it rejects counts as `reject`,
-//     by the first line of the message, without the file and position; a
-//     check that runs out of time counts as a reject too, and is listed.
+//   - checked with `stage1 --check`, run in an empty directory and without
+//     GOOSE_STDLIB: goose-goose looks for the standard library there, else
+//     in ./stdlib, so no program finds it, wherever the test folder is. A
+//     program it rejects counts as `reject`, by the first line of the
+//     message, without the file and position; a check that runs out of
+//     time counts as a reject too, and is listed.
 //   - built: `stage1 -o p.c`, then the C compiler (-O2, and -lm on Linux; on
 //     the default stack, as goose's runner builds its programs), and run in
 //     a directory of its own, since programs may write files, with a time
@@ -205,6 +206,7 @@ func run(dir string, name string, args ...string) (result, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	cmd.Env = environment
 	cmd.WaitDelay = 2 * time.Second
 	out, errOut := &capped{limit: outputLimit}, &capped{limit: outputLimit}
 	cmd.Stdout, cmd.Stderr = out, errOut
@@ -223,6 +225,18 @@ func run(dir string, name string, args ...string) (result, error) {
 	}
 	return r, err
 }
+
+// The environment of every command: this one without GOOSE_STDLIB, so
+// that no program finds the standard library.
+var environment = func() []string {
+	var env []string
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(v, "GOOSE_STDLIB=") {
+			env = append(env, v)
+		}
+	}
+	return env
+}()
 
 // The command line that runs goose-goose. On Linux it gets the 64 MiB stack
 // the Makefile gives it there, by the soft limit; macOS has it from the link.
