@@ -175,12 +175,18 @@ fn generic_ahead() -> bool {
     var brackets = 0;
     while p < limit {
         let s = ctx.tokens[p].text;
+        // Only what a type argument list holds (hiss: is_generic_arg_tok and
+        // find_generic_call_gt): names, numbers for array lengths, and the
+        // punctuation of types; `>>` closes two lists, never one. So
+        // `n < 8 && (x >> k) != 0` is a comparison.
+        let kind = ctx.tokens[p].kind;
+        if kind == TK_STRING || !(kind == TK_NAME || kind == TK_INT || s == "<" || s == ">" || s == ">>" || s == "," || s == "::" || s == ":" || s == ".." || s == "." || s == "?" || s == "&" || s == "-" || s == "->" || s == "(" || s == ")" || s == "[" || s == "]") { return false; }
         if s == "[" { brackets++; }
         if s == "]" { brackets--; }
         if brackets == 0 {
             if s == "<" { depth++; }
             if s == ">" { depth--; }
-            if s == ">>" { depth -= 2; }
+            if s == ">>" { if depth < 2 { return false; } depth -= 2; }
         }
         if depth <= 0 {
             if p + 1 >= limit { return false; }
