@@ -161,9 +161,13 @@ struct Progress {
     flow_order: i64 = 0,
     flags_live: bool = false,
     flow_measure: bool = false,
-    flow_loops: bool = false,
+    flow_all: bool = false,
     flow_falls: bool = false,
     flags_from: i64 = -1,
     flags_code: const u8[:] = "",
+    flags_logic: i64 = -1,
+    flags_width: i64 = 0,
+    flags_key: const u8[:] = "",
+    flow_setcc: i64 = 0,
 }
 var now = Progress {};

@@ -70,7 +70,8 @@ fn argument_register(index: i64) -> i64 {
 fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     // What writes the flags forgets the comparison they held (flow mode's
     // reuse of a comparison by a second cmov, setcc or jcc).
-    if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; }
+    if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; }
+    if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
@@ -410,7 +411,7 @@ fn select_binary(i: i64) {
         let d = in_place(a, ra, i, width);
         let before = ctx.asm_bits[d];
         x86(mnemonic, str(x86_register(d, width), ", ", if logic { immediate(right, width) } else { arithmetic_immediate(right, width) }));
-        if logic { set_bits(d, logic_bits(x.op, before, value_bits(right.constant, width), width)); } else { wrote(d, width); }
+        if logic { set_bits(d, logic_bits(x.op, before, value_bits(right.constant, width), width)); note_logic(i, width); } else { wrote(d, width); }
         define(i, d); return;
     }
     let ra = operand_register(a, i, width); let rb = operand_register(b, i, width);
@@ -424,7 +425,7 @@ fn select_binary(i: i64) {
         d = in_place(a, ra, i, width);
         x86(mnemonic, str(x86_register(d, width), ", ", x86_register(rb, width)));
     }
-    if logic { set_bits(d, logic_bits(x.op, p, q, width)); } else { wrote(d, width); }
+    if logic { set_bits(d, logic_bits(x.op, p, q, width)); note_logic(i, width); } else { wrote(d, width); }
     define(i, d);
 }
 // A sum, where lea computes it better than add: into another register
@@ -919,6 +920,21 @@ fn value_register(v: ValueId, i: i64, width: i64) -> i64 { return operand_regist
 // is (as an argument arrives). A 16-bit constant that a byte does not hold
 // is compared from a register, since a 16-bit immediate stalls Intel's
 // decoders.
+// What a logic instruction leaves in the flags: and, or and xor of value v
+// set them as test of v with itself would (SF and ZF of the result, OF and
+// CF clear), at its width.
+fn note_logic(v: i64, width: i64) { now.flags_logic = v; now.flags_width = width; }
+// The comparison instruction, unless the flags already hold it: the same
+// values compared the same way at the same width (`key`), or a test of a
+// value with itself just after a logic instruction computed it at that
+// width (`tested`, the value, or -1). Then nothing is written, and the
+// caller's condition reads the flags.
+fn compare_instruction(mnemonic: const u8[:], operands: const u8[:], key: const u8[:], tested: i64, width: i64) {
+    if now.flags_key.len > 0 && now.flags_key == key { return; }
+    if tested >= 0 && now.flags_logic == tested && now.flags_width == width { now.flags_key = key; return; }
+    x86(mnemonic, operands);
+    now.flags_key = key;
+}
 fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
     var o = op; var p = a; var q = b;
     // (z & k) == 0 or != 0, the & fused here: test, at the type's width, or
@@ -932,11 +948,11 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
         if k.op == IR_CONST {
             let c = k.constant & width_mask(t.bits);
             let w = if t.bits == 64 { 64 } else if t.bits == 8 { 8 } else { 32 };
-            x86("test", str(x86_register(rz, w), ", ", if w == 64 { str(c as! i64) } else if w == 8 { str(wrapped(c, 8, true) as! i64) } else { str(c) }));
+            compare_instruction("test", str(x86_register(rz, w), ", ", if w == 64 { str(c as! i64) } else if w == 8 { str(wrapped(c, 8, true) as! i64) } else { str(c) }), save_text(str("test ", the_value(t.a), " k", c, " ", w)), -1, w);
         } else {
             let rk = value_register(the_value(t.b), i, if t.bits == 64 { 64 } else { 32 });
             let w = if t.bits == 64 { 64 } else { t.bits };
-            x86("test", str(x86_register(rz, w), ", ", x86_register(rk, w)));
+            compare_instruction("test", str(x86_register(rz, w), ", ", x86_register(rk, w)), save_text(str("test ", the_value(t.a), " ", the_value(t.b), " ", w)), -1, w);
         }
         return if o == IR_EQ { "e" } else { "ne" };
     }
@@ -966,19 +982,21 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
     let rp = value_register(p, i, if width < 32 { 32 } else { width });
     now.asm_scratch |= 1 << rp;
     if qy2.op == IR_CONST {
-        if c == 0 { x86("test", str(x86_register(rp, width), ", ", x86_register(rp, width))); return cc; }
-        if width == 64 && immediate_fits(c, 64) { x86("cmp", str(x86_register(rp, 64), ", ", c as! i64)); return cc; }
-        if width == 32 { x86("cmp", str(x86_register(rp, 32), ", ", c)); return cc; }
-        if width == 8 { x86("cmp", str(x86_register(rp, 8), ", ", wrapped(c, 8, x.signed) as! i64)); return cc; }
+        let key = save_text(str("cmp ", p, " k", c, " ", width));
+        if c == 0 { compare_instruction("test", str(x86_register(rp, width), ", ", x86_register(rp, width)), key, p, width); return cc; }
+        if width == 64 && immediate_fits(c, 64) { compare_instruction("cmp", str(x86_register(rp, 64), ", ", c as! i64), key, -1, width); return cc; }
+        if width == 32 { compare_instruction("cmp", str(x86_register(rp, 32), ", ", c), key, -1, width); return cc; }
+        if width == 8 { compare_instruction("cmp", str(x86_register(rp, 8), ", ", wrapped(c, 8, x.signed) as! i64), key, -1, width); return cc; }
         let s16 = wrapped(c, 16, true) as! i64;
-        if width == 16 && s16 >= -128 && s16 <= 127 { x86("cmp", str(x86_register(rp, 16), ", ", s16)); return cc; }
+        if width == 16 && s16 >= -128 && s16 <= 127 { compare_instruction("cmp", str(x86_register(rp, 16), ", ", s16), key, -1, width); return cc; }
+        if now.flags_key.len > 0 && now.flags_key == key { return cc; }
         let r = free_register(i);
         load_constant(if width == 64 { c } else { c & 4294967295 }, r);
-        x86("cmp", str(x86_register(rp, width), ", ", x86_register(r, width)));
+        compare_instruction("cmp", str(x86_register(rp, width), ", ", x86_register(r, width)), key, -1, width);
         return cc;
     }
     let rq = value_register(q, i, if width < 32 { 32 } else { width });
-    x86("cmp", str(x86_register(rp, width), ", ", x86_register(rq, width)));
+    compare_instruction("cmp", str(x86_register(rp, width), ", ", x86_register(rq, width)), save_text(str("cmp ", p, " ", q, " ", width)), -1, width);
     return cc;
 }
 // Emits at instruction i the test of boolean c, a comparison (compared here)
@@ -1144,7 +1162,7 @@ fn emit_moves(busy: i64) {
 // holds the argument as it arrived.
 fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_cl_value = -1; now.asm_cl_mask = 0;
-    now.flags_from = -1;
+    now.flags_from = -1; now.flags_logic = -1; now.flags_key = "";
     now.asm_hoist_register = -1; now.asm_hoist_until = -1;
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     var i = first;
@@ -1582,8 +1600,15 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
+    now.flow_setcc = 0;
     let measured = flow_dry_run(entry);
     if !measured { now.flow_mode = false; return false; }
+    // The eligibility rule's second part: a function that keeps two or more
+    // comparisons as values (setcc) stays in C. The C compilers combine such
+    // booleans in byte registers (setl cl; setl al; and al, cl), which this
+    // backend does not write, and its zeroing costs it two instructions to
+    // their five, 17% on the i7-8700 (README).
+    if now.flow_setcc >= 2 && !now.flow_all { now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The file.
     let start = ctx.asm_text.len;
