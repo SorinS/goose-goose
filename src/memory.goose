@@ -156,7 +156,7 @@ fn mem_check(index: ValueId, length: ValueId, above: bool) {
         return;
     }
     let helper = if above { HELPER_SLICE } else { HELPER_INDEX };
-    let c = ir_value(IrValue { op: IR_CHECK, bits: 64, signed: false, a: some_value(index), b: some_value(length), constant: if above { 1 } else { 0 }, index: helper });
+    let c = ir_value(IrValue { op: IR_CHECK, bits: 64, signed: false, a: some_value(index), b: some_value(length), constant: bit_of(above), index: helper });
     mem_effect(c);
 }
 // A load of a scalar at place p.
