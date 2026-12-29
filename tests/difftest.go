@@ -289,13 +289,19 @@ var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 // What an assembly function may call (B2.2): another goose function, or
 // one of the runtime's helpers the C defines with external linkage. The
 // panic of a zero divisor does not return, and may end the file.
-var externNamePattern = regexp.MustCompile(`^(gg_function_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero)$`)
+var externNamePattern = regexp.MustCompile(`^(gg_function_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds)$`)
 
-const panicHelper = "gg_asm_division_by_zero"
+// The panic paths' calls, which do not return: of a zero divisor, and
+// (B2.3) of an index and a slice's bounds.
+var panicHelpers = map[string]bool{"gg_asm_division_by_zero": true, "gg_asm_index_out_of_bounds": true, "gg_asm_slice_out_of_bounds": true}
 
 // A stack slot as goose-goose writes one: [rsp] or [rsp+n], n a multiple of
 // 8 below 2^31, with a size (`dword`, `qword`) where no register gives it.
 var stackSlotPattern = regexp.MustCompile(`^(?:(byte|word|dword|qword) )?\[rsp(?:\+([0-9]+))?\]$`)
+
+// B2.3: an element or field, read or written: `[base+index*scale+disp]`
+// with a size where no register gives it.
+var heapPattern = regexp.MustCompile(`^(?:(byte|word|dword|qword) )?(\[[^\]]+\])$`)
 var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // A number as goose-goose writes one, in decimal (or 0x hex), which nasm
@@ -386,6 +392,7 @@ type operand struct {
 	reg   bool
 	mem   bool
 	slot  bool
+	heap  bool // B2.3: an element or field, [base+index*scale+disp]
 	label bool
 	bits  int
 	imm   *bigInt
@@ -502,6 +509,29 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 	// A stack slot (B2.2): read or written by mov, of 32 or 64 bits, the
 	// width a register gives or the size written; or a store of an
 	// immediate of the size written.
+	// B2.3: an element or field: loaded by mov into a 32- or 64-bit
+	// register, or by movzx, movsx or movsxd of its bytes; stored from a
+	// register of any width or as a sized immediate.
+	if len(ops) == 2 && (ops[0].heap || ops[1].heap) {
+		switch {
+		case (mnemonic == "movzx" || mnemonic == "movsx") && ops[0].reg && ops[1].heap && (ops[0].bits == 32 || ops[0].bits == 64) && (ops[1].bits == 8 || ops[1].bits == 16):
+			return "mov" + mnemonic[3:4] + suffix(ops[1].bits) + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[1].bits)}, kinds(ops[0])}, nil
+		case mnemonic == "movsxd" && ops[0].reg && ops[0].bits == 64 && ops[1].heap && ops[1].bits == 32:
+			return "movslq", [][]string{{"m32"}, kinds(ops[0])}, nil
+		case mnemonic == "mov" && ops[0].reg && ops[1].heap && ops[1].bits == 0 && ops[0].bits >= 32:
+			return "mov" + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[0].bits)}, kinds(ops[0])}, nil
+		case mnemonic == "mov" && ops[0].heap && ops[0].bits == 0 && ops[1].reg:
+			return "mov" + suffix(ops[1].bits), [][]string{kinds(ops[1]), {"m" + strconv.Itoa(ops[1].bits)}}, nil
+		case mnemonic == "mov" && ops[0].heap && ops[0].bits > 0 && ops[1].imm != nil:
+			return "mov" + suffix(ops[0].bits), [][]string{{"imm"}, {"m" + strconv.Itoa(ops[0].bits)}}, nil
+		}
+		return "", nil, fmt.Errorf("an element or field is loaded by mov into a 32- or 64-bit register or by movzx, movsx or movsxd, or stored from a register or as a sized immediate")
+	}
+	for _, o := range ops {
+		if o.heap {
+			return "", nil, fmt.Errorf("only mov, movzx, movsx and movsxd read or write an element or field")
+		}
+	}
 	// An argument on the stack of 8 or 16 bits: movzx or movsx of its bytes.
 	if (mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd") && len(ops) == 2 && ops[1].slot {
 		ok := ops[0].reg && ((mnemonic == "movsxd" && ops[0].bits == 64 && ops[1].bits == 32) ||
@@ -657,7 +687,7 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 		return "", nil, fmt.Errorf("%s: too short", path)
 	}
 	last := body[len(body)-1]
-	if last != "ret" && !strings.HasPrefix(last, "jmp ") && last != "call "+panicHelper {
+	if last != "ret" && !strings.HasPrefix(last, "jmp ") && !panicHelpers[strings.TrimPrefix(last, "call ")] {
 		return "", nil, fmt.Errorf("%s: the last line is %q, not ret, jmp or the call of the panic path", path, last)
 	}
 	// The local labels, each defined once; the callee-saved registers the
@@ -763,11 +793,19 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 					ops = append(ops, operand{text: o, label: true})
 					continue
 				}
-				if strings.HasPrefix(o, "[") && strings.HasSuffix(o, "]") {
+				if strings.HasPrefix(o, "[") && strings.HasSuffix(o, "]") && mnemonic == "lea" {
 					if err := parseAddress(o, saved); err != nil {
 						return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
 					}
 					ops = append(ops, operand{text: o, mem: true})
+					continue
+				}
+				if m := heapPattern.FindStringSubmatch(o); m != nil {
+					if err := parseAddress(m[2], saved); err != nil {
+						return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
+					}
+					bits := map[string]int{"": 0, "byte": 8, "word": 16, "dword": 32, "qword": 64}[m[1]]
+					ops = append(ops, operand{text: o, mem: true, heap: true, bits: bits})
 					continue
 				}
 				v, ok := parseImmediate(o)
@@ -869,10 +907,11 @@ type report struct {
 // A function the backend took, as h.c declares it extern: its C result and
 // parameter types, the last of which is the stack base nothing reads.
 type signature struct {
-	id     string
-	result string
-	params []string
-	goose  []string // the parameters' Goose types, from the .asm file's header
+	id          string
+	result      string
+	params      []string
+	goose       []string // the parameters' Goose types, from the .asm file's header
+	gooseResult string   // and the result's
 }
 
 var externPattern = regexp.MustCompile(`(?m)^extern ([a-z0-9_]+) gg_function_([0-9]+)\((.*)\);$`)
@@ -914,6 +953,21 @@ func gooseParams(asmFile string) []string {
 		}
 	}
 	return out
+}
+
+// The result's type an .asm file's header names: `-> u32, line ...`.
+func gooseResult(asmFile string) string {
+	data, err := os.ReadFile(asmFile)
+	if err != nil {
+		return ""
+	}
+	line := strings.SplitN(string(data), "\n", 2)[0]
+	_, rest, ok := strings.Cut(line, ") -> ")
+	if !ok {
+		return ""
+	}
+	t, _, _ := strings.Cut(rest, ",")
+	return strings.TrimSpace(t)
 }
 
 // goose-goose's C for a program, with a copy of each function in sigs
@@ -972,13 +1026,32 @@ func modelResult(result, v string) string {
 	return "((uint64_t)" + v + " & " + resultMask(result) + ")"
 }
 
-// The C program of (d).
-func abiProgram(sigs []signature) string {
+// The C program of (d). B2.3: a reference argument (`&N` in the file's
+// header) points to N bytes of random contents, the same in a buffer for the
+// assembly and one for its C; a slice (`[:]S`) has a random length from 0
+// to 127 elements of S bytes, edges among them (0, 1, the powers of two and
+// one either side), over such buffers; a struct (`{N}`) is N random bytes,
+// passed in its eightbytes (the bits past it random for the assembly). Each
+// buffer lies between 32 bytes of canaries in each arena. After both calls
+// the buffers must hold the same bytes (unless both panicked) and every
+// canary must be whole. A struct result in rax and rdx, or written where the
+// hidden pointer points (`{Nm}`), is compared by its N bytes.
+func abiProgram(sigs []signature, types string) string {
 	var b strings.Builder
 	b.WriteString(`#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
+#include <string.h>
 #include <setjmp.h>
+typedef struct { void *data; int64_t len; } gg_slice;
+typedef struct { unsigned char *base; int64_t len; } gg_header;
+typedef struct { unsigned char *base; size_t top, committed; } gg_stack;
+typedef struct { gg_header *header; gg_stack *stack; } gg_reference;
+typedef struct { uint64_t lo, hi; } gg_pair;
+`)
+	b.WriteString(types)
+	b.WriteString(`
 /* A panic (gg_fail's exit, renamed so in the C and the program's C) returns here, where a check runs. */
 static jmp_buf jump;
 static int checking;
@@ -1002,61 +1075,24 @@ static uint64_t ext_int16_t(uint64_t a) { return HIGH(a) | (uint32_t)(int32_t)(i
 static uint64_t ext_uint16_t(uint64_t a) { return HIGH(a) | (uint32_t)(uint16_t)a; }
 /* A boolean argument: 0 or 1, extended to 32 bits as a C caller passes a uint8_t. */
 static uint64_t ext_bool(uint64_t a) { return HIGH(a) | (a & 1); }
+/* B2.3: memory. Each argument k's buffers, for the assembly and for its C, at 32 bytes into an arena of canaries. */
+#define CANARY 0xa5
+#define ROOM 2048
+static unsigned char arena_asm[8][ROOM + 64], arena_c[8][ROOM + 64];
+static void *fill(int k, long n) {
+	memset(arena_asm[k], CANARY, ROOM + 64); memset(arena_c[k], CANARY, ROOM + 64);
+	for (long i = 0; i < n; i++) { unsigned char v = (unsigned char)next(); arena_asm[k][32 + i] = v; arena_c[k][32 + i] = v; }
+	return arena_c[k] + 32;
+}
+static int canaries(int k, long n) {
+	for (long i = 0; i < 32; i++) if (arena_asm[k][i] != CANARY || arena_asm[k][32 + n + i] != CANARY || arena_c[k][i] != CANARY || arena_c[k][32 + n + i] != CANARY) return 0;
+	return 1;
+}
+static const long lengths[] = {0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127};
+static long pick_length(void) { uint64_t r = next(); return (r & 1) ? (long)(next() % 128) : lengths[(r >> 1) % (sizeof lengths / sizeof lengths[0])]; }
 `)
 	for _, sig := range sigs {
-		n := len(sig.params) - 1
-		wide := make([]string, n+1)
-		for k := range wide {
-			wide[k] = "uint64_t"
-		}
-		fmt.Fprintf(&b, "extern uint64_t gg_function_%s(%s);\n", sig.id, strings.Join(wide, ", "))
-		fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, sig.id, strings.Join(sig.params, ", "))
-		fmt.Fprintf(&b, "static int check_%s(long calls) {\n\tint bad = 0;\n\tfor (long k = 0; k < calls; k++) {\n", sig.id)
-		var args, typed, format, show []string
-		for k := 0; k < n; k++ {
-			// An argument past the sixth (the stack base counted) is on the
-			// stack, where callers need not extend it: its bits above its
-			// type random.
-			if k >= 6 {
-				fmt.Fprintf(&b, "\t\tuint64_t a%d = pick();\n", k)
-				if k < len(sig.goose) && sig.goose[k] == "bool" {
-					fmt.Fprintf(&b, "\t\ta%d = HIGH(a%d) | (a%d & 1);\n", k, k, k)
-				}
-				args = append(args, fmt.Sprintf("a%d", k))
-				typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
-				format = append(format, "%#llx")
-				show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
-				continue
-			}
-			if k < len(sig.goose) && sig.goose[k] == "bool" {
-				fmt.Fprintf(&b, "\t\tuint64_t a%d = ext_bool(pick());\n", k)
-				args = append(args, fmt.Sprintf("a%d", k))
-				typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
-				format = append(format, "%#llx")
-				show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
-				continue
-			}
-			switch sig.params[k] {
-			case "int8_t", "uint8_t", "int16_t", "uint16_t":
-				fmt.Fprintf(&b, "\t\tuint64_t a%d = ext_%s(pick());\n", k, sig.params[k])
-			default:
-				fmt.Fprintf(&b, "\t\tuint64_t a%d = pick();\n", k)
-			}
-			args = append(args, fmt.Sprintf("a%d", k))
-			typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
-			format = append(format, "%#llx")
-			show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
-		}
-		// The stack base: a valid one, which a callee in C may use.
-		args = append(args, "64")
-		typed = append(typed, "64")
-		b.WriteString("\t\tvolatile uint64_t got = 0, want = 0; volatile int got_panic = 0, want_panic = 0;\n\t\tchecking = 1;\n")
-		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) got = gg_function_%s(%s) & %s; else got_panic = 1;\n", sig.id, strings.Join(args, ", "), resultMask(sig.result))
-		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) want = %s; else want_panic = 1;\n", modelResult(sig.result, fmt.Sprintf("c_gg_function_%s(%s)", sig.id, strings.Join(typed, ", "))))
-		b.WriteString("\t\tchecking = 0;\n")
-		fmt.Fprintf(&b, "\t\tif ((got_panic != want_panic || (!got_panic && got != want)) && bad++ < 3) printf(\"gg_function_%s(%s) gives %%#llx%%s in the bits of rax it promises, its C %%#llx%%s\\n\"%s, (unsigned long long)got, got_panic ? \" (a panic)\" : \"\", (unsigned long long)want, want_panic ? \" (a panic)\" : \"\");\n",
-			sig.id, strings.Join(format, ", "), strings.Join(show, ""))
-		b.WriteString("\t}\n\treturn bad;\n}\n")
+		b.WriteString(abiCheckFunction(sig))
 	}
 	b.WriteString("int main(int argc, char **argv) {\n\tlong calls = argc > 1 ? atol(argv[1]) : 1000;\n\tint bad = 0;\n")
 	for _, sig := range sigs {
@@ -1064,6 +1100,208 @@ static uint64_t ext_bool(uint64_t a) { return HIGH(a) | (a & 1); }
 	}
 	fmt.Fprintf(&b, "\tprintf(\"%%d of %d functions differ\\n\", bad);\n\treturn bad != 0;\n}\n", len(sigs))
 	return b.String()
+}
+
+// A header type's kind (B2.3): a reference to N bytes, a slice of S-byte
+// elements, a struct of N bytes (in registers, or `m`: in memory); "" for
+// an integer or a boolean.
+func memoryKind(goose string) (kind string, n int, inMemory bool) {
+	switch {
+	case strings.HasPrefix(goose, "&"):
+		n, _ = strconv.Atoi(goose[1:])
+		return "ref", n, false
+	case strings.HasPrefix(goose, "[:]"):
+		n, _ = strconv.Atoi(goose[3:])
+		return "slice", n, false
+	case strings.HasPrefix(goose, "{") && strings.HasSuffix(goose, "}"):
+		body := strings.TrimSuffix(goose[1:], "}")
+		inMemory = strings.HasSuffix(body, "m")
+		n, _ = strconv.Atoi(strings.TrimSuffix(body, "m"))
+		return "struct", n, inMemory
+	}
+	return "", 0, false
+}
+
+// One function's check of (d).
+func abiCheckFunction(sig signature) string {
+	var b strings.Builder
+	n := len(sig.params) - 1
+	resKind, resBytes, resMemory := memoryKind(sig.gooseResult)
+	// The eightbytes of the arguments, as SysV places them: in the next six
+	// registers while all of an argument's fit, else on the stack.
+	type part struct{ expr string }
+	var gprs [6]string
+	var stack []string
+	gpr := 0
+	if resKind == "struct" && resMemory {
+		gprs[0] = "(uint64_t)(uintptr_t)(arena_asm[7] + 32)"
+		gpr = 1
+	}
+	place := func(parts []string) {
+		if gpr+len(parts) <= 6 {
+			for _, p := range parts {
+				gprs[gpr] = p
+				gpr++
+			}
+		} else {
+			stack = append(stack, parts...)
+		}
+	}
+	var setup, typed, format, show, after []string
+	buffers := 0
+	for k := 0; k <= n; k++ {
+		if k == n {
+			// The stack base: a valid one, which a callee in C may use.
+			place([]string{"64"})
+			typed = append(typed, "64")
+			continue
+		}
+		goose := ""
+		if k < len(sig.goose) {
+			goose = sig.goose[k]
+		}
+		kind, bytes, _ := memoryKind(goose)
+		switch kind {
+		case "ref":
+			setup = append(setup, fmt.Sprintf("void *m%d = fill(%d, %d);", k, buffers, bytes))
+			place([]string{fmt.Sprintf("(uint64_t)(uintptr_t)(arena_asm[%d] + 32)", buffers)})
+			typed = append(typed, fmt.Sprintf("(%s)m%d", sig.params[k], k))
+			after = append(after, fmt.Sprintf("if (!canaries(%d, %d)) memory_bad = 1; if (!got_panic && memcmp(arena_asm[%d] + 32, arena_c[%d] + 32, %d)) memory_bad = 1;", buffers, bytes, buffers, buffers, bytes))
+			format = append(format, "&%d")
+			show = append(show, fmt.Sprintf(", %d", bytes))
+			buffers++
+		case "slice":
+			setup = append(setup, fmt.Sprintf("long n%d = pick_length(); void *m%d = fill(%d, n%d * %d);", k, k, buffers, k, bytes))
+			place([]string{fmt.Sprintf("(uint64_t)(uintptr_t)(arena_asm[%d] + 32)", buffers), fmt.Sprintf("(uint64_t)n%d", k)})
+			typed = append(typed, fmt.Sprintf("(gg_slice){m%d, n%d}", k, k))
+			after = append(after, fmt.Sprintf("if (!canaries(%d, n%d * %d)) memory_bad = 1; if (!got_panic && memcmp(arena_asm[%d] + 32, arena_c[%d] + 32, n%d * %d)) memory_bad = 1;", buffers, k, bytes, buffers, buffers, k, bytes))
+			format = append(format, "[%ld]")
+			show = append(show, fmt.Sprintf(", n%d", k))
+			buffers++
+		case "struct":
+			setup = append(setup, fmt.Sprintf("uint64_t w%d[2] = {next(), next()}; %s s%d; memcpy(&s%d, w%d, %d);", k, sig.params[k], k, k, k, bytes))
+			parts := []string{fmt.Sprintf("w%d[0]", k)}
+			if bytes > 8 {
+				parts = append(parts, fmt.Sprintf("w%d[1]", k))
+			}
+			place(parts)
+			typed = append(typed, fmt.Sprintf("s%d", k))
+			format = append(format, "{%#llx}")
+			show = append(show, fmt.Sprintf(", (unsigned long long)w%d[0]", k))
+		default:
+			var val string
+			switch {
+			case goose == "bool":
+				val = "ext_bool(pick())"
+			case sig.params[k] == "int8_t" || sig.params[k] == "uint8_t" || sig.params[k] == "int16_t" || sig.params[k] == "uint16_t":
+				val = "ext_" + sig.params[k] + "(pick())"
+			default:
+				val = "pick()"
+			}
+			setup = append(setup, fmt.Sprintf("uint64_t a%d = %s;", k, val))
+			// On the stack, where callers need not extend it: its bits
+			// above its type random (a boolean still 0 or 1 below).
+			if gpr >= 6 || (gpr+1 > 6) {
+				setup = append(setup, fmt.Sprintf("a%d = pick();", k))
+				if goose == "bool" {
+					setup = append(setup, fmt.Sprintf("a%d = HIGH(a%d) | (a%d & 1);", k, k, k))
+				}
+			}
+			place([]string{fmt.Sprintf("a%d", k)})
+			typed = append(typed, fmt.Sprintf("(%s)a%d", sig.params[k], k))
+			format = append(format, "%#llx")
+			show = append(show, fmt.Sprintf(", (unsigned long long)a%d", k))
+		}
+	}
+	// The raw prototype: the registers in order (a hole the dummy 0), then
+	// the stack's eightbytes.
+	used := gpr
+	if len(stack) > 0 {
+		used = 6
+	}
+	var raw, rawTypes []string
+	for g := 0; g < used; g++ {
+		e := gprs[g]
+		if e == "" {
+			e = "0"
+		}
+		raw = append(raw, e)
+		rawTypes = append(rawTypes, "uint64_t")
+	}
+	for _, e := range stack {
+		raw = append(raw, e)
+		rawTypes = append(rawTypes, "uint64_t")
+	}
+	rawResult := "uint64_t"
+	switch {
+	case sig.result == "void":
+		rawResult = "void"
+	case resKind == "struct" && !resMemory && resBytes > 8:
+		rawResult = "gg_pair"
+	}
+	fmt.Fprintf(&b, "extern %s gg_function_%s(%s);\n", rawResult, sig.id, strings.Join(rawTypes, ", "))
+	fmt.Fprintf(&b, "extern %s c_gg_function_%s(%s);\n", sig.result, sig.id, strings.Join(sig.params, ", "))
+	fmt.Fprintf(&b, "static int check_%s(long calls) {\n\tint bad = 0;\n\tfor (long k = 0; k < calls; k++) {\n", sig.id)
+	for _, l := range setup {
+		b.WriteString("\t\t" + l + "\n")
+	}
+	b.WriteString("\t\tvolatile uint64_t got = 0, want = 0; volatile int got_panic = 0, want_panic = 0, memory_bad = 0;\n")
+	room := 16
+	if resBytes > room {
+		room = resBytes
+	}
+	fmt.Fprintf(&b, "\t\tunsigned char got_bytes[%d] = {0}, want_bytes[%d] = {0};\n", room, room)
+	call := fmt.Sprintf("gg_function_%s(%s)", sig.id, strings.Join(raw, ", "))
+	ccall := fmt.Sprintf("c_gg_function_%s(%s)", sig.id, strings.Join(typed, ", "))
+	b.WriteString("\t\tchecking = 1;\n")
+	switch {
+	case sig.result == "void":
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) %s; else got_panic = 1;\n", call)
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) %s; else want_panic = 1;\n", ccall)
+	case resKind == "struct" && resMemory:
+		// The hidden pointer: arena 7, canaries round it; rax must return it.
+		b.WriteString("\t\tmemset(arena_asm[7], CANARY, ROOM + 64); memset(arena_c[7], CANARY, ROOM + 64);\n")
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) { got = %s; memcpy(got_bytes, arena_asm[7] + 32, %d); if (got != (uint64_t)(uintptr_t)(arena_asm[7] + 32)) memory_bad = 1; } else got_panic = 1;\n", call, resBytes)
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) { %s r = %s; memcpy(want_bytes, &r, %d); } else want_panic = 1;\n", sig.result, ccall, resBytes)
+		fmt.Fprintf(&b, "\t\tif (!canaries(7, %d)) memory_bad = 1;\n", resBytes)
+	case resKind == "struct" && resBytes > 8:
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) { gg_pair p = %s; memcpy(got_bytes, &p, %d); } else got_panic = 1;\n", call, resBytes)
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) { %s r = %s; memcpy(want_bytes, &r, %d); } else want_panic = 1;\n", sig.result, ccall, resBytes)
+	case resKind == "struct":
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) { uint64_t p = %s; memcpy(got_bytes, &p, %d); } else got_panic = 1;\n", call, resBytes)
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) { %s r = %s; memcpy(want_bytes, &r, %d); } else want_panic = 1;\n", sig.result, ccall, resBytes)
+	default:
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) got = %s & %s; else got_panic = 1;\n", call, resultMask(sig.result))
+		fmt.Fprintf(&b, "\t\tif (!setjmp(jump)) want = %s; else want_panic = 1;\n", modelResult(sig.result, ccall))
+	}
+	b.WriteString("\t\tchecking = 0;\n")
+	for _, l := range after {
+		b.WriteString("\t\t" + l + "\n")
+	}
+	if resKind == "struct" {
+		// A struct is its bytes: the same, or not.
+		fmt.Fprintf(&b, "\t\tgot = want = 0;\n\t\tif (memcmp(got_bytes, want_bytes, %d)) { got = 1; want = 2; }\n", resBytes)
+	}
+	fmt.Fprintf(&b, "\t\tif ((got_panic != want_panic || (!got_panic && got != want) || memory_bad) && bad++ < 3) printf(\"gg_function_%s(%s) gives %%#llx%%s in the bits of rax it promises, its C %%#llx%%s%%s\\n\"%s, (unsigned long long)got, got_panic ? \" (a panic)\" : \"\", (unsigned long long)want, want_panic ? \" (a panic)\" : \"\", memory_bad ? \"; the memory differs, or a canary is broken\" : \"\");\n",
+		sig.id, strings.Join(format, ", "), strings.Join(show, ""))
+	b.WriteString("\t}\n\treturn bad;\n}\n")
+	return b.String()
+}
+
+// The types section of goose-goose's C (B2.3): the typedefs and packed
+// structs it emits between its runtime and its helpers, for (d)'s calls of
+// functions that take or return them.
+func typeSection(cText string) string {
+	start := strings.Index(cText, "static void gs_os_arg(")
+	if start < 0 {
+		return ""
+	}
+	start += strings.Index(cText[start:], "\n") + 1
+	end := strings.Index(cText[start:], "static void gg_quote(")
+	if end < 0 {
+		return ""
+	}
+	return cText[start : start+end]
 }
 
 // (d) for a program whose C is cFile and whose assembly objects h.c
@@ -1087,7 +1325,13 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 		return fmt.Errorf("h.c declares %d functions extern, and there are %d objects", len(sigs), len(objects))
 	}
 	for k := range sigs {
-		sigs[k].goose = gooseParams(filepath.Join(filepath.Dir(objects[0]), "gg_function_"+sigs[k].id+".asm"))
+		asmFile := filepath.Join(filepath.Dir(objects[0]), "gg_function_"+sigs[k].id+".asm")
+		sigs[k].goose = gooseParams(asmFile)
+		sigs[k].gooseResult = gooseResult(asmFile)
+	}
+	cText, err := os.ReadFile(cFile)
+	if err != nil {
+		return err
 	}
 	renamed, err := renamedC(cFile, "c_", sigs)
 	if err != nil {
@@ -1097,7 +1341,7 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 	if err := os.WriteFile(cFuncs, []byte(renamed), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(abiFile, []byte(abiProgram(sigs)), 0o644); err != nil {
+	if err := os.WriteFile(abiFile, []byte(abiProgram(sigs, typeSection(string(cText)))), 0o644); err != nil {
 		return err
 	}
 	// gg_fail's exit, in both C files, returns to the check that panicked.
