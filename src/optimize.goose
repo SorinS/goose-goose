@@ -607,6 +607,23 @@ fn selected_bit(c: ValueId, k: u64, bits: i64) -> MaybeValue {
     if k == 1 && boolean_value(c) && !is_compare(x.op) { return some_value(c); }
     return MaybeValue {};
 }
+// c ? ones : 0 where c tests that bit j of z is set: the bit copied into
+// every bit, (z << (31 - j)) >> 31 arithmetic in 32 bits (63 in 64), two
+// instructions off the other arm's path, as clang and GCC write `if z & m
+// != 0 { x ^= ones; }`.
+fn spread_bit(c: ValueId, bits: i64) -> MaybeValue {
+    let x = ctx.ir_values[c];
+    if x.op != IR_NE || ctx.ir_values[the_value(x.b)].op != IR_CONST || ctx.ir_values[the_value(x.b)].constant != 0 { return MaybeValue {}; }
+    let p = ctx.ir_values[the_value(x.a)];
+    if p.op != IR_AND || ctx.ir_values[the_value(p.b)].op != IR_CONST || p.bits > bits { return MaybeValue {}; }
+    let m = ctx.ir_values[the_value(p.b)].constant & width_mask(p.bits);
+    if m == 0 || m & (m - 1) != 0 { return MaybeValue {}; }
+    let wide: i64 = if bits > 32 { 64 } else { 32 };
+    let top = (wide - 1) as u64;
+    let up = operation(IR_SHL, wide, false, converted_to(the_value(p.a), wide, false), some_value(count_constant(top - log2(m))));
+    let spread = operation(IR_SHR, wide, true, converted_to(up, wide, true), some_value(count_constant(top)));
+    return some_value(converted_to(spread, bits, false));
+}
 // Whether a value is a boolean, 0 or 1: a comparison, a boolean leaf, a
 // constant 0 or 1, or & | ^ of booleans.
 recursive fn boolean_value(v: ValueId) -> bool {
@@ -701,6 +718,11 @@ recursive fn selection(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
         let k = ctx.ir_values[the_value(then_arm.b)].constant & width_mask(then_arm.bits);
         let bit = selected_bit(c, k, then_arm.bits);
         if bit.past > 0 { return operation(then_arm.op, then_arm.bits, then_arm.signed, b, some_value(converted_to(the_value(bit), then_arm.bits, then_arm.signed))); }
+    }
+    // And c ? ~y : y, y ^ (c ? ones : 0), where c tests one bit.
+    if then_arm.op == IR_NOT && the_value(then_arm.a) == b {
+        let mask = spread_bit(c, then_arm.bits);
+        if mask.past > 0 { return operation(IR_XOR, then_arm.bits, then_arm.signed, b, some_value(converted_to(the_value(mask), then_arm.bits, then_arm.signed))); }
     }
     // An arm that is a select on a comparison of the same operands, which
     // the condition decides: its arm.
