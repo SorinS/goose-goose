@@ -15,7 +15,7 @@ test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 ```bash
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
-make difftest           # tests/b1 and tests/bench through goose run, goose-goose's C, and its C with assembly
+make difftest           # tests/b1, tests/bench and tests/b2 through goose run, goose-goose's C, and its C with assembly
 make goosetests         # goose's own test suite through stage 1, against tests/goosetests.baseline
 make bench              # each function in assembly timed against its C version: the speed gate
 make clean
@@ -28,7 +28,7 @@ The host compiler is `GOOSE` (default `goose` on the PATH), the C compiler
 --gprefix _` on macOS (`ASM_FLAGS`). The compiler itself:
 
 ```bash
-build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir]] input.goose
+build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir [--all]]] input.goose
 ```
 
 With `-s asmdir` (a directory that exists), each function the x86-64
@@ -46,6 +46,35 @@ assembles as another instruction (`imul r, imm`, `mov r64, n` for
 n < 2^32, `movsxd rax, eax`, `movsx eax, ax`), so that the bytes are the
 program the text says.
 
+Since B2.1 the backend also takes functions with control flow
+(src/flow.goose): `if` and `else` as statements and values, `== != < <= >
+>=` at every width and signedness, booleans (parameters, results and
+locals, `!`, short-circuit `&&` and `||`), `while`, `loop`, `for` over an
+integer range and `for i in n`, `block`, `break`, `continue`, early
+`return`, and the assignments but `/=` and `%=`. Still no calls, no memory
+but the stack slots of the callee-saved registers it pushes, and no `/` or
+`%`, which call the runtime. The eligibility rule keeps in C what the C
+compilers write faster (see the speed section): a function with a loop, one
+that keeps two or more comparisons as values, one whose code still has a
+conditional branch after the ifs that become selects, and one with three or
+more cmov; `--all` after `-s asmdir` takes them too. Such a function is
+lowered to basic blocks of the same IR, in which every local is a variable
+with one register for the whole function: a parameter in its argument's
+register where it can be, a returned one in rax, then the registers the
+caller saves, then rbx and r12 to r15, which the function pushes on entry
+and pops in the one epilogue every return reaches (rbp stays the frame
+pointer). Each block goes through the optimizer and the selector as a
+straight-line function with several results, the values its variables leave
+with, which move into their registers at its end. A comparison is `cmp` or
+`test` and a `jcc`; one kept as a value is `setcc` after its register is
+zeroed before the comparison (`xor eax, eax; cmp edi, esi; setb al`), the
+one write of part of a register besides the narrow rotate; a small `if` (an
+`if` value of cheap arms, a chain of returns of cheap values, arms of a few
+cheap assignments) is a select, `cmov`; loops are rotated as clang lays
+them out, the test at the bottom and a copy of it before the loop; labels
+are NASM local labels, `.L3`, which Graken's reader scopes as
+`gg_function_<id>.L3`.
+
 The functions follow SysV's calling convention, the arguments in rdi,
 rsi, rdx, rcx and r8 and the result in rax, with the bits of each that
 this table gives:
@@ -55,6 +84,7 @@ this table gives:
 | 8- or 16-bit | extended to 32 bits as its type is, sign- or zero-; nothing is assumed above bit 31 | its low 8 or 16 bits; nothing is promised above them |
 | 32-bit | its low 32 bits; nothing is assumed of the upper half | zero-extended to 64 bits |
 | 64-bit | the whole register | the whole register |
+| boolean | 0 or 1, extended to 32 bits, as C passes a `uint8_t` | 0 or 1 in its low 8 bits |
 
 The first row's arguments are the de facto rule both C compilers follow,
 not the written psABI, which leaves an argument's bits above its type
@@ -81,31 +111,36 @@ faster than GCC's code with it).
 
 difftest assembles those files with `ASM` and links them, as ELF on Linux
 x86-64 and as Mach-O, run under Rosetta, on macOS. It checks each file's
-form, then (d) calls each function from C with random arguments as the
-convention allows them, against its C version: a 32-bit argument with its
-upper half random, an 8- or 16-bit one extended to 32 bits with bits 32 to
-63 random. It checks the bits of rax the convention promises, no less: C
-callers pass 32-bit arguments with a clean upper half too and extend what
-they read, so the program run alone would not see a missing extension.
+form (local labels and jumps to them, and the callee-saved registers only
+where the function pushes them and pops them before each ret), then (d)
+calls each function from C with random arguments as the convention allows
+them, against its C version: a 32-bit argument with its upper half random,
+an 8- or 16-bit one extended to 32 bits with bits 32 to 63 random, a
+boolean 0 or 1. make difftest builds with `--all`, so that the code the
+eligibility rules keep in C is checked too. It checks the bits of rax the
+convention promises, no less: C callers pass 32-bit arguments with a clean
+upper half too and extend what they read, so the program run alone would
+not see a missing extension.
 
 ## Speed: make bench
 
 "We can't be slower than the C version": a function may move from the C
 file to assembly only if it is at least as fast as its C version. `make
-bench` (tests/bench.go) times each function the backend takes in tests/b1
-and tests/bench against its C version: goose-goose's C for it, renamed,
-never inlined and in a file of its own, built by the same compiler with the
-same flags. A loop calls each through a function pointer over random
-arguments, as independent calls and as a chain through the result, and a
-function's time is the median of 7 runs. Every function sits at a 64-byte
-boundary and every loop at a 32-byte one, since a call takes about five
-cycles and placement alone moved the same code by one. A second copy of the
-C, timed the same way, measures the noise. The gate fails if a function's
-assembly is slower than its C by more than 5% after a recheck. bench also
-times each program built from its C alone and with the assembly; that is
-reported, not gated. On Linux, `BENCH_FLAGS=-cpu N` pins the timed runs to
-a CPU, and `-report-only` reports without failing (CI does that, since a
-shared runner cannot hold a five-cycle call still enough to gate on).
+bench` (tests/bench.go) times each function the backend takes in tests/b1,
+tests/bench and tests/b2 against its C version: goose-goose's C for it,
+renamed, never inlined and in a file of its own, built by the same compiler
+with the same flags. A loop calls each through a function pointer over
+random arguments, as independent calls and as a chain through the result,
+and a function's time is the median of 7 runs. Every function sits at a
+64-byte boundary and every loop at a 32-byte one, since a call takes about
+five cycles and placement alone moved the same code by one. A second copy
+of the C, timed the same way, measures the noise. The gate fails if a
+function's assembly is slower than its C by more than 5% after a recheck.
+bench also times each program built from its C alone and with the assembly;
+that is reported, not gated. On Linux, `BENCH_FLAGS=-cpu N` pins the timed
+runs to a CPU, and `-report-only` reports without failing (CI does that,
+since a shared runner cannot hold a five-cycle call still enough to gate
+on).
 
 On 2026-12-29, on an i7-8700 with the runs pinned to one CPU and nasm
 2.14.02, the 257 functions of tests/b1 and tests/bench that the backend took
@@ -171,6 +206,68 @@ assembly is a call each time: ChaCha20's block makes eight calls a quarter
 round. The tests/b1 programs run in 1 to 4 ms, mostly printing, and their
 differences are noise.
 
+### B2.1: control flow
+
+On 2026-12-29, on the same machine and in one run, the 230 functions of
+tests/b2 and of tests/b1/shapes.goose that B2.1 moves to assembly, as the
+backend ships them (what the eligibility rule keeps in C is not timed):
+
+| | clang 17.0.6 -O2 | GCC 14.1 -O2 |
+|---|---|---|
+| functions within 5% of their C | 225 | 206 |
+| slower by more than 5% | 0 | 0 |
+| faster by more than 5% | 5 | 24 |
+| instructions in all, assembly against C | 1,126 against 1,067 | 1,126 against 1,065 |
+
+The same run times B1's functions as before: of the 257, none slower
+against clang, and against GCC parens, as before, and count4_u64 (6.6% in
+throughput; the same code was within 5% in the two runs before).
+
+The eligibility rule keeps in C what the C compilers write faster, in four
+parts, each read off the gate; with `--all` the backend takes 301
+functions of these programs, and the rule keeps 71 in C:
+
+- **A loop** (53). Timed with `--all`, 40 are slower than clang's C and 29
+  than GCC's. clang leaves no loop, or one with products of the trip count
+  beside it, where a sum has a closed form or the trips are constant
+  (sum_range is 107 times faster than the backend's loop; sum_squares,
+  count_down, while_sum, const_trip, for_neg), vectorizes ten (count_mult,
+  skip_odd, crc_bits, ...) and unrolls others (triangle is 74
+  instructions); loops whose exit depends on the data are slower too
+  (loop_break 16% and 31% in latency against clang's and GCC's code,
+  early_return 92% and 106%). Nine come out even or faster against both,
+  but which nine changes from one run to the next.
+- **Two or more comparisons kept as values** (7). The C compilers combine
+  such booleans in byte registers (`setl cl; setl al; and al, cl`),
+  writing part of a register, which the backend does only after zeroing
+  it: in_range and val_and timed 16% and 17% slower than clang's code.
+- **A conditional branch left after the ifs that become selects** (5).
+  The C compilers' layout and their choice of branch or cmov win:
+  block_break 20% and 38% slower than clang's and GCC's code, early_nested
+  up to 31% and 19%, nested up to 7%.
+- **Three or more cmov** (6). A chain of selects runs every arm and every
+  cmov, where the C compilers keep a test as a branch, which the gate's
+  random inputs let the processor predict (a 32-bit value is almost never
+  under 1,000,000): steps 49% slower than GCC's code, else_if 10%, both_or
+  9%, cond_mixed 6% than clang's. None of the 202 functions with one cmov
+  or none timed slower.
+
+Three of the optimizer's rules came from the gate too. `c ? y op k : y`
+is `y op (c ? k : 0)` where that is a value already (`if f { n += 1; }` is
+`n + f`), and `c ? ~y : y` for a test of one bit is `y ^` the bit spread
+by `shl` and `sar`, as clang and GCC write them: bump_u16 went from 28%
+slower than GCC's code in latency to 14% faster. `p == q ? k : e` is `e`
+where `e` is `k` wherever `p == q`, which neither C compiler sees:
+chain_mixed, 16% slower than GCC's code with two cmov, is even with it
+with one, and 41% faster than clang's two branches.
+
+Against clang the assembly is longer than the C in 94 of the 230 and
+shorter in 19. In 61 the one instruction more is the `xor` that zeroes a
+setcc's register, which clang leaves out where only the low byte is the
+result, and 18 more have it among their differences; the others mostly
+have a `test` or `cmp` where clang reads the flags an arithmetic
+instruction left, or a `mov` more.
+
 ## goose's test suite
 
 `make goosetests` runs goose's own test programs (goose.git's `test/`, at
@@ -184,10 +281,12 @@ programs are rejected, writes build/goosetests/results.tsv, and fails if
 anything in tests/goosetests.baseline is lost; `-update` rewrites it.
 
 At goose 55c1b442 (v2026.7-109), goose-goose accepts 54 of the 1,035
-programs that run and matches goose's output on 46, four of them also with
-assembly (nine functions). It accepts 98 of the 2,663 rejection tests. The
-commonest reasons it rejects a program are an import of goose's standard
-library (222), references (83) and variable-size arrays (77).
+programs that run and matches goose's output on 46, six of them also with
+assembly (15 functions; four and nine before B2.1, which adds
+codegen/narrow_shift_sign and optimizer/reassoc_discarded_value). It
+accepts 98 of the 2,663 rejection tests. The commonest reasons it rejects a
+program are an import of goose's standard library (222), references (83)
+and variable-size arrays (77).
 
 ## Plan
 
@@ -197,14 +296,16 @@ library (222), references (83) and variable-size arrays (77).
    assembly only if it is at least as fast as its C version.
 2. **B2, control flow, calls, the full ABI and memory**, in four steps,
    each with its tests, its gate and a proof pilot:
-   - **B2.1 control flow:** `if`/`else`, comparisons and booleans (`&&`
-     and `||` short-circuit), `while`, `loop`, `for` over integer ranges,
-     `break`, `continue` and early `return`; basic blocks, liveness and a
-     register allocator across them, callee-saved registers pushed and
-     popped; `cmp`/`test` and `jcc`, `setcc`, `cmov`, loops rotated as
-     clang lays them out. Tests: tests/b2. Gate: each function against its
-     C, and a rule that keeps in C the loops the C compiler closes,
-     unrolls or vectorizes. Proof pilot: a loop through X86WP's cut points.
+   - **B2.1 control flow** (done): `if`/`else`, comparisons and booleans
+     (`&&` and `||` short-circuit), `while`, `loop`, `for` over integer
+     ranges, `break`, `continue` and early `return`; basic blocks,
+     liveness and a register allocator across them, callee-saved registers
+     pushed and popped; `cmp`/`test` and `jcc`, `setcc`, `cmov`, loops
+     rotated as clang lays them out. Tests: tests/b2. Gate: each function
+     against its C, and the eligibility rule, which keeps in C every loop
+     (the C compilers close, unroll or vectorize most) and three shapes of
+     loop-free code they write faster. Its proof pilot, a loop through
+     X86WP's cut points, moves to B2.2 with the first loops in assembly.
    - **B2.2 calls:** assembly calling assembly and C (the runtime, the
      panic path), the full SysV ABI (callee-saved registers, 16-byte
      alignment, arguments past the sixth, results of more than one word as
