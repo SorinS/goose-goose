@@ -171,5 +171,6 @@ struct Progress {
     flow_setcc: i64 = 0,
     flow_branches: i64 = 0,
     flow_cmovs: i64 = 0,
+    opt_apart: bool = false,
 }
 var now = Progress {};

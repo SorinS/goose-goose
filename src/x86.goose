@@ -848,21 +848,29 @@ fn assemble_program(directory: const u8[:]) {
             if taken { ctx.specializations[id].assembly = true; }
             continue;
         }
-        let simplified = optimize_function(first, the_value(returned));
-        let simple_first = now.opt_first;
         // The orders of operands, the operand that takes its value's
         // register, whether a value several readers extend is extended once,
         // and whether the first big constant is loaded first, each tried in a
         // dry run that counts the instructions: the fewest wins, the first of
         // those alike (the constant loaded first, unless that does not fit).
+        // Each on the function simplified twice: chains combined as before,
+        // and with a leaf combined first with a term that does not read it
+        // (soonest_apart), kept only where it is shorter.
         var best = -1; var fewest = 0;
-        for strategy in 36 {
-            let ret = scheduled(simple_first, simplified, strategy % 3);
-            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
-            let fits = assemble_function(id, now.opt_first, ret);
-            now.asm_dry = false;
-            if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
+        var simplified = 0 as ValueId; var simple_first = 0;
+        for apart in 2 {
+            now.opt_apart = apart == 1;
+            let s = optimize_function(first, the_value(returned));
+            let sf = now.opt_first;
+            for strategy in 36 {
+                let ret = scheduled(sf, s, strategy % 3);
+                now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
+                let fits = assemble_function(id, now.opt_first, ret);
+                now.asm_dry = false;
+                if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; simplified = s; simple_first = sf; }
+            }
         }
+        now.opt_apart = false;
         if best < 0 { continue; }
         let ret = scheduled(simple_first, simplified, best % 3);
         now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = (best / 9) % 2 == 1; now.asm_hoist = best < 18;
