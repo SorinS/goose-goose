@@ -552,7 +552,21 @@ fn c_signature(id: SpecId) {
 fn c_frames() {
     emit("static struct {\n  unsigned char dummy;\n");
     for s, i in ctx.symbols { if s.kind == 2 && s.scope == 0 { emit(str("  ", c_type(the_type(s.ty)), " ", c_name(i as SymbolId), ";\n")); } }
-    emit("} gg_globals;\n");
+    // A global `let` of a value the checker knows holds it from the start
+    // (the program's start assigns it again): the assembly reads it as that
+    // constant (B2.4), and a function's C copy outside the program, which
+    // difftest and bench call, sees it too.
+    emit("} gg_globals");
+    var first = true;
+    for s, i in ctx.symbols {
+        if s.kind != 2 || s.scope != 0 || !s.known || s.ty.past == 0 { continue; }
+        let k = ctx.types[the_type(s.ty)].kind;
+        if k != T_INTEGER && k != T_BOOL { continue; }
+        emit(str(if first { " = { " } else { ", " }, ".", c_name(i as SymbolId), " = (", c_type(the_type(s.ty)), ")UINT64_C(", s.bits, ")"));
+        first = false;
+    }
+    if !first { emit(" }"); }
+    emit(";\n");
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         if ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)].flags & 2 != 0 { continue; }

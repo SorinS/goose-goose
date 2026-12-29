@@ -8,7 +8,8 @@
 // asm: zero seven big_const neg_const imm_const u32_const ident second
 // asm: none_used five tail vars parens twice sum_sq live8 gadd dead sums_live
 // asm: chooses compares assigns takes_bool calls divides six_params too_many_live
-// Not in asm: reads_global nested from_slot
+// asm: reads_global
+// (B2.4) a global constant, as the constant it is. Not in asm: nested from_slot
 
 fn zero() -> u32 { return 0; }
 fn seven() -> i8 { return -7; }

@@ -750,7 +750,15 @@ recursive fn flow_expression(n: NodeId) -> MaybeValue {
             if flow_boolean(ty) { return some_value(flow_bool(named.constant != 0)); }
             return some_value(flow_constant(flow_bits(ty), flow_signed(ty), named.constant));
         }
+        // A global `let` of a value the checker knows (B2.4): that constant,
+        // as the C's gg_globals holds it from the program's start.
+        let gs = ctx.symbols[the_symbol(x.symbol)];
+        if gs.scope == 0 && gs.kind == 2 && gs.known && symbol_type(the_symbol(x.symbol)) == ty {
+            if flow_boolean(ty) { return some_value(flow_bool(gs.bits != 0)); }
+            return some_value(flow_constant(flow_bits(ty), flow_signed(ty), gs.bits));
+        }
         let v = flow_variable_of(the_symbol(x.symbol));
+        if v < 0 && gs.scope == 0 { flow_fail_why("a global variable (its storage is the C's gg_globals, which no form Graken's reader takes reaches)"); return MaybeValue {}; }
         if v < 0 || symbol_type(the_symbol(x.symbol)) != ty { return MaybeValue {}; }
         let view = flow_view_of(the_symbol(x.symbol));
         if view.view_bits > 0 {
@@ -1336,6 +1344,7 @@ recursive fn flow_statement(n: NodeId) {
         if mem_assign(n) { return; }
         if x.a.past == 0 || ctx.nodes[the_node(x.a)].tag != N_NAME || ctx.nodes[the_node(x.a)].symbol.past == 0 { flow_fail(); return; }
         let v = flow_variable_of(the_symbol(ctx.nodes[the_node(x.a)].symbol));
+        if v < 0 && ctx.symbols[the_symbol(ctx.nodes[the_node(x.a)].symbol)].scope == 0 { flow_fail_why("a global variable (its storage is the C's gg_globals, which no form Graken's reader takes reaches)"); return; }
         if v < 0 { flow_fail(); return; }
         let op = ctx.tokens[x.token].text;
         if op == "=" && x.b.past > 0 {
