@@ -116,6 +116,7 @@ fn sign_above(r: i64, bits: i64, through: i64) -> bool {
 // and read at i or later is in it, and no constant loaded for i.
 fn register_free(r: i64, i: i64) -> bool {
     if now.asm_scratch & (1 << r) != 0 { return false; }
+    if r == now.asm_hoist_register && i <= now.asm_hoist_until { return false; }
     var j = now.asm_first;
     while j < i {
         let x = ctx.ir_values[j];
@@ -127,6 +128,7 @@ fn register_free(r: i64, i: i64) -> bool {
 // Whether nothing reads register r after instruction i, so that i may
 // write it: a constant loaded for i alone, or values read last at i.
 fn register_dies(r: i64, i: i64) -> bool {
+    if r == now.asm_hoist_register && i < now.asm_hoist_until { return false; }
     var j = now.asm_first;
     while j < i {
         let x = ctx.ir_values[j];
@@ -213,7 +215,7 @@ fn load_constant(value: u64, r: i64) {
 // `width` bits wide reads.
 fn operand_register(v: ValueId, i: i64, width: i64) -> i64 {
     let x = ctx.ir_values[v];
-    if x.op == IR_CONST {
+    if x.op == IR_CONST && x.home < 0 {
         let r = free_register(i);
         load_constant(if width <= 32 { x.constant & 4294967295 } else { x.constant }, r);
         now.asm_scratch |= 1 << r;
@@ -223,7 +225,7 @@ fn operand_register(v: ValueId, i: i64, width: i64) -> i64 {
 }
 // Whether nothing reads the operand's register after instruction i.
 fn dies(v: ValueId, i: i64) -> bool {
-    if ctx.ir_values[v].op == IR_CONST { return true; }
+    if ctx.ir_values[v].op == IR_CONST && ctx.ir_values[v].home < 0 { return true; }
     return register_dies(ctx.ir_values[v].home, i);
 }
 // Where instruction i, an operation `width` bits wide, computes from
@@ -729,6 +731,30 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         if ctx.ir_values[i].home == RCX { now.asm_cl_value = i; }
         i++;
     }
+    // The first constant that no immediate holds (a 64-bit one, for a
+    // product or a mask) is loaded first, with now.asm_hoist: the machine
+    // ran fmix64 and splitmix 12% slower with it loaded where it is read
+    // (GCC's loop, an i7-8700), and as fast loaded first, as GCC does.
+    now.asm_hoist_register = -1; now.asm_hoist_until = -1;
+    if now.asm_hoist {
+        i = first + parameters;
+        while i < last && now.asm_hoist_register < 0 {
+            let x = ctx.ir_values[i];
+            let binary = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
+            if x.read && !x.fused && binary && x.bits == 64 {
+                for operand in [x.a, x.b] {
+                    let c = the_value(operand);
+                    if ctx.ir_values[c].op == IR_CONST && !immediate_fits(ctx.ir_values[c].constant, 64) && now.asm_hoist_register < 0 {
+                        let r = free_register(first + parameters);
+                        load_constant(ctx.ir_values[c].constant, r);
+                        ctx.ir_values[c].home = r;
+                        now.asm_hoist_register = r; now.asm_hoist_until = c;
+                    }
+                }
+            }
+            i++;
+        }
+    }
     // Nothing is computed that nothing reads: none of these operations traps.
     i = first + parameters;
     while i < last {
@@ -766,20 +792,21 @@ fn assemble_program(directory: const u8[:]) {
         let simplified = optimize_function(first, the_value(returned));
         let simple_first = now.opt_first;
         // The orders of operands, the operand that takes its value's
-        // register and whether a value several readers extend is extended
-        // once, each tried in a dry run that counts the instructions: the
-        // fewest wins, the first of those alike.
+        // register, whether a value several readers extend is extended once,
+        // and whether the first big constant is loaded first, each tried in a
+        // dry run that counts the instructions: the fewest wins, the first of
+        // those alike (the constant loaded first, unless that does not fit).
         var best = -1; var fewest = 0;
-        for strategy in 18 {
+        for strategy in 36 {
             let ret = scheduled(simple_first, simplified, strategy % 3);
-            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = strategy >= 9;
+            now.asm_dry = true; now.asm_count = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy < 18;
             let fits = assemble_function(id, now.opt_first, ret);
             now.asm_dry = false;
             if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
         }
         if best < 0 { continue; }
         let ret = scheduled(simple_first, simplified, best % 3);
-        now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = best >= 9;
+        now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = (best / 9) % 2 == 1; now.asm_hoist = best < 18;
         let start = ctx.asm_text.len;
         let fits = assemble_function(id, now.opt_first, ret);
         if !fits { continue; }

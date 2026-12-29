@@ -131,6 +131,9 @@ struct Progress {
     asm_count: i64 = 0,
     asm_hint_rule: i64 = 0,
     asm_extend_once: bool = false,
+    asm_hoist: bool = false,
+    asm_hoist_register: i64 = -1,
+    asm_hoist_until: i64 = -1,
     asm_failed: bool = false,
 }
 var now = Progress {};
