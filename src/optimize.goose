@@ -591,6 +591,22 @@ recursive fn comparison(op: i64, first: ValueId, second: ValueId) -> ValueId {
     }
     return numbered(IrValue { op: o, bits: 8, signed: false, a: some_value(a), b: some_value(b), boolean: true });
 }
+// c ? k : 0 as a value computed already, where it is one: c itself for a
+// boolean c and k 1; z & m for c a test that bit m of z is set and k m.
+fn selected_bit(c: ValueId, k: u64, bits: i64) -> MaybeValue {
+    let x = ctx.ir_values[c];
+    if x.op == IR_NE && ctx.ir_values[the_value(x.b)].op == IR_CONST && ctx.ir_values[the_value(x.b)].constant == 0 {
+        let p = ctx.ir_values[the_value(x.a)];
+        if p.op == IR_AND && ctx.ir_values[the_value(p.b)].op == IR_CONST {
+            let m = ctx.ir_values[the_value(p.b)].constant & width_mask(p.bits);
+            if m == k && m != 0 && m & (m - 1) == 0 && m <= width_mask(bits) && p.bits <= bits { return some_value(the_value(x.a)); }
+        }
+    }
+    // A comparison would be kept as a value (setcc) for it: only a boolean
+    // that is a value already.
+    if k == 1 && boolean_value(c) && !is_compare(x.op) { return some_value(c); }
+    return MaybeValue {};
+}
 // Whether a value is a boolean, 0 or 1: a comparison, a boolean leaf, a
 // constant 0 or 1, or & | ^ of booleans.
 recursive fn boolean_value(v: ValueId) -> bool {
@@ -676,6 +692,16 @@ recursive fn selection(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
         return selection(the_value(x.a), a, selection(the_value(x.b), a, b));
     }
     if x.op == IR_XOR && x.bits == 8 && boolean_value(the_value(x.a)) && ctx.ir_values[the_value(x.b)].op == IR_CONST && ctx.ir_values[the_value(x.b)].constant == 1 { return selection(the_value(x.a), b, a); }
+    // c ? y op k : y for op + ^ |, where c ? k : 0 is a value already: a
+    // boolean c and k 1 (c itself), or a test of one bit m of z and k m
+    // (z & m). Then y op that, one instruction on y's path, as clang
+    // writes it (`if f { n += 1; }` is n + f).
+    let then_arm = ctx.ir_values[a];
+    if (then_arm.op == IR_ADD || then_arm.op == IR_XOR || then_arm.op == IR_OR) && the_value(then_arm.a) == b && ctx.ir_values[the_value(then_arm.b)].op == IR_CONST {
+        let k = ctx.ir_values[the_value(then_arm.b)].constant & width_mask(then_arm.bits);
+        let bit = selected_bit(c, k, then_arm.bits);
+        if bit.past > 0 { return operation(then_arm.op, then_arm.bits, then_arm.signed, b, some_value(converted_to(the_value(bit), then_arm.bits, then_arm.signed))); }
+    }
     // An arm that is a select on a comparison of the same operands, which
     // the condition decides: its arm.
     if is_compare(x.op) {
