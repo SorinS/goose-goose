@@ -96,25 +96,35 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
 // Before a ret that would end at a multiple of 16 bytes from the
 // function's start, where from a start at 0 or at 16 of a 32-byte window it
 // ends at a window's boundary (Intel's JCC erratum keeps that window out of
-// the µop cache): `mov ecx, ecx`, two bytes of nothing a caller reads, which
-// Doppio's decoder reads (it has no nop). Not counted among the
-// instructions a variant is chosen by. compare's br_eq_i16, 16 bytes, timed
-// 17% slower than GCC's code from a start at 16 or 48.
-// Dead filler up to the next multiple of 16 bytes: mov ecx, ecx (two
-// bytes) and mov r8d, r8d (three), which nothing runs; one byte is
-// seventeen.
+// the µop cache): a `nop` (Graken's decoder-onebyte reads 0x90; before it
+// `mov ecx, ecx`, two bytes, which timed the same in all 46 functions it
+// pads). Not counted among the instructions a variant is chosen by.
+// compare's br_eq_i16, 16 bytes, timed 17% slower than GCC's code from a
+// start at 16 or 48.
+// Dead filler up to the next multiple of 16 bytes: nops, which nothing runs.
 fn panic_padding() {
     var fill = (16 - now.uop_offset % 16) % 16;
-    if fill == 1 { fill = 17; }
-    while fill > 0 {
-        if fill == 3 || fill % 2 == 1 { uop_cache_count("mov", "r8d, r8d"); format(ctx.asm_text, "\tmov\tr8d, r8d\n"); fill -= 3; }
-        else { uop_cache_count("mov", "ecx, ecx"); format(ctx.asm_text, "\tmov\tecx, ecx\n"); fill -= 2; }
-    }
+    while fill > 0 { uop_cache_count("nop", ""); format(ctx.asm_text, "\tnop\n"); fill -= 1; }
 }
 fn ret_padding() {
     if now.asm_epilogue || (now.uop_offset + 1) % 16 != 0 { return; }
-    uop_cache_count("mov", "ecx, ecx");
-    if !now.asm_dry { format(ctx.asm_text, "\tmov\tecx, ecx\n"); }
+    uop_cache_count("nop", "");
+    if !now.asm_dry { format(ctx.asm_text, "\tnop\n"); }
+}
+// The one place a ret is padded to end at 16 bytes instead, read off the
+// gate: a straight-line function of six instructions or more before its
+// ret, 15 bytes in all, whose ret then ends at a 32-byte boundary from a
+// start at 16 or 48, where the legacy decoder runs it (fold's mulp_u16:
+// GCC's 16 bytes timed 7.8% faster in latency there than our 15 at any
+// start, and our 15 padded to 16 as fast as GCC's; padding every 15-byte
+// function, on 39 of them, made mul's sum_u8 and sum_i16, of five
+// instructions, 13% to 16% slower than GCC's code, and three with a cmov or
+// a branch slower than clang's). Only in the file written, after the dry
+// runs chose the code.
+fn pad_to_sixteen(count: i64) -> bool {
+    if now.asm_dry || now.flow_mode || count < 6 || now.uop_offset != 14 { return false; }
+    for m in ctx.asm_buffer_m { if m[0] == 'j' || (m.len > 4 && m[..4] == "cmov") || (m.len > 3 && m[..3] == "set") { return false; } }
+    return true;
 }
 // Whether imul's operands are two registers (no immediate).
 fn imul_registers(operands: const u8[:]) -> bool {
@@ -250,6 +260,7 @@ fn flush_buffer() {
     paired_shifts();
     for k in 0..ctx.asm_buffer_m.len {
         let m = ctx.asm_buffer_m[k]; let o = ctx.asm_buffer_o[k];
+        if m == "ret" && pad_to_sixteen(k) { uop_cache_count("nop", ""); format(ctx.asm_text, "\tnop\n"); }
         if m == "ret" { ret_padding(); }
         uop_cache_count(m, o);
         if !now.asm_dry {
@@ -364,7 +375,7 @@ fn memory_bytes(t: const u8[:]) -> i64 {
 // An instruction's length as nasm assembles it, of the forms the backend
 // writes; a jump short.
 fn instruction_bytes(mnemonic: const u8[:], operands: const u8[:]) -> i64 {
-    if mnemonic == "ret" { return 1; }
+    if mnemonic == "ret" || mnemonic == "nop" { return 1; }
     if mnemonic == "call" { return 5; }
     if mnemonic[0] == 'j' { return 2; }
     var a = operands; var b = operands[..0]; var c = operands[..0];
@@ -2989,7 +3000,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         var length = 1;
         if now.flow_frame > 0 { length += instruction_bytes("add", save_text(str("rsp, ", now.flow_frame))); }
         for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { length += if r >= 8 { 2 } else { 1 }; } }
-        if (now.uop_offset + length) % 16 == 0 { uop_cache_count("mov", "ecx, ecx"); format(ctx.asm_text, "\tmov\tecx, ecx\n"); }
+        if (now.uop_offset + length) % 16 == 0 { uop_cache_count("nop", ""); format(ctx.asm_text, "\tnop\n"); }
         now.asm_epilogue = true;
         format(ctx.asm_text, ".Lret:\n");
         if now.flow_frame > 0 { x86("add", str("rsp, ", now.flow_frame)); }
