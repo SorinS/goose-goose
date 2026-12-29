@@ -11,6 +11,9 @@ struct Value {
     bits: u64 = 0,
     held: MaybeSymbol = MaybeSymbol {},
     fields: MaybeEdge = MaybeEdge {},
+    // A known value that is `~` of a constant, which adapts to a type as
+    // that constant does, its bits then complemented at the type's width.
+    complemented: bool = false,
 }
 struct Specialization {
     symbol: SymbolId,
@@ -43,11 +46,12 @@ struct Shrink { root: SymbolId, element: TypeId, balanced: bool, next: MaybeShri
 
 fn value_of(n: NodeId) -> Value {
     let x = ctx.nodes[n];
-    return Value { ty: the_type(x.ty), root: x.root, place: x.place, readonly: x.readonly, growshrink: x.growshrink, inexact: x.inexact, known: x.known, bits: x.bits, held: x.held, fields: x.fields };
+    return Value { ty: the_type(x.ty), root: x.root, place: x.place, readonly: x.readonly, growshrink: x.growshrink, inexact: x.inexact, known: x.known, bits: x.bits, held: x.held, fields: x.fields, complemented: x.complemented };
 }
 fn annotate(n: NodeId, v: Value) -> Value {
     ctx.nodes[n].ty = some_type(v.ty); ctx.nodes[n].root = v.root; ctx.nodes[n].place = v.place;
     ctx.nodes[n].readonly = v.readonly; ctx.nodes[n].known = v.known; ctx.nodes[n].bits = v.bits;
+    ctx.nodes[n].complemented = v.complemented;
     ctx.nodes[n].held = v.held;
     ctx.nodes[n].fields = v.fields;
     ctx.nodes[n].growshrink = v.growshrink;
@@ -230,6 +234,12 @@ fn fits_plain(v: Value, target: TypeId) -> bool {
     if a.kind == T_INTEGER && b.kind == T_INTEGER {
         // Only an index of the array is one, and only `as` makes one.
         if b.owner.past > 0 { return a.owner == b.owner && a.part == b.part && a.bytes <= b.bytes && (a.flags == b.flags || b.flags & INT_BOUND != 0); }
+        // `~c` fits where c does: goose computes it at the type (spec 3.1).
+        if v.known && v.complemented && a.flags & INT_UNSIGNED == 0 {
+            let c = ~v.bits;
+            if (c as! i64) < 0 && b.flags & INT_UNSIGNED != 0 { return false; }
+            return integer_fits(c, target);
+        }
         if v.known {
             if a.flags & INT_UNSIGNED == 0 && (v.bits as! i64) < 0 && b.flags & INT_UNSIGNED != 0 { return false; }
             if a.flags & INT_UNSIGNED != 0 && v.bits > 9223372036854775807 && b.flags & INT_UNSIGNED == 0 { return false; }
@@ -312,8 +322,8 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         v.inexact = ctx.symbols[s].inexact;
         v.known = false; v.bits = ctx.symbols[s].bits;
     } else if tag == N_UNARY {
-        let operand = check_expression(the_node(x.a), scope, MaybeType {});
         let op = ctx.tokens[x.token].text;
+        let operand = check_expression(the_node(x.a), scope, if op == "(" { expected } else { MaybeType {} });
         if op == "&" {
             if operand.place.past == 0 { error_at(x.token, "cannot take a reference to a temporary"); }
             v = operand; v.ty = reference_type(decay(operand).ty, operand.readonly);
@@ -324,13 +334,16 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
                 if !numeric(v.ty) { error_at(x.token, "numeric operand required"); }
                 v.ty = plain_type(v.ty);
                 if op == "-" && ctx.types[v.ty].kind == T_INTEGER && ctx.types[v.ty].flags & 2 != 0 && v.bits != 9223372036854775808 { error_at(x.token, "cannot negate an unsigned value"); }
-                if v.known && ctx.types[v.ty].kind == T_INTEGER { if op == "-" { v.bits = 0 - v.bits; v.ty = default_integer(); } else { v.bits = ~v.bits; } }
+                if v.known && ctx.types[v.ty].kind == T_INTEGER { if op == "-" { v.bits = 0 - v.bits; v.ty = default_integer(); v.complemented = false; } else { v.bits = ~v.bits; v.complemented = !v.complemented; } }
                 v.place = MaybeSymbol {};
             }
         }
     } else if tag == N_BINARY {
         let a = operand_of(check_expression(the_node(x.a), scope, MaybeType {}));
-        let b = operand_of(check_expression(the_node(x.b), scope, MaybeType {}));
+        // An if of constants on the right is wanted at the left's type.
+        let right = the_node(x.b);
+        let wanted = if constant_choice(right) && numeric(a.ty) { some_type(a.ty) } else { MaybeType {} };
+        let b = operand_of(check_expression(right, scope, wanted));
         let op = ctx.tokens[x.token].text;
         if op == "&&" || op == "||" { require_fit(the_node(x.a), a, boolean_type()); require_fit(the_node(x.b), b, boolean_type()); v.ty = boolean_type(); }
         else if op == "==" || op == "!=" {
@@ -405,8 +418,15 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             let b = check_expression(the_node(x.c), scope, expected);
             v = a;
             if ctx.types[a.ty].kind == T_BOTTOM { v = b; }
+            else if a.known && b.known && expected.past > 0 && numeric(the_type(expected)) && fits(a, the_type(expected)) && fits(b, the_type(expected)) {
+                // Two constants take the type they are wanted at, as each
+                // would alone (spec 3.1).
+                v.ty = the_type(expected); require_fit(the_node(x.b), a, v.ty); require_fit(the_node(x.c), b, v.ty);
+            }
             else if ctx.types[b.ty].kind != T_BOTTOM && a.ty != b.ty {
-                if fits(b, a.ty) { require_fit(the_node(x.c), b, a.ty); }
+                // A constant branch adapts to the other's type.
+                if a.known && !b.known && fits(a, b.ty) { v.ty = b.ty; require_fit(the_node(x.b), a, b.ty); }
+                else if fits(b, a.ty) { require_fit(the_node(x.c), b, a.ty); }
                 else if fits(a, b.ty) { v.ty = b.ty; require_fit(the_node(x.b), a, b.ty); }
                 else { error_at(x.token, "branches have incompatible types"); }
             }
@@ -467,6 +487,12 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     return annotate(n, v);
 }
 
+// An if (in parentheses or not) whose value an operand is.
+recursive fn constant_choice(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { return constant_choice(the_node(x.a)); }
+    return x.tag == N_IF && x.c.past > 0;
+}
 recursive fn check_array(n: NodeId, scope: ScopeId, expected: MaybeType) -> Value {
     let x = ctx.nodes[n];
     var element = MaybeType {};

@@ -163,6 +163,7 @@ struct Node {
     held: MaybeSymbol = MaybeSymbol {},
     fields: MaybeEdge = MaybeEdge {},
     standalone: bool = false,
+    complemented: bool = false,
 }
 // A cell of a list of nodes, and one of a list of type arguments. A field
 // or a shrink is in one list only, and holds its own link.
