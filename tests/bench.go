@@ -261,17 +261,28 @@ func externs(hFile string) ([]signature, error) {
 	return out, nil
 }
 
-// goose-goose's C with the functions in sigs renamed with a prefix,
-// defined outside the file and never inlined, and main renamed.
+// goose-goose's C with a copy of each function in sigs under a prefix,
+// defined outside the file and never inlined, and main renamed. The
+// originals stay: a function the copy calls is the file's own, which the C
+// compiler inlines into the copy where it would into its caller, so that a
+// function in assembly that calls another is timed against its C with the
+// callee inlined as the C compiler inlines it (B2.2).
 func renamedC(cText, prefix string, sigs []signature) string {
-	text := cText
+	var copies strings.Builder
 	for _, sig := range sigs {
-		name := regexp.MustCompile(`\bgg_function_` + sig.id + `\b`)
-		text = name.ReplaceAllString(text, prefix+"gg_function_"+sig.id)
-		decl := regexp.MustCompile(`(?m)^static ([a-z0-9_]+ ` + prefix + `gg_function_` + sig.id + `\()`)
-		text = decl.ReplaceAllString(text, "__attribute__((noinline)) $1")
+		start := regexp.MustCompile(`(?m)^static [a-z0-9_]+ gg_function_` + sig.id + `\(.*\) \{$`).FindStringIndex(cText)
+		if start == nil {
+			continue
+		}
+		end := strings.Index(cText[start[0]:], "\n}\n")
+		if end < 0 {
+			continue
+		}
+		body := cText[start[0] : start[0]+end+3]
+		name := regexp.MustCompile(`^static ([a-z0-9_]+) gg_function_` + sig.id + `\(`)
+		copies.WriteString(name.ReplaceAllString(body, "__attribute__((noinline)) $1 "+prefix+"gg_function_"+sig.id+"("))
 	}
-	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + text
+	return "#define main gg_program_main_" + strings.TrimSuffix(prefix, "_") + "\n" + cText + copies.String()
 }
 
 // The Goose name of each function, from its .asm file's header comment.
@@ -473,7 +484,8 @@ int main(int argc, char **argv) {
 		for (char *p = strtok(list, ","); p; p = strtok(0, ","))
 			for (int f = 0; f < FNS; f++) if (fns[f].id == atoi(p)) chosen[f] = 1;
 	}
-	for (int k = 0; k < 5; k++) for (int j = 0; j < N; j++) R[k][j] = next();
+	/* No argument's low byte is 0, so that no width of it is a zero divisor (B2.2: a function that divides panics on one). */
+	for (int k = 0; k < 5; k++) for (int j = 0; j < N; j++) { R[k][j] = next(); if (!(R[k][j] & 0xff)) R[k][j] |= 1; }
 	warm(300000000u);
 	long iters[FNS];
 	for (int f = 0; f < FNS; f++) {
@@ -621,6 +633,20 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if *codeOnly {
 		return pb, listCode(pb, sigs, sDir, cObjects[0], code)
 	}
+	// The program's C with the assembly, main renamed: the functions the
+	// assembly calls that stay in C, and the runtime's helpers.
+	hText, err := os.ReadFile(hFile)
+	if err != nil {
+		return nil, err
+	}
+	hSrc, hObj := filepath.Join(dir, "hfuncs.c"), filepath.Join(dir, "hfuncs.o")
+	if err := os.WriteFile(hSrc, append([]byte("#define main gg_program_main_h\n"), hText...), 0o644); err != nil {
+		return nil, err
+	}
+	if err := build(*cc, append(timingCflags(), "-c", "-o", hObj, hSrc)...); err != nil {
+		return nil, err
+	}
+	cObjects = append(cObjects, hObj)
 	timingC := filepath.Join(dir, "timing.c")
 	if err := os.WriteFile(timingC, []byte(timingProgram(sigs)), 0o644); err != nil {
 		return nil, err

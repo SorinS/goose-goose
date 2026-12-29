@@ -108,6 +108,7 @@ var (
 	workFlag     = flag.String("work", "build/goosetests", "the work directory, for results.tsv and the files of programs that differ")
 	keep         = flag.Bool("keep", false, "keep the files of every program built")
 	verbose      = flag.Bool("v", false, "print every program's outcome and every reject reason")
+	ggFlags      = flag.String("ggflags", "", "flags for goose-goose's -s build, before the program (--all: also what the eligibility rules keep in C)")
 )
 
 func envOr(name, fallback string) string {
@@ -547,7 +548,7 @@ func assemblyPath(it *item, s *setup, dir string, e expectation, cRun result) {
 		return
 	}
 	hFile, hExe := filepath.Join(dir, "h.c"), filepath.Join(dir, "h")
-	r, err := runGG(dir, "-o", hFile, "-s", sDir, it.path)
+	r, err := runGG(dir, append(append([]string{"-o", hFile, "-s", sDir}, strings.Fields(*ggFlags)...), it.path)...)
 	if err != nil {
 		it.err = err
 		return
