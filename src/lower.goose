@@ -30,6 +30,9 @@ const IR_ROTR = 16;
 // optimize.goose's: how many values the result reads read this one, the
 // last that does, the value that replaces it, and how many cycles after the
 // arguments it is ready at the soonest.
+// B2.3's memory operations (memory.goose): `epoch`, the stores before a
+// load in its block, so that only loads between the same stores are
+// numbered alike; `seq`, a memory operation's place in the block's order.
 // The rest is the backend's: whether the result reads it, how many
 // values read it, and how many of them may extend it (a right shift of 8
 // or 16 bits, a conversion to a wider type), whether a conversion to 64
@@ -61,6 +64,10 @@ struct IrValue {
     hint: i64 = -1,
     home: i64 = -1,
     selectors: i64 = 0,
+    counted: bool = false,
+    demand: i64 = 0,
+    epoch: i64 = 0,
+    seq: i64 = 0,
 }
 // A parameter's or local's value in the function being lowered.
 struct IrName { symbol: SymbolId, value: ValueId }

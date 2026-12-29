@@ -13,6 +13,7 @@ import .emitter;
 import .render;
 import .lower;
 import .flow;
+import .memory;
 import .optimize;
 import .x86;
 

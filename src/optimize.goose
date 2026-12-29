@@ -29,7 +29,7 @@ fn numbered(v: IrValue) -> ValueId {
     while i > now.opt_first {
         i--;
         let x = ctx.ir_values[i];
-        if x.op != v.op || x.bits != v.bits || x.signed != v.signed || x.constant != v.constant || x.index != v.index || x.c.past != v.c.past || x.exact != v.exact { continue; }
+        if x.op != v.op || x.bits != v.bits || x.signed != v.signed || x.constant != v.constant || x.index != v.index || x.c.past != v.c.past || x.exact != v.exact || x.epoch != v.epoch || x.boolean != v.boolean { continue; }
         if x.a.past == v.a.past && x.b.past == v.b.past { return i as ValueId; }
         if commutes && x.a.past == v.b.past && x.b.past == v.a.past { return i as ValueId; }
     }
@@ -39,6 +39,8 @@ fn numbered(v: IrValue) -> ValueId {
     if v.c.past > 0 && ctx.ir_values[the_value(v.c)].depth > depth { depth = ctx.ir_values[the_value(v.c)].depth; }
     var cost = if v.op == IR_MUL { 3 } else { 1 };
     if v.op == IR_UDIV || v.op == IR_UMOD { cost = 20; }
+    if v.op == IR_MLOAD { cost = 5; }
+    if v.op == IR_MSTORE || v.op == IR_CHECK { cost = 0; }
     if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD { cost = 0; }
     if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
     var w = v;
@@ -892,6 +894,7 @@ recursive fn rebuilt(v: ValueId) -> ValueId {
     if x.map.past > 0 { return the_value(x.map); }
     var n = v;
     if x.op == IR_CONST { n = constant(x.bits, x.signed, x.constant); }
+    else if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK { n = rebuilt_memory(v); }
     else if x.op == IR_SELECT {
         let c = rebuilt(the_value(x.c)); let a = rebuilt(the_value(x.a));
         n = selection(c, a, rebuilt(the_value(x.b)));
@@ -907,8 +910,55 @@ recursive fn rebuilt(v: ValueId) -> ValueId {
         let a = rebuilt(the_value(x.a));
         n = operation(x.op, x.bits, x.signed, a, some_value(rebuilt(the_value(x.b))));
     }
+    // A division keeps its place in the block's order (memory.goose): its
+    // panic and a bounds check's come in the order the C reaches them.
+    if (x.op == IR_UDIV || x.op == IR_UMOD) && ctx.ir_values[n].op == x.op && ctx.ir_values[n].seq == 0 { ctx.ir_values[n].seq = x.seq; }
     ctx.ir_values[v].map = some_value(n);
     return n;
+}
+
+// A memory operation rebuilt (memory.goose): its operands rebuilt, a
+// constant index folded into the displacement, and a bounds check that
+// always holds (a constant index under a constant length, an unsigned index
+// of fewer bits than the length can count, an index masked below it)
+// dropped: the check of a 64-bit 0 against 1, which nothing emits.
+recursive fn rebuilt_memory(v: ValueId) -> ValueId {
+    let x = ctx.ir_values[v];
+    var y = x;
+    y.map = MaybeValue {}; y.uses = 0; y.user = MaybeValue {};
+    if x.a.past > 0 { y.a = some_value(rebuilt(the_value(x.a))); }
+    if x.b.past > 0 { y.b = some_value(rebuilt(the_value(x.b))); }
+    if x.c.past > 0 { y.c = some_value(rebuilt(the_value(x.c))); }
+    if (x.op == IR_MLOAD || x.op == IR_MSTORE) && y.b.past > 0 && ctx.ir_values[the_value(y.b)].op == IR_CONST {
+        let k = ctx.ir_values[the_value(y.b)].constant as! i64;
+        let disp = (y.constant as! i64) + k * y.index;
+        if disp >= -2147483648 && disp <= 2147483647 { y.constant = disp as! u64; y.b = MaybeValue {}; }
+    }
+    if x.op == IR_CHECK && check_holds(the_value(y.a), the_value(y.b), y.constant != 0) { return constant(64, true, 0); }
+    return numbered(y);
+}
+// Whether the bounds check of index a against length b, panicking where a
+// >= b (or a > b, `above`) as unsigned 64-bit values, always passes.
+fn check_holds(a: ValueId, b: ValueId, above: bool) -> bool {
+    let x = ctx.ir_values[a]; let y = ctx.ir_values[b];
+    if y.op != IR_CONST { return false; }
+    let len = y.constant;
+    if len >= 9223372036854775808 { return false; }
+    if x.op == IR_CONST { return if above { x.constant <= len } else { x.constant < len }; }
+    // An unsigned value of `bits` bits widened: below 2^bits.
+    var top = 0 as u64;
+    if x.op == IR_CONVERT && x.a.past > 0 {
+        let z = ctx.ir_values[the_value(x.a)];
+        if !z.signed && z.bits < 64 && !z.boolean { top = (1 as u64) << z.bits; }
+        if z.boolean { top = 2; }
+    }
+    // A value & k: at most k.
+    if x.op == IR_AND && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+        let k = ctx.ir_values[the_value(x.b)].constant & width_mask(x.bits);
+        if k < 9223372036854775807 && (top == 0 || k + 1 < top) { top = k + 1; }
+    }
+    if top == 0 { return false; }
+    return if above { top - 1 <= len } else { top <= len };
 }
 
 // The parameters of values first..last copied after them, in order, each
@@ -984,7 +1034,23 @@ recursive fn placed(v: ValueId, order: i64) -> ValueId {
     if x.map.past > 0 { return the_value(x.map); }
     var y = x;
     var second_first = order == 2;
-    if order == 0 && x.b.past > 0 && ctx.ir_values[the_value(x.b)].depth > ctx.ir_values[the_value(x.a)].depth { second_first = true; }
+    if (order == 0 || order == 3) && x.b.past > 0 && ctx.ir_values[the_value(x.b)].depth > ctx.ir_values[the_value(x.a)].depth { second_first = true; }
+    // Orders 3 and 4: of the operands of + * & | ^, the one whose shifts
+    // read the count in cl least changed goes first (cl_rank), so that cl is
+    // masked, negated or offset in place after the shifts by the count
+    // itself, as GCC orders rcx_masked's and clang neg_after's; and in order
+    // 4, of two alike, a shift itself, so that shifts by cl, of three µops
+    // each, come together and fill the µop cache's ways of six (rcx_masked:
+    // two shifts and their xor with the count in that order need four ways
+    // in a window, the shifts together three).
+    if order >= 3 && x.b.past > 0 && (x.op == IR_ADD || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR) {
+        let ra = cl_rank(the_value(x.a), 0); let rb = cl_rank(the_value(x.b), 0);
+        if ra >= 0 && rb >= 0 && ra != rb { second_first = rb < ra; }
+        else if order == 4 && ra >= 0 && rb >= 0 {
+            let sa = shift_root(the_value(x.a)); let sb = shift_root(the_value(x.b));
+            if sa != sb { second_first = sb; }
+        }
+    }
     if second_first && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), order)); }
     if x.a.past > 0 { y.a = some_value(placed(the_value(x.a), order)); }
     if !second_first && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), order)); }
@@ -999,6 +1065,59 @@ recursive fn placed(v: ValueId, order: i64) -> ValueId {
     ctx.ir_values[v].map = some_value(n);
     return n;
 }
+// How a value's shifts by a variable count change the count in cl, for
+// order 3 of `placed`: -1 where it neither shifts by a variable count nor
+// reads such a count as a value; 0 where it reads the count as it is (a
+// 32- or 64-bit shift, a rotate, the count as a value); 1 or 2 where a 16-
+// or an 8-bit shift masks it; 3 where it shifts by -n or n + c, which cl
+// computes in place. The greatest of its parts'.
+recursive fn cl_rank(v: ValueId, depth: i64) -> i64 {
+    let x = ctx.ir_values[v];
+    if depth > 10 { return -1; }
+    if x.counted { return 0; }
+    var r = -1;
+    var k = 0;
+    if (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op != IR_CONST {
+        let c = ctx.ir_values[the_value(x.b)];
+        if (x.op == IR_SHL || x.op == IR_SHR) && x.bits < 32 { k = if x.bits == 16 { 1 } else { 2 }; }
+        if c.op == IR_NEG || (c.op == IR_ADD && c.b.past > 0 && ctx.ir_values[the_value(c.b)].op == IR_CONST) { k = 3; }
+        r = k;
+        if x.a.past > 0 { let s = cl_rank(the_value(x.a), depth + 1); if s > r { r = s; } }
+        return r;
+    }
+    for o in [x.a, x.b, x.c] { if o.past > 0 { let s = cl_rank(the_value(o), depth + 1); if s > r { r = s; } } }
+    return r;
+}
+// Whether a value is a shift or rotate by a variable count, or one
+// converted.
+recursive fn shift_root(v: ValueId) -> bool {
+    let x = ctx.ir_values[v];
+    if x.op == IR_CONVERT && x.a.past > 0 { return shift_root(the_value(x.a)); }
+    return (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op != IR_CONST;
+}
+// Whether values first..last have two or more shifts by variable counts,
+// one of which changes its count (cl_rank above 0), so that order 3 can
+// differ from order 0; and each count's value marked `counted`.
+fn cl_orders(first: i64, last: i64) -> bool {
+    var shifts = 0; var changed = false;
+    var i = first;
+    while i <= last { ctx.ir_values[i].counted = false; i++; }
+    i = first;
+    while i <= last {
+        let x = ctx.ir_values[i];
+        if (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op != IR_CONST {
+            shifts++;
+            var c = the_value(x.b);
+            let y = ctx.ir_values[c];
+            if (x.op == IR_SHL || x.op == IR_SHR) && x.bits < 32 { changed = true; }
+            if y.op == IR_NEG || (y.op == IR_ADD && y.b.past > 0 && ctx.ir_values[the_value(y.b)].op == IR_CONST) { changed = true; c = the_value(y.a); }
+            if ctx.ir_values[c].op == IR_PARAM || ctx.ir_values[c].op == IR_GET || ctx.ir_values[c].op == IR_LOAD { ctx.ir_values[c].counted = true; }
+        }
+        i++;
+    }
+    return shifts >= 2 && changed;
+}
+
 // The simplified values first..last copied after them in the order the
 // result reads them, as `placed` orders them; now.opt_first is the new
 // first value. Returns the new IR_RETURN.
@@ -1125,6 +1244,9 @@ fn optimize_block(b: i64) -> ValueId {
     let t = ctx.ir_values[last];
     var ta = MaybeValue {};
     if t.a.past > 0 { ta = some_value(rebuilt(the_value(t.a))); }
+    // A struct result's second eightbyte (memory.goose).
+    var tb = MaybeValue {};
+    if t.op == IR_RETURN && t.b.past > 0 { tb = some_value(rebuilt(the_value(t.b))); }
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
@@ -1139,7 +1261,7 @@ fn optimize_block(b: i64) -> ValueId {
             ir_value(IrValue { op: IR_KEEP, bits: v.bits, signed: v.signed, a: some_value(block_leaf(k)), boolean: v.boolean, index: k });
         }
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, boolean: t.boolean, index: t.index });
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index });
 }
 // The simplified values of a block, first..last, copied after them in the
 // order its roots read them, as `scheduled` orders a function's: the leaves
@@ -1149,6 +1271,31 @@ fn optimize_block(b: i64) -> ValueId {
 fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId {
     now.opt_first = ctx.ir_values.len;
     copied_leaves(first, last);
+    // B2.3: a block with loads, stores or bounds checks places them first,
+    // and its divisions, in the block's order (`seq`), whatever the order of
+    // its results: a load after the stores before it and before those after
+    // it, a check before what it guards, the panics as the C reaches them.
+    ctx.mem_ops.resize(0);
+    var memory = false;
+    var j = first;
+    while j < last {
+        let op = ctx.ir_values[j].op;
+        if op == IR_MLOAD || op == IR_MSTORE || op == IR_CHECK { memory = true; }
+        if (op == IR_MLOAD || op == IR_MSTORE || op == IR_CHECK || op == IR_UDIV || op == IR_UMOD) && ctx.ir_values[j].seq > 0 { ctx.mem_ops.push(j as ValueId); }
+        j++;
+    }
+    if memory {
+        var p = 1;
+        while p < ctx.mem_ops.len {
+            var q = p;
+            while q > 0 && ctx.ir_values[ctx.mem_ops[q - 1]].seq > ctx.ir_values[ctx.mem_ops[q]].seq {
+                let t = ctx.mem_ops[q]; ctx.mem_ops[q] = ctx.mem_ops[q - 1]; ctx.mem_ops[q - 1] = t;
+                q--;
+            }
+            p++;
+        }
+        for k in 0..ctx.mem_ops.len { placed(ctx.mem_ops[k], order); }
+    }
     var i = first;
     while i < last {
         let k = if reverse { last - 1 - (i - first) } else { i };
@@ -1164,6 +1311,8 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
     let t = ctx.ir_values[last];
     var ta = MaybeValue {};
     if t.a.past > 0 { ta = some_value(placed(the_value(t.a), order)); }
+    var tb = MaybeValue {};
+    if t.op == IR_RETURN && t.b.past > 0 { tb = some_value(placed(the_value(t.b), order)); }
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
@@ -1171,5 +1320,5 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
         if (x.op == IR_KEEP && !memory) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index }); }
         i++;
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, boolean: t.boolean, index: t.index });
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index });
 }

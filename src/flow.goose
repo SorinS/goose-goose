@@ -55,10 +55,21 @@ const IR_LOAD = 34;
 const HELPER_DIV = 0;
 const HELPER_MOD = 1;
 const HELPER_DIVISION_BY_ZERO = 2;
+// B2.3: gg_fail with gg_index's message and with gg_sub's.
+const HELPER_INDEX = 3;
+const HELPER_SLICE = 4;
 fn helper_name(k: i64) -> const u8[:] {
     if k == HELPER_DIV { return "gg_asm_div"; }
     if k == HELPER_MOD { return "gg_asm_mod"; }
+    if k == HELPER_INDEX { return "gg_asm_index_out_of_bounds"; }
+    if k == HELPER_SLICE { return "gg_asm_slice_out_of_bounds"; }
     return "gg_asm_division_by_zero";
+}
+// The local label of a helper's panic path.
+fn panic_label(k: i64) -> const u8[:] {
+    if k == HELPER_INDEX { return ".Lbounds"; }
+    if k == HELPER_SLICE { return ".Lslice"; }
+    return ".Lpanic";
 }
 
 fn is_compare(op: i64) -> bool { return op >= IR_EQ && op <= IR_GE; }
@@ -152,7 +163,7 @@ struct FlowArm { current: MaybeValue, dirty: bool }
 // bits of register src, or the constant `value` where src is -1, into dst.
 struct FlowMove { dst: i64, src: i64, value: u64 = 0, width: i64 = 64, done: bool = false }
 // A local's variable, and for a range's binding the index it reads.
-struct FlowName { symbol: SymbolId, variable: i64, view_bits: i64 = 0, view_signed: bool = false }
+struct FlowName { symbol: SymbolId, variable: i64, view_bits: i64 = 0, view_signed: bool = false, len_var: i64 = -1, kind: i64 = 0 }
 // A loop-invariant expression computed before its loop, into a variable.
 struct FlowHoist { node: NodeId, variable: i64, constant: u64 = 0, bits: i64 = 0 }
 
@@ -363,7 +374,7 @@ recursive fn flow_effects(part: MaybeNode) -> bool {
     if part.past == 0 { return false; }
     let x = ctx.nodes[the_node(part)];
     if x.tag == N_FUNCTION { return false; }
-    if x.tag == N_CALL { return true; }
+    if x.tag == N_CALL || x.tag == N_INDEX || x.tag == N_SLICE { return true; }
     if x.tag == N_BINARY && (ctx.tokens[x.token].text == "/" || ctx.tokens[x.token].text == "%") { return true; }
     if flow_effects(x.a) || flow_effects(x.b) || flow_effects(x.c) { return true; }
     var e = x.first.past;
@@ -399,8 +410,8 @@ fn flow_uncarry(c: FlowCarry) -> ValueId {
 fn flow_base() -> i64 {
     if now.flow_base_var < 0 {
         let v = flow_hidden(64, true);
-        ctx.ir_vars[v].parameter = now.flow_params;
-        if now.flow_params >= 6 { ctx.ir_vars[v].stack_param = now.flow_params - 6; }
+        ctx.ir_vars[v].parameter = now.flow_base_slot;
+        if now.flow_base_slot >= 6 { ctx.ir_vars[v].stack_param = now.flow_base_slot - 6; }
         ctx.ir_vars[v].assigned = false;
         now.flow_base_var = v;
     }
@@ -503,7 +514,7 @@ recursive fn flow_call(n: NodeId, statement: bool) -> MaybeValue {
 fn flow_divide(op: const u8[:], ty: TypeId, a: ValueId, b: ValueId) -> MaybeValue {
     let bits = ir_bits(ty); let signed = ir_signed(ty);
     if !signed {
-        let v = ir_value(IrValue { op: if op == "/" { IR_UDIV } else { IR_UMOD }, bits: bits, signed: false, a: some_value(a), b: some_value(b) });
+        let v = ir_value(IrValue { op: if op == "/" { IR_UDIV } else { IR_UMOD }, bits: bits, signed: false, a: some_value(a), b: some_value(b), seq: mem_next_seq() });
         ir_value(IrValue { op: IR_EFFECT, bits: bits, signed: false, a: some_value(v) });
         now.flow_divides = true;
         return some_value(v);
@@ -547,6 +558,8 @@ recursive fn flow_expression(n: NodeId) -> MaybeValue {
     while h > 0 { h--; if ctx.flow_hoists[h].node == n { return some_value(flow_read(ctx.flow_hoists[h].variable)); } }
     if x.tag == N_INT { return some_value(flow_constant(ir_bits(ty), ir_signed(ty), x.bits)); }
     if x.tag == N_BOOL { return some_value(flow_bool(ctx.tokens[x.token].text == "true")); }
+    // B2.3: an element, a field, a length (memory.goose).
+    if x.tag == N_MEMBER || x.tag == N_INDEX { return mem_expression(n); }
     if x.tag == N_NAME {
         if x.symbol.past == 0 { return MaybeValue {}; }
         let v = flow_variable_of(the_symbol(x.symbol));
@@ -754,6 +767,8 @@ recursive fn flow_into(n: NodeId, dest: i64) {
         flow_statement(n);
         return;
     }
+    // A struct result (memory.goose).
+    if dest == FLOW_RETURN && now.flow_result_struct.past > 0 { mem_return_struct(n); return; }
     let v = flow_expression(n);
     if v.past == 0 {
         // An expression that is not a value, or not one the lowering takes.
@@ -1102,6 +1117,8 @@ recursive fn flow_statement(n: NodeId) {
         let name = ctx.nodes[the_node(first_child(n))];
         if name.symbol.past == 0 { flow_fail(); return; }
         let s = the_symbol(name.symbol);
+        // A slice or a struct value (memory.goose).
+        if flow_bits(symbol_type(s)) == 0 && mem_bind(n, s) { return; }
         if flow_bits(symbol_type(s)) == 0 { flow_fail(); return; }
         let v = flow_new_variable(name.symbol, symbol_type(s));
         if flow_is_assigned(s) { ctx.ir_vars[v].assigned = true; }
@@ -1123,6 +1140,8 @@ recursive fn flow_statement(n: NodeId) {
         return;
     }
     if x.tag == N_ASSIGN {
+        // To an element, a field, a struct or a slice (memory.goose).
+        if mem_assign(n) { return; }
         if x.a.past == 0 || ctx.nodes[the_node(x.a)].tag != N_NAME || ctx.nodes[the_node(x.a)].symbol.past == 0 { flow_fail(); return; }
         let v = flow_variable_of(the_symbol(ctx.nodes[the_node(x.a)].symbol));
         if v < 0 { flow_fail(); return; }
@@ -1134,6 +1153,14 @@ recursive fn flow_statement(n: NodeId) {
         let value = flow_assigned_value(n, v);
         if value.past == 0 { flow_fail(); return; }
         flow_write(v, the_value(value));
+        // Lowered again for registers: a block after each assignment too,
+        // where values of many variables are live at once (tests/b4's
+        // double_round: sixteen words of state and the pointer).
+        if now.flow_split && flow_open() && ctx.ir_values[the_value(value)].op != IR_CONST && now.flow_split_assignments {
+            let next = flow_new_block();
+            flow_jump(next);
+            flow_start(next);
+        }
         return;
     }
     if x.tag == N_EXPR_STMT {
@@ -1149,10 +1176,13 @@ recursive fn flow_statement(n: NodeId) {
         return;
     }
     if x.tag == N_RETURN {
+        // `return;` of a function of no result.
+        if now.flow_result_void && x.a.past == 0 && child_count(n) == 0 { flow_end(IR_RETURN, MaybeValue {}, -1, -1); return; }
         if x.a.past > 0 || child_count(n) != 1 { flow_fail(); return; }
         let r = the_node(first_child(n));
         let t = ctx.nodes[r].tag;
         if (t == N_IF && !flow_selectable(r)) || t == N_BLOCK { flow_into(r, FLOW_RETURN); return; }
+        if now.flow_result_struct.past > 0 { mem_return_struct(r); return; }
         let v = flow_expression(r);
         if v.past == 0 || ctx.ir_values[the_value(v)].boolean != now.flow_result_boolean { flow_fail(); return; }
         flow_store(FLOW_RETURN, the_value(v));
@@ -1304,36 +1334,88 @@ fn flow_function(id: SpecId) -> bool {
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
     if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.result.past == 0 || spec.body.past == 0 { return false; }
     let result = the_type(spec.result);
-    if flow_bits(result) == 0 || ctx.types[result].size_class != 0 { return false; }
-    // Every name the body declares is an integer or boolean local.
+    // An integer or a boolean, or (B2.3) a struct of them, or none.
+    let struct_result = mem_kind(result) == MEM_STRUCT;
+    let void_result = ctx.types[result].kind == T_VOID;
+    if (flow_bits(result) == 0 && !struct_result && !void_result) || ctx.types[result].size_class != 0 { return false; }
+    // Every name the body declares is an integer or boolean local, or a
+    // reference, a slice or a struct value (memory.goose); a struct
+    // literal's temporary is nothing the lowering keeps.
     for s in ctx.symbols {
         if s.scope == 0 || ctx.scopes[s.scope].function != some_spec(id) { continue; }
-        if s.kind != 2 || s.ty.past == 0 || flow_bits(the_type(s.ty)) == 0 { return false; }
+        if s.ty.past == 0 { return false; }
+        let st = the_type(s.ty);
+        if s.kind == 4 && ctx.types[st].kind == T_STRUCT { continue; }
+        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE) { return false; }
     }
     now.flow_blocks = ctx.ir_blocks.len; now.flow_vars = ctx.ir_vars.len; now.flow_names = ctx.flow_names.len;
     now.flow_controls = ctx.flow_controls.len; now.flow_failed = false; now.flow_block = -1; now.flow_assigned = ctx.flow_assigned.len;
     ctx.flow_hoists.resize(0); ctx.flow_variant.resize(0);
     ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0);
     now.flow_base_var = -1; now.flow_calls = 0; now.flow_divides = false; now.flow_helpers = 0; now.flow_max_args = 0;
+    now.flow_fields = ctx.flow_fields.len; ctx.flow_struct_values.resize(0);
+    now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false;
+    now.flow_result_struct = MaybeType {}; now.flow_result_hidden = -1;
     now.flow_result_bits = flow_bits(result); now.flow_result_signed = flow_signed(result); now.flow_result_boolean = flow_boolean(result);
+    now.flow_result_void = void_result;
     flow_mark_assigned(spec.body);
-    // The parameters: the first six arguments (the stack base among them)
-    // in registers, the others on the stack.
+    // The arguments, as SysV places them: each eightbyte in the next of rdi,
+    // rsi, rdx, rcx, r8 and r9, and past them on the stack; a slice's two, or
+    // a struct's two, both in registers or both on the stack, which leaves a
+    // register for the arguments after. A struct result of the MEMORY class
+    // takes rdi first, for the pointer to where it goes.
+    var gpr = 0; var stack = 0;
+    if struct_result {
+        now.flow_result_struct = some_type(result);
+        now.flow_result_bits = 64; now.flow_result_signed = false; now.flow_result_boolean = false;
+        if !mem_in_registers(result) {
+            let h = flow_hidden(64, false);
+            ctx.ir_vars[h].parameter = 0; ctx.ir_vars[h].assigned = false;
+            now.flow_result_hidden = h;
+            gpr = 1;
+        }
+    }
     var index = 0;
     var e = ctx.nodes[spec.parameters].first.past;
     while e > 0 {
         let symbol = ctx.nodes[ctx.edges[e - 1].value].symbol;
         if symbol.past == 0 { return false; }
-        let ty = symbol_type(the_symbol(symbol));
-        if flow_bits(ty) == 0 { return false; }
-        let v = flow_new_variable(symbol, ty);
-        ctx.ir_vars[v].parameter = index;
-        if index >= 6 { ctx.ir_vars[v].stack_param = index - 6; }
-        if flow_is_assigned(the_symbol(symbol)) { ctx.ir_vars[v].assigned = true; }
-        flow_name(the_symbol(symbol), v);
+        let s = the_symbol(symbol);
+        let ty = symbol_type(s);
+        let kind = mem_kind(ty);
+        if flow_bits(ty) == 0 && kind == MEM_NONE { return false; }
+        if kind == MEM_STRUCT && !mem_in_registers(ty) { return false; }
+        let words = if kind == MEM_SLICE { 2 } else if kind == MEM_STRUCT { mem_eightbytes(ty) } else { 1 };
+        var slot = 0;
+        if gpr + words <= 6 { slot = gpr; gpr += words; } else { slot = 6 + stack; stack += words; now.flow_stack_args = true; }
+        if kind == MEM_NONE {
+            let v = flow_new_variable(symbol, ty);
+            ctx.ir_vars[v].parameter = slot;
+            if slot >= 6 { ctx.ir_vars[v].stack_param = slot - 6; }
+            if flow_is_assigned(s) { ctx.ir_vars[v].assigned = true; }
+            flow_name(s, v);
+        } else {
+            // A reference's pointer, a slice's pointer and length, a struct's
+            // eightbytes: hidden 64-bit variables, each in its slot.
+            var parts: i64[>..<] = [];
+            for k in words {
+                let v = flow_hidden(64, kind == MEM_SLICE && k == 1);
+                ctx.ir_vars[v].parameter = slot + k;
+                if slot + k >= 6 { ctx.ir_vars[v].stack_param = slot + k - 6; }
+                ctx.ir_vars[v].assigned = false;
+                parts.push(v);
+            }
+            if kind == MEM_REF { ctx.flow_names.push(FlowName { symbol: s, variable: parts[0], kind: MEM_REF }); }
+            if kind == MEM_SLICE {
+                if flow_is_assigned(s) { ctx.ir_vars[parts[0]].assigned = true; ctx.ir_vars[parts[1]].assigned = true; }
+                ctx.flow_names.push(FlowName { symbol: s, variable: parts[0], len_var: parts[1], kind: MEM_SLICE });
+            }
+            if kind == MEM_STRUCT { ctx.flow_names.push(FlowName { symbol: s, variable: parts[0], len_var: if words == 2 { parts[1] } else { -1 }, kind: MEM_STRUCT }); }
+        }
         index++; e = ctx.edges[e - 1].next.past;
     }
     now.flow_params = index;
+    now.flow_base_slot = if gpr < 6 { gpr } else { 6 + stack };
     let body = ctx.nodes[the_node(spec.body)];
     if body.tag != N_BLOCK { return false; }
     // The eligibility rule's first part: a function with a loop stays in C,
@@ -1342,10 +1424,17 @@ fn flow_function(id: SpecId) -> bool {
     if !now.flow_all && flow_has_loop(spec.body) { return false; }
     let entry = flow_new_block();
     flow_start(entry);
+    // A struct argument's fields, each a variable, taken from its
+    // eightbytes: its bits at its offset (memory.goose).
+    if !mem_unpack_struct_parameters(spec) { return false; }
     // The body's value, or a return on each path.
     if body.a.past > 0 && ctx.nodes[the_node(body.a)].tag == N_RETURN { return false; }
-    flow_into(the_node(spec.body), if body.a.past > 0 { FLOW_RETURN } else { FLOW_DISCARD });
+    // The body's value is the result, but of a function of no result (whose
+    // body may end in a loop, a statement with no semicolon).
+    flow_into(the_node(spec.body), if body.a.past > 0 && !void_result { FLOW_RETURN } else { FLOW_DISCARD });
     ctx.flow_controls.resize(now.flow_controls);
+    // A function of no result returns at its end.
+    if void_result && !now.flow_failed && flow_open() { flow_end(IR_RETURN, MaybeValue {}, -1, -1); }
     if now.flow_failed || flow_open() { now.flow_block = -1; return false; }
     return true;
 }

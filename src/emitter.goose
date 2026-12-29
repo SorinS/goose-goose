@@ -634,6 +634,8 @@ fn generate_c() {
     if now.asm_helpers & (1 << HELPER_DIV) != 0 { ctx.c_final.append("int64_t gg_asm_div(int64_t a, int64_t b) { return gg_div(a, b); }\n"); }
     if now.asm_helpers & (1 << HELPER_MOD) != 0 { ctx.c_final.append("int64_t gg_asm_mod(int64_t a, int64_t b) { return gg_mod(a, b); }\n"); }
     if now.asm_helpers & (1 << HELPER_DIVISION_BY_ZERO) != 0 { ctx.c_final.append("void gg_asm_division_by_zero(void) { gg_fail(\"division by zero\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_INDEX) != 0 { ctx.c_final.append("void gg_asm_index_out_of_bounds(void) { gg_fail(\"array index out of bounds\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_SLICE) != 0 { ctx.c_final.append("void gg_asm_slice_out_of_bounds(void) { gg_fail(\"slice out of bounds\"); }\n"); }
     let type_start = ctx.c_output.len;
     for t, i in ctx.types { emit_type(i as TypeId); }
     c_format_helpers(); c_frames(); ctx.c_final.append(ctx.c_output[type_start..]);

@@ -78,10 +78,161 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     if mnemonic[0] == 'j' && mnemonic != "jmp" { now.flow_branches++; }
     if mnemonic.len > 4 && mnemonic[..4] == "cmov" { now.flow_cmovs++; }
+    // A product of two registers (B2.3's eligibility rule counts them).
+    if mnemonic == "imul" && imul_registers(operands) { now.asm_products++; }
+    // A straight-line function's instructions wait in a buffer for the
+    // pairing pass (paired_shifts) before they are counted and written.
+    if now.asm_buffering {
+        ctx.asm_buffer_m.push(save_text(mnemonic)); ctx.asm_buffer_o.push(save_text(operands));
+        if now.asm_dry { now.asm_count++; }
+        return;
+    }
     uop_cache_count(save_text(mnemonic), save_text(operands));
     if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
+}
+// Whether imul's operands are two registers (no immediate).
+fn imul_registers(operands: const u8[:]) -> bool {
+    var commas = 0;
+    for c in operands { if c == ',' { commas++; } }
+    if commas != 1 { return false; }
+    var k = 0;
+    while operands[k] != ',' { k++; }
+    return register_number(operands[k + 2..]) >= 0;
+}
+// The registers an instruction of a straight-line function reads and
+// writes, as masks of register numbers, for paired_shifts; false where it is
+// not one of the forms it knows (then nothing moves).
+fn insn_registers(mnemonic: const u8[:], operands: const u8[:]) -> bool {
+    now.insn_reads = 0; now.insn_writes = 0;
+    var a = operands; var b = operands[..0]; var c = operands[..0];
+    var k = 0;
+    while k < a.len && a[k] != ',' { k++; }
+    if k < a.len {
+        b = a[k + 2..]; a = a[..k];
+        k = 0;
+        while k < b.len && b[k] != ',' { k++; }
+        if k < b.len { c = b[k + 2..]; b = b[..k]; }
+    }
+    if is_memory(a) || is_memory(b) || is_memory(c) {
+        // lea's address only.
+        if mnemonic != "lea" { return false; }
+    }
+    let ra = register_number(a);
+    if mnemonic == "ret" { return false; }
+    if ra < 0 { return false; }
+    let wa = 1 << ra;
+    for t in [b, c] {
+        if t.len == 0 { continue; }
+        let r = register_number(t);
+        if r >= 0 { now.insn_reads |= 1 << r; }
+        else if is_memory(t) {
+            var j = 0;
+            var start = 1;
+            while j < t.len {
+                if t[j] == '[' || t[j] == '+' || t[j] == '-' || t[j] == '*' || t[j] == ']' {
+                    if j > start { let q = register_number(t[start..j]); if q >= 0 { now.insn_reads |= 1 << q; } }
+                    start = j + 1;
+                }
+                j++;
+            }
+        } else if !is_number(t) { return false; }
+    }
+    now.insn_writes = wa;
+    // What reads its destination too: all but mov, movzx, movsx, movsxd,
+    // lea and imul of three operands.
+    if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || (mnemonic == "imul" && c.len > 0)) { now.insn_reads |= wa; }
+    // A write of part of a register reads the rest.
+    if register_width(a) < 32 { now.insn_reads |= wa; }
+    return true;
+}
+// Instruction k's µops in the cache's ways, as uop_cache_count counts them.
+fn buffered_uops(k: i64) -> i64 {
+    let m = ctx.asm_buffer_m[k]; let o = ctx.asm_buffer_o[k];
+    return instruction_uops(m, o, instruction_bytes(m, o));
+}
+// Moves each instruction of three µops (a shift by cl) up to just after the
+// one before it, where nothing between them reads or writes what it does,
+// so that the two fill a way of six µops of the µop cache (counts'
+// rcx_masked: its two 32-bit shifts by cl apart need four ways in a window,
+// together three, as GCC orders them). The flags of a straight-line
+// function are read by nothing.
+fn paired_shifts() {
+    let n = ctx.asm_buffer_m.len;
+    for k in 0..n { if !insn_registers(ctx.asm_buffer_m[k], ctx.asm_buffer_o[k]) && ctx.asm_buffer_m[k] != "ret" { return; } }
+    var i = 0;
+    while i < n {
+        if buffered_uops(i) != 3 { i++; continue; }
+        // The next instruction of three µops after i.
+        var j = i + 1;
+        while j < n && buffered_uops(j) != 3 { j++; }
+        if j >= n || j == i + 1 || ctx.asm_buffer_m[j] == "ret" { i++; continue; }
+        insn_registers(ctx.asm_buffer_m[j], ctx.asm_buffer_o[j]);
+        let jr = now.insn_reads; let jw = now.insn_writes;
+        var free = true;
+        for q in (i + 1)..j {
+            insn_registers(ctx.asm_buffer_m[q], ctx.asm_buffer_o[q]);
+            if (now.insn_writes & (jr | jw)) != 0 || (now.insn_reads & jw) != 0 { free = false; }
+        }
+        if free {
+            let m = ctx.asm_buffer_m[j]; let o = ctx.asm_buffer_o[j];
+            var q = j;
+            while q > i + 1 { ctx.asm_buffer_m[q] = ctx.asm_buffer_m[q - 1]; ctx.asm_buffer_o[q] = ctx.asm_buffer_o[q - 1]; q--; }
+            ctx.asm_buffer_m[i + 1] = m; ctx.asm_buffer_o[i + 1] = o;
+            i = i + 2;
+        } else { i++; }
+    }
+}
+// Moves each copy of a register into another (mov of 32 or 64 bits, which
+// the renamer eliminates) up to just after the last instruction before it
+// that writes its source or reads or writes its destination, as GCC orders
+// them (shapes' parens: the copy of a, which a - b needs while a is read
+// later, after a + b's lea, timed 7% slower in latency than GCC's code with
+// the copy first, and even with it first). The flags of a straight-line
+// function are read by nothing.
+fn early_copies() {
+    let n = ctx.asm_buffer_m.len;
+    for k in 0..n { if !insn_registers(ctx.asm_buffer_m[k], ctx.asm_buffer_o[k]) && ctx.asm_buffer_m[k] != "ret" { return; } }
+    var i = 1;
+    while i < n {
+        let m = ctx.asm_buffer_m[i]; let o = ctx.asm_buffer_o[i];
+        var copy = false;
+        if m == "mov" {
+            insn_registers(m, o);
+            copy = now.insn_reads != 0 && (now.insn_reads & (now.insn_reads - 1)) == 0;
+        }
+        if !copy { i++; continue; }
+        let cr = now.insn_reads; let cw = now.insn_writes;
+        var to = i;
+        while to > 0 {
+            insn_registers(ctx.asm_buffer_m[to - 1], ctx.asm_buffer_o[to - 1]);
+            if (now.insn_writes & (cr | cw)) != 0 || (now.insn_reads & cw) != 0 { break; }
+            to--;
+        }
+        if to < i {
+            var q = i;
+            while q > to { ctx.asm_buffer_m[q] = ctx.asm_buffer_m[q - 1]; ctx.asm_buffer_o[q] = ctx.asm_buffer_o[q - 1]; q--; }
+            ctx.asm_buffer_m[to] = m; ctx.asm_buffer_o[to] = o;
+        }
+        i++;
+    }
+}
+// The buffered instructions, paired, counted into the µop cache, and
+// written (but in a dry run).
+fn flush_buffer() {
+    now.asm_buffering = false;
+    early_copies();
+    paired_shifts();
+    for k in 0..ctx.asm_buffer_m.len {
+        let m = ctx.asm_buffer_m[k]; let o = ctx.asm_buffer_o[k];
+        uop_cache_count(m, o);
+        if !now.asm_dry {
+            if o.len == 0 { format(ctx.asm_text, "\t", m, "\n"); }
+            else { format(ctx.asm_text, "\t", m, "\t", o, "\n"); }
+        }
+    }
+    ctx.asm_buffer_m.resize(0); ctx.asm_buffer_o.resize(0);
 }
 
 // ---- The µop cache ----------------------------------------------------------
@@ -270,14 +421,28 @@ fn uop_cache_reset() {
     now.uop_offset = 0; now.uop_fuses = false; now.uop_ways = 0;
     now.uop_window0 = -1; now.uop_used0 = 0; now.uop_room0 = 0;
     now.uop_window16 = -1; now.uop_used16 = 0; now.uop_room16 = 0;
+    now.uop_total = 0; now.uop_jcc = 0; now.uop_last = 0;
 }
 // Counts an instruction into the ways of its window, from each start; the
-// most any window needs is now.uop_ways. x86 saves the text first, so that
-// what measures it is one specialization, not one for each of x86's.
+// most any window needs is now.uop_ways, and now.uop_total the ways of all
+// windows from both starts, about the cycles the cache takes to deliver
+// the code. And Intel's JCC erratum (Skylake to Coffee Lake, with the
+// microcode that fixes it): a jump, call or ret, or a cmp, test, add, sub
+// or and fused with the jcc after it, that crosses a 32-byte boundary or
+// ends at one keeps its window out of the cache; now.uop_jcc counts them,
+// from each start. (tests/b1's sums_live, 80 bytes, its ret ending at a
+// boundary from a start at 16 or 48, timed 20% slower than GCC's code in
+// throughput there and 1-2% faster at 0 and 32; neg_after, 17 bytes, its
+// ret alone in a second window from a start at 16 or 48, 16% to 22%.) x86
+// saves the text first, so that what measures it is one specialization,
+// not one for each of x86's.
 fn uop_cache_count(mnemonic: const u8[:], operands: const u8[:]) {
     let bytes = instruction_bytes(mnemonic, operands);
     let u = instruction_uops(mnemonic, operands, bytes);
     let ends = mnemonic == "jmp" || mnemonic == "ret" || mnemonic == "call";
+    let jump = ends || mnemonic[0] == 'j';
+    // A fused pair starts at its cmp, test, add, sub or and.
+    let from = if mnemonic[0] == 'j' && mnemonic != "jmp" && now.uop_fuses { now.uop_last } else { now.uop_offset };
     for s in 2 {
         let window = (now.uop_offset + 16 * s) / 32;
         var current = if s == 0 { now.uop_window0 } else { now.uop_window16 };
@@ -285,18 +450,36 @@ fn uop_cache_count(mnemonic: const u8[:], operands: const u8[:]) {
         var room = if s == 0 { now.uop_room0 } else { now.uop_room16 };
         if window != current { current = window; used = 0; room = 0; }
         if u > 0 {
-            if u > room { used++; room = 6; }
+            if u > room { used++; now.uop_total++; room = 6; }
             room -= u;
             if ends { room = 0; }
         }
         if used > now.uop_ways { now.uop_ways = used; }
         if s == 0 { now.uop_window0 = current; now.uop_used0 = used; now.uop_room0 = room; }
         else { now.uop_window16 = current; now.uop_used16 = used; now.uop_room16 = room; }
+        if jump {
+            let start = from + 16 * s; let end = now.uop_offset + 16 * s + bytes;
+            if start / 32 != (end - 1) / 32 || end % 32 == 0 { now.uop_jcc++; }
+        }
     }
+    now.uop_last = now.uop_offset;
     now.uop_offset += bytes;
     now.uop_fuses = mnemonic == "cmp" || mnemonic == "test" || mnemonic == "add" || mnemonic == "sub" || mnemonic == "and";
 }
+// Whether the code counted since the reset fits the µop cache from both
+// starts: at most three ways a window, and no jump the erratum keeps out.
+fn uop_cache_fits() -> bool { return now.uop_ways <= 3 && now.uop_jcc == 0; }
 fn type_name(bits: i64, signed: bool) -> const u8[:] { return save_text(str(if signed { "i" } else { "u" }, bits)); }
+// A parameter's or result's type in a file's header line.
+fn header_type(ty: TypeId) -> const u8[:] {
+    let t = ctx.types[ty];
+    if t.kind == T_BOOL { return "bool"; }
+    if t.kind == T_INTEGER { return type_name(ir_bits(ty), ir_signed(ty)); }
+    if t.kind == T_REFERENCE { return save_text(str("&", ctx.types[the_type(t.element)].bytes)); }
+    if t.kind == T_SLICE { return save_text(str("[:]", ctx.types[the_type(t.element)].bytes)); }
+    if t.kind == T_STRUCT { return save_text(str("{", t.bytes, if mem_in_registers(ty) { "" } else { "m" }, "}")); }
+    return "?";
+}
 
 // ---- What registers' bits are known to be --------------------------------
 
@@ -871,6 +1054,36 @@ fn select_rotate(i: i64) {
     else { set_bits(d, RegisterBits { zero_from: if before.zero_from > x.bits { before.zero_from } else { x.bits }, zero32_from: if before.zero32_from > x.bits { before.zero32_from } else { x.bits }, sign32_from: if before.sign32_from > x.bits { before.sign32_from } else { 32 }, sign64_from: if before.sign64_from > x.bits { before.sign64_from } else { 64 } }); }
     define(i, d);
 }
+// The low bits of each operand of value i that i reads (`demand`), given
+// that i's own readers read its low i.demand bits: + - * & | ^, - and ~, a
+// select's arms and a conversion read of their operands the low bits their
+// result is read in, << by a constant n that many less, up to the operand's
+// width; a return its result's bits (32 of a 32-bit one, which it leaves
+// zero-extended); anything else (>>, rotates, comparisons, division, a
+// block's results, a call's arguments) all of its operands' bits. A
+// widening read only within its operand's bits needs no extension
+// (select_convert): neg_after's u32 widened to i64 and shifted left, of
+// which only the low 32 bits are read, as clang leaves it.
+fn demand_operands(i: i64) {
+    let x = ctx.ir_values[i];
+    var d = x.demand;
+    var through = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR || x.op == IR_NEG || x.op == IR_NOT || x.op == IR_CONVERT || x.op == IR_SELECT || x.op == IR_SHL;
+    if x.op == IR_RETURN { d = if x.bits == 64 { 64 } else if x.bits == 32 { 32 } else { x.bits }; through = true; }
+    for k in 3 {
+        let operand = if k == 0 { x.a } else if k == 1 { x.b } else { x.c };
+        if operand.past == 0 { continue; }
+        let o = the_value(operand);
+        let bits = ctx.ir_values[o].bits;
+        var want = bits;
+        let passes = through && !(x.op == IR_SELECT && k == 2) && !(x.op == IR_SHL && k == 1);
+        if passes { want = if d < bits { d } else { bits }; }
+        if x.op == IR_SHL && k == 0 {
+            let c = ctx.ir_values[the_value(x.b)];
+            if c.op == IR_CONST { let n = (c.constant & ((x.bits - 1) as u64)) as! i64; want = if want > n { want - n } else { 0 }; }
+        }
+        if want > ctx.ir_values[o].demand { ctx.ir_values[o].demand = want; }
+    }
+}
 // A conversion: a's own register where the conversion narrows, keeps the
 // width, or widens a value its register already holds extended as the C
 // extends it (zeros above an unsigned value, copies of the sign above a
@@ -882,6 +1095,8 @@ fn select_convert(i: i64) {
     let source = ctx.ir_values[a];
     var ra = source.home;
     let to = if x.bits == 64 { 64 } else { 32 };
+    // A widening read only within the operand's bits: its register as it is.
+    if x.bits > source.bits && x.demand <= source.bits { define(i, ra); return; }
     if x.bits <= source.bits || (!source.signed && zero_above(ra, source.bits, to)) || (source.signed && sign_above(ra, source.bits, to)) {
         if x.bits > source.bits { ctx.ir_values[a].extensions--; }
         define(i, ra); return;
@@ -912,6 +1127,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_failed = false; now.asm_cl = false;
     now.asm_cl_value = -1; now.asm_cl_mask = 0;
     uop_cache_reset();
+    ctx.asm_buffer_m.resize(0); ctx.asm_buffer_o.resize(0);
     while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     // Back from the return: which values are read, the last instruction
@@ -921,7 +1137,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     while i <= last {
         let x = ctx.ir_values[i];
         ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
-        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0;
+        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0; ctx.ir_values[i].demand = 0;
         if x.op == IR_PARAM { parameters++; }
         i++;
     }
@@ -936,8 +1152,10 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
                 ctx.ir_values[the_value(operand)].read = true;
                 ctx.ir_values[the_value(operand)].readers++;
             }
-            if x.op == IR_CONVERT && x.bits == 64 { ctx.ir_values[the_value(x.a)].wide = true; }
-            if (x.op == IR_CONVERT && x.bits > ctx.ir_values[the_value(x.a)].bits) || (x.op == IR_SHR && x.bits < 32) { ctx.ir_values[the_value(x.a)].extensions++; }
+            let widens = x.op == IR_CONVERT && x.bits > ctx.ir_values[the_value(x.a)].bits && x.demand > ctx.ir_values[the_value(x.a)].bits;
+            if x.op == IR_CONVERT && x.bits == 64 && (widens || x.bits <= ctx.ir_values[the_value(x.a)].bits) { ctx.ir_values[the_value(x.a)].wide = true; }
+            if widens || (x.op == IR_SHR && x.bits < 32) { ctx.ir_values[the_value(x.a)].extensions++; }
+            demand_operands(i);
         }
         i--;
     }
@@ -1007,6 +1225,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
     }
     hints(first, last, parameters);
+    now.asm_buffering = true;
     // Each argument where it arrives: an 8- or 16-bit one extended to 32
     // bits as its type is, as C callers pass it, and nothing known above bit
     // 31 of any narrower than 64 bits. The fourth, in rcx where a shift needs
@@ -1078,8 +1297,25 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     else if r.bits == 64 { if r.home != RAX { x86("mov", str("rax, ", x86_register(r.home, 64))); } }
     else if r.home != RAX || (r.bits == 32 && !zero_above(r.home, 32, 64)) { x86("mov", str("eax, ", x86_register(r.home, 32))); }
     x86("ret", "");
+    flush_buffer();
     return !now.asm_failed;
 }
+// A dry run's variant, from its number s: of the first `base` (72 for a
+// function, 144 for a block), the operands' order s % 3, the hint rule (s /
+// 3) % 3, extensions once or per reader (s / 9) % 2, the first big constant
+// loaded first where s % 36 < 18, a block's results in reverse where s % 72
+// >= 36, eliminable extensions into another register where s >= base / 2;
+// then base / 3 of order 3 and base / 3 of order 4, the others from t =
+// (s - base) % (base / 3) * 3 alike.
+fn strategy_order(s: i64, base: i64) -> i64 { return if s < base { s % 3 } else if s < base + base / 3 { 3 } else { 4 }; }
+fn strategy_t(s: i64, base: i64) -> i64 { return if s < base { s } else { ((s - base) % (base / 3)) * 3 }; }
+fn strategy_flags(s: i64, base: i64) {
+    let t = strategy_t(s, base);
+    now.asm_hint_rule = (t / 3) % 3; now.asm_extend_once = (t / 9) % 2 == 1; now.asm_hoist = t % 36 < 18;
+    now.asm_eliminable = t >= base / 2;
+}
+fn strategy_reverse(s: i64, base: i64) -> bool { return strategy_t(s, base) % 72 >= 36; }
+
 // Lowers and assembles each function the backend takes, into one file
 // gg_function_<id>.asm each in the directory, and marks it to be declared
 // extern in the C, without a body.
@@ -1106,21 +1342,27 @@ fn assemble_program(directory: const u8[:]) {
         // (soonest_apart), kept only where it is shorter. Before all that,
         // code that fits the µop cache wins over code that does not, at
         // either offset of its start (uop_cache_count).
-        var best = -1; var fewest = 0; var least_inplace = 0; var best_cached = false;
+        var best = -1; var fewest = 0; var least_inplace = 0; var best_cached = false; var least_ways = 0;
         var simplified = 0 as ValueId; var simple_first = 0;
         for apart in 2 {
             now.opt_apart = apart == 1;
             let s = optimize_function(first, the_value(returned));
             let sf = now.opt_first;
-            for strategy in 72 {
-                let ret = scheduled(sf, s, strategy % 3);
-                now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
-                now.asm_eliminable = strategy >= 36;
+            // Orders 3 and 4 (counts in cl least changed first) where they
+            // can differ from order 0: 48 more variants, after the 72.
+            let extra = if cl_orders(sf, s) { 48 } else { 0 };
+            for strategy in 72 + extra {
+                let ret = scheduled(sf, s, strategy_order(strategy, 72));
+                strategy_flags(strategy, 72);
+                now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0;
                 let fits = assemble_function(id, now.opt_first, ret);
                 now.asm_dry = false;
-                let cached = now.uop_ways <= 3;
-                let shorter = now.asm_count < fewest || (now.asm_count == fewest && now.asm_inplace < least_inplace);
-                if fits && (best < 0 || (cached && !best_cached) || (cached == best_cached && shorter)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; simplified = s; simple_first = sf; best_cached = cached; }
+                let cached = uop_cache_fits();
+                // Of code as long, the code the cache delivers in fewer ways
+                // (neg_after: 16 bytes, one window from either start, where
+                // 17 put its ret in a second window from a start at 16).
+                let shorter = now.asm_count < fewest || (now.asm_count == fewest && (now.uop_total < least_ways || (now.uop_total == least_ways && now.asm_inplace < least_inplace)));
+                if fits && (best < 0 || (cached && !best_cached) || (cached == best_cached && shorter)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; simplified = s; simple_first = sf; best_cached = cached; least_ways = now.uop_total; }
             }
         }
         now.opt_apart = false;
@@ -1134,12 +1376,23 @@ fn assemble_program(directory: const u8[:]) {
             if taken { ctx.specializations[id].assembly = true; }
             continue;
         }
-        let ret = scheduled(simple_first, simplified, best % 3);
-        now.asm_hint_rule = (best / 3) % 3; now.asm_extend_once = (best / 9) % 2 == 1; now.asm_hoist = best % 36 < 18; now.asm_eliminable = best >= 36;
+        let ret = scheduled(simple_first, simplified, strategy_order(best, 72));
+        strategy_flags(best, 72);
         let start = ctx.asm_text.len;
+        now.asm_products = 0;
         let fits = assemble_function(id, now.opt_first, ret);
         now.asm_eliminable = false;
         if !fits { continue; }
+        // The eligibility rule's part for products: four or more products of
+        // two registers stay in C. Each is an imul of port 1 alone on the
+        // i7-8700, and the C compilers' schedulers order such products for
+        // that port where this backend's does not: shapes' sums_live, six of
+        // them, timed 6% to 8% slower in latency than GCC's code in every
+        // layout, its instructions as few as GCC's, and GCC's own
+        // instructions in its place even with it. (No other function of the
+        // tests has more than three; pressure_if's three time 3% to 53%
+        // faster than its C.) --all lifts it.
+        if now.asm_products >= 4 && !now.flow_all { continue; }
         if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[id].assembly = true;
     }
@@ -1244,7 +1497,7 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
     // micro-ops for on Intel's cores: >= and < of c + 1, or of the
     // registers swapped, as clang writes them.
     if !x.signed && (o == IR_GT || o == IR_LE) {
-        if y.op == IR_CONST {
+        if y.op == IR_CONST && y.home < 0 {
             let top = if width == 64 { 18446744073709551615 } else { width_mask(if width < 32 { width } else { x.bits }) };
             if c != top && c + 1 != 0 { c = c + 1; o = if o == IR_GT { IR_GE } else { IR_LT }; }
         } else if x.op != IR_CONST { o = swapped_compare(o); let t = p; p = q; q = t; }
@@ -1253,7 +1506,7 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
     let cc = condition_code(o, x.signed);
     let rp = value_register(p, i, if width < 32 { 32 } else { width });
     now.asm_scratch |= 1 << rp;
-    if qy2.op == IR_CONST {
+    if qy2.op == IR_CONST && qy2.home < 0 {
         let key = save_text(str("cmp ", p, " k", c, " ", width));
         if c == 0 { compare_instruction("test", str(x86_register(rp, width), ", ", x86_register(rp, width)), key, p, width); return cc; }
         if width == 64 && immediate_fits(c, 64) { compare_instruction("cmp", str(x86_register(rp, 64), ", ", c as! i64), key, -1, width); return cc; }
@@ -1422,10 +1675,12 @@ fn vacate_div(a: ValueId, b: ValueId, i: i64) {
 }
 // A conditional jump to the panic path: no branch the eligibility rule
 // counts, as the processor predicts it never taken.
-fn panic_jump(cc: const u8[:]) {
-    x86(save_text(str("j", cc)), ".Lpanic");
+fn panic_jump(cc: const u8[:]) { panic_jump_to(cc, HELPER_DIVISION_BY_ZERO); }
+fn panic_jump_to(cc: const u8[:], helper: i64) {
+    x86(save_text(str("j", cc)), panic_label(helper));
     now.flow_branches--;
     now.flow_panics++;
+    now.flow_panic_kinds |= 1 << helper;
 }
 // Whether value v, of `bits` bits, is never 0: a constant other than 0, or
 // a value | a constant with a bit within the width (b | 1), as the C
@@ -1524,6 +1779,100 @@ fn select_udiv(i: i64) {
     }
 }
 
+// ---- B2.3: loads, stores, bounds checks (memory.goose) ----------------------
+
+// The register a load computes its value in at instruction i: the one its
+// value would best be computed in where that is free or read last here, else
+// the base's or the index's where read last here (a load reads its address
+// before it writes), else a free one.
+fn load_destination(i: i64, rb: i64, ri: i64) -> i64 {
+    let x = ctx.ir_values[i];
+    let hint = x.hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && (register_free(hint, i) || ((hint == rb || hint == ri) && register_dies(hint, i)) || (register_dies(hint, i) && now.asm_scratch & (1 << hint) == 0)) { now.flow_used |= 1 << hint; return hint; }
+    if register_dies(rb, i) && !(rb == RCX && now.asm_cl) { return rb; }
+    if ri >= 0 && register_dies(ri, i) && !(ri == RCX && now.asm_cl) { return ri; }
+    return free_register(i);
+}
+// A place's address at instruction i: the base's register, the index's (a
+// constant index was folded into the displacement), the scale and the
+// displacement.
+fn place_address(i: i64) -> const u8[:] {
+    let x = ctx.ir_values[i];
+    let rb = ctx.ir_values[the_value(x.a)].home;
+    now.asm_scratch |= 1 << rb;
+    var ri = -1;
+    if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
+    return address(rb, ri, x.index, x.constant as! i64);
+}
+fn place_index_register(i: i64) -> i64 {
+    let x = ctx.ir_values[i];
+    if x.b.past == 0 { return -1; }
+    return ctx.ir_values[the_value(x.b)].home;
+}
+// A load: movzx or movsx of a byte or a word (sign-extended to 64 bits where
+// a conversion to 64 reads it), mov of a dword (or movsxd, likewise) or of a
+// qword, as clang reads each width; what the register then holds is known.
+fn select_mload(i: i64) {
+    let x = ctx.ir_values[i];
+    let addr = place_address(i);
+    let d = load_destination(i, ctx.ir_values[the_value(x.a)].home, place_index_register(i));
+    if x.bits == 8 || x.bits == 16 {
+        let size = if x.bits == 8 { "byte " } else { "word " };
+        if x.signed && !x.boolean {
+            if x.wide { x86("movsx", str(x86_register(d, 64), ", ", size, addr)); set_bits(d, RegisterBits { sign32_from: x.bits, sign64_from: x.bits }); }
+            else { x86("movsx", str(x86_register(d, 32), ", ", size, addr)); set_bits(d, RegisterBits { zero_from: 32, sign32_from: x.bits }); }
+        } else { x86("movzx", str(x86_register(d, 32), ", ", size, addr)); set_bits(d, RegisterBits { zero_from: x.bits }); }
+    } else if x.bits == 32 {
+        if x.signed && x.wide { x86("movsxd", str(x86_register(d, 64), ", dword ", addr)); set_bits(d, RegisterBits { sign32_from: 32, sign64_from: 32 }); }
+        else { x86("mov", str(x86_register(d, 32), ", ", addr)); set_bits(d, RegisterBits { zero_from: 32 }); }
+    } else { x86("mov", str(x86_register(d, 64), ", ", addr)); set_bits(d, RegisterBits {}); }
+    define(i, d);
+}
+// A store of the value's low bits, or of a constant an immediate of the
+// width holds (a qword's sign-extended from 32 bits; any other through a
+// free register).
+fn select_mstore(i: i64) {
+    let x = ctx.ir_values[i];
+    let v = ctx.ir_values[the_value(x.c)];
+    let addr = place_address(i);
+    let size = if x.bits == 8 { "byte " } else if x.bits == 16 { "word " } else if x.bits == 32 { "dword " } else { "qword " };
+    if v.op == IR_CONST && v.home < 0 {
+        let c = v.constant & width_mask(x.bits);
+        if x.bits < 64 || immediate_fits(c, 64) {
+            x86("mov", str(size, addr, ", ", if x.bits == 64 { str(c as! i64) } else { str(c) }));
+            return;
+        }
+    }
+    let r = operand_register(the_value(x.c), i, if x.bits == 64 { 64 } else { 32 });
+    x86("mov", str(addr, ", ", x86_register(r, x.bits)));
+}
+// A bounds check: cmp of the 64-bit index with the length, and a jump to the
+// panic path where the index is not below it (jae), or for a slice's bound
+// above it (ja), as the processor predicts never taken.
+fn select_check(i: i64) {
+    let x = ctx.ir_values[i];
+    let a = ctx.ir_values[the_value(x.a)]; let b = ctx.ir_values[the_value(x.b)];
+    let above = x.constant != 0;
+    if b.op == IR_CONST && b.constant < 2147483648 {
+        let ra = operand_register(the_value(x.a), i, 64);
+        x86("cmp", str(x86_register(ra, 64), ", ", b.constant));
+        panic_jump_to(if above { "a" } else { "ae" }, x.index);
+        return;
+    }
+    if a.op == IR_CONST && a.constant < 2147483648 {
+        // index >= len is len <= index; index > len is len < index.
+        let rb = operand_register(the_value(x.b), i, 64);
+        x86("cmp", str(x86_register(rb, 64), ", ", a.constant));
+        panic_jump_to(if above { "b" } else { "be" }, x.index);
+        return;
+    }
+    let ra = operand_register(the_value(x.a), i, 64);
+    now.asm_scratch |= 1 << ra;
+    let rb = operand_register(the_value(x.b), i, 64);
+    x86("cmp", str(x86_register(ra, 64), ", ", x86_register(rb, 64)));
+    panic_jump_to(if above { "a" } else { "ae" }, x.index);
+}
+
 // The registers each value would best be computed in: a variable's value at
 // the block's end in its variable's register, a returned value in rax, and
 // back from those, as `hints` does from a function's result.
@@ -1554,6 +1903,7 @@ fn block_hints(first: i64, last: i64) {
     }
     let t = ctx.ir_values[last];
     if t.op == IR_RETURN && t.a.past > 0 && ctx.ir_values[the_value(t.a)].op != IR_GET && ctx.ir_values[the_value(t.a)].op != IR_CONST { ctx.ir_values[the_value(t.a)].hint = RAX; }
+    if t.op == IR_RETURN && t.b.past > 0 && ctx.ir_values[the_value(t.b)].op != IR_GET && ctx.ir_values[the_value(t.b)].op != IR_CONST { ctx.ir_values[the_value(t.b)].hint = RDX; }
     i = last - 1;
     while i >= first {
         let x = ctx.ir_values[i];
@@ -1713,7 +2063,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     var i = first;
     while i <= last {
         ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
-        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0;
+        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0; ctx.ir_values[i].demand = 0;
         let rop = ctx.ir_values[i].op;
         if rop == IR_KEEP || rop == IR_ARG || rop == IR_EFFECT || i == last { ctx.ir_values[i].read = true; }
         i++;
@@ -1729,8 +2079,10 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
                 ctx.ir_values[the_value(operand)].read = true;
                 ctx.ir_values[the_value(operand)].readers++;
             }
-            if x.op == IR_CONVERT && x.bits == 64 { ctx.ir_values[the_value(x.a)].wide = true; }
-            if (x.op == IR_CONVERT && x.bits > ctx.ir_values[the_value(x.a)].bits) || (x.op == IR_SHR && x.bits < 32) { ctx.ir_values[the_value(x.a)].extensions++; }
+            let widens = x.op == IR_CONVERT && x.bits > ctx.ir_values[the_value(x.a)].bits && x.demand > ctx.ir_values[the_value(x.a)].bits;
+            if x.op == IR_CONVERT && x.bits == 64 && (widens || x.bits <= ctx.ir_values[the_value(x.a)].bits) { ctx.ir_values[the_value(x.a)].wide = true; }
+            if widens || (x.op == IR_SHR && x.bits < 32) { ctx.ir_values[the_value(x.a)].extensions++; }
+            demand_operands(i);
         }
         i--;
     }
@@ -1848,7 +2200,12 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         while i < last && now.asm_hoist_register < 0 {
             let x = ctx.ir_values[i];
             let binary = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
-            if x.read && !x.fused && binary && x.bits == 64 {
+            // And a comparison of 64-bit values with such a constant: loaded
+            // once for all the comparisons with it (compare's bk2_u64: a > c
+            // and a != c, which clang and GCC compare with one register,
+            // timed 3% to 6% slower with c and c + 1 loaded apart).
+            let compares = is_compare(x.op) && x.a.past > 0 && ctx.ir_values[the_value(x.a)].bits == 64;
+            if x.read && ((!x.fused && binary && x.bits == 64) || compares) {
                 for operand in [x.a, x.b] {
                     let c = the_value(operand);
                     if ctx.ir_values[c].op == IR_CONST && !immediate_fits(ctx.ir_values[c].constant, 64) && now.asm_hoist_register < 0 {
@@ -1888,6 +2245,9 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         else if (x.op == IR_UDIV || x.op == IR_UMOD) && i == now.asm_pair_value { define(i, now.asm_pair_register); now.asm_pair_value = -1; now.asm_pair_register = -1; }
         else if x.op == IR_UDIV || x.op == IR_UMOD { select_udiv(i); }
         else if x.op == IR_LOAD { select_load(i); }
+        else if x.op == IR_MLOAD { select_mload(i); }
+        else if x.op == IR_MSTORE { select_mstore(i); }
+        else if x.op == IR_CHECK { select_check(i); }
         else { now.asm_failed = true; }
         i++;
     }
@@ -1918,7 +2278,7 @@ fn emit_jump(b: i64, t: i64) {
     let k = ctx.ir_blocks[t];
     if k.sfirst >= 0 {
         let r = ctx.ir_values[k.slast];
-        if r.op == IR_RETURN {
+        if r.op == IR_RETURN && r.b.past == 0 && r.a.past > 0 {
             let v = ctx.ir_values[the_value(r.a)];
             var only = k.slast - k.sfirst <= 2;
             var i = k.sfirst;
@@ -1945,6 +2305,28 @@ fn block_exit(b: i64, first: i64, last: i64) {
     let t = ctx.ir_values[last];
     let blk = ctx.ir_blocks[b];
     now.flow_falls = false;
+    if t.op == IR_RETURN && t.b.past > 0 {
+        // A struct's two eightbytes in rax and rdx, as one parallel move.
+        ctx.flow_moves.resize(0);
+        for k in 2 {
+            let v = ctx.ir_values[the_value(if k == 0 { t.a } else { t.b })];
+            let dst = if k == 0 { RAX } else { RDX };
+            if v.op == IR_CONST && v.home < 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, value: v.constant, width: 64 }); }
+            else if v.home != dst { ctx.flow_moves.push(FlowMove { dst: dst, src: v.home, width: 64 }); }
+        }
+        emit_moves(0);
+        if !has_epilogue() { x86("ret", ""); }
+        else if flow_next(b) >= 0 { x86("jmp", ".Lret"); }
+        else { now.flow_falls = true; }
+        return;
+    }
+    if t.op == IR_RETURN && t.a.past == 0 {
+        // No result.
+        if !has_epilogue() { x86("ret", ""); }
+        else if flow_next(b) >= 0 { x86("jmp", ".Lret"); }
+        else { now.flow_falls = true; }
+        return;
+    }
     if t.op == IR_RETURN {
         // The result in rax as the convention has it, as assemble_function
         // leaves it; then the epilogue.
@@ -2077,11 +2459,11 @@ fn flow_choose(entry: i64) -> bool {
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
         var best = -1; var fewest = 0; var least_inplace = 0;
-        for strategy in 144 {
-            let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy % 72 >= 36);
+        let extra = if cl_orders(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast) { 96 } else { 0 };
+        for strategy in 144 + extra {
+            let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
             now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
-            now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
-            now.asm_eliminable = strategy >= 72;
+            strategy_flags(strategy, 144);
             let fits = assemble_block(b, now.opt_first, ret, b == entry);
             now.asm_dry = false;
             if fits && (best < 0 || now.asm_count < fewest || (now.asm_count == fewest && now.asm_inplace < least_inplace)) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; }
@@ -2100,9 +2482,8 @@ fn flow_dry_run(entry: i64) -> bool {
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
         let strategy = ctx.ir_blocks[b].strategy;
-        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy % 72 >= 36);
-        now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
-        now.asm_eliminable = strategy >= 72;
+        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
+        strategy_flags(strategy, 144);
         now.asm_failed = false;
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
@@ -2187,7 +2568,14 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
         taken = flow_assemble_once(id, path);
         budget = budget - 2;
     }
-    now.flow_split = split; now.flow_budget = 14;
+    // Then a block after each assignment as well (B2.3).
+    budget = 14;
+    while !taken && now.flow_pressure && budget >= 4 {
+        now.flow_pressure = false; now.flow_budget = budget; now.flow_split_assignments = true;
+        taken = flow_assemble_once(id, path);
+        budget = budget - 2;
+    }
+    now.flow_split = split; now.flow_budget = 14; now.flow_split_assignments = false;
     return taken;
 }
 fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
@@ -2267,10 +2655,11 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
-    now.flow_setcc = 0; now.flow_branches = 0; now.flow_cmovs = 0; now.flow_panics = 0;
+    now.flow_setcc = 0; now.flow_branches = 0; now.flow_cmovs = 0; now.flow_panics = 0; now.flow_panic_kinds = 0;
     let measured = flow_dry_run(entry);
     if !measured { now.flow_mode = false; return false; }
     let panics = now.flow_panics;
+    let kinds = now.flow_panic_kinds;
     // The eligibility rule's second part: a function that keeps two or more
     // comparisons as values (setcc) stays in C. The C compilers combine such
     // booleans in byte registers (setl cl; setl al; and al, cl), which this
@@ -2311,7 +2700,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // (an add, a cmp of memory), which the backend's forms do not, and
     // calls' seven, nine and ten timed 5% to 12% slower than their C
     // (README).
-    if !now.flow_all && now.flow_params > 6 { now.flow_mode = false; return false; }
+    if !now.flow_all && now.flow_stack_args { now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.
@@ -2324,14 +2713,19 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let name = save_text(str("gg_function_", id));
     let token = ctx.tokens[ctx.symbols[spec.symbol].token];
     format(ctx.asm_text, "; goose-goose: ", token.text, "(");
+    // Each parameter's type as the tests' harnesses read it: an integer's,
+    // bool, &N for a reference to N bytes, [:]N for a slice of N-byte
+    // elements, {N} for a struct of N bytes (B2.3).
     var comma = false;
-    for v in now.flow_vars..ctx.ir_vars.len {
-        let x = ctx.ir_vars[v];
-        if x.parameter < 0 || v == now.flow_base_var { continue; }
+    var e = ctx.nodes[spec.parameters].first.past;
+    while e > 0 {
+        let pty = symbol_type(the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol));
         if comma { format(ctx.asm_text, ", "); } comma = true;
-        format(ctx.asm_text, if x.boolean { "bool" } else { type_name(x.bits, x.signed) });
+        format(ctx.asm_text, header_type(pty));
+        e = ctx.edges[e - 1].next.past;
     }
-    format(ctx.asm_text, ") -> ", if now.flow_result_boolean { "bool" } else { type_name(now.flow_result_bits, now.flow_result_signed) }, ", line ", token.line, ", specialization ", id, "\n");
+    let result_name = if now.flow_result_struct.past > 0 { header_type(the_type(now.flow_result_struct)) } else if now.flow_result_void { "void" } else if now.flow_result_boolean { "bool" } else { type_name(now.flow_result_bits, now.flow_result_signed) };
+    format(ctx.asm_text, ") -> ", result_name, ", line ", token.line, ", specialization ", id, "\n");
     format(ctx.asm_text, "section .text\nglobal ", name, "\n");
     // The functions it calls, but itself.
     var called: i64[>..<] = [];
@@ -2342,7 +2736,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         for c in called { if c == t.index { seen = true; } }
         if !seen { called.push(t.index); }
     }
-    if panics > 0 { called.push(-1 - HELPER_DIVISION_BY_ZERO); }
+    for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] { if kinds & (1 << k) != 0 { called.push(-1 - k); } }
     for c in called { format(ctx.asm_text, "extern ", if c >= 0 { save_text(str("gg_function_", c)) } else { helper_name(-1 - c) }, "\n"); }
     format(ctx.asm_text, name, ":\n");
     for r in [RBX, R12, R13, R14, R15] { if now.flow_pushed & (1 << r) != 0 { x86("push", x86_register(r, 64)); } }
@@ -2357,9 +2751,8 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         if !ctx.ir_blocks[b].labeled && !now.flow_falls { continue; }
         if ctx.ir_blocks[b].labeled { format(ctx.asm_text, block_label(b), ":\n"); }
         let strategy = ctx.ir_blocks[b].strategy;
-        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy % 3, strategy % 72 >= 36);
-        now.asm_hint_rule = (strategy / 3) % 3; now.asm_extend_once = (strategy / 9) % 2 == 1; now.asm_hoist = strategy % 36 < 18;
-        now.asm_eliminable = strategy >= 72;
+        let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
+        strategy_flags(strategy, 144);
         now.asm_failed = false;
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
@@ -2371,12 +2764,14 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         for r in [R15, R14, R13, R12, RBX] { if now.flow_pushed & (1 << r) != 0 { x86("pop", x86_register(r, 64)); } }
         x86("ret", "");
     }
-    // The panic path of a zero divisor: the runtime's gg_fail with its
-    // message, from a 16-byte aligned stack; it does not return.
-    if panics > 0 {
-        format(ctx.asm_text, ".Lpanic:\n");
+    // The panic paths, of a zero divisor and (B2.3) of an index or a
+    // slice's bounds: the runtime's gg_fail with its message, from a 16-byte
+    // aligned stack; it does not return.
+    for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] {
+        if kinds & (1 << k) == 0 { continue; }
+        format(ctx.asm_text, panic_label(k), ":\n");
         if (8 + 8 * pushed_count() + now.flow_frame) % 16 != 0 { x86("sub", "rsp, 8"); }
-        x86("call", helper_name(HELPER_DIVISION_BY_ZERO));
+        x86("call", helper_name(k));
     }
     now.flow_mode = false; now.asm_cl = false;
     if !ok { return false; }
@@ -2384,7 +2779,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // runtime's helpers the code calls are defined beside the runtime.
     for c in ctx.flow_callees { ctx.specializations[c].called_from_assembly = true; }
     now.asm_helpers |= now.flow_helpers;
-    if panics > 0 { now.asm_helpers |= 1 << HELPER_DIVISION_BY_ZERO; }
+    now.asm_helpers |= kinds;
     if !write_file(path, ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
     return true;
 }
