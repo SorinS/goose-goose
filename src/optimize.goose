@@ -794,10 +794,11 @@ recursive fn placed(v: ValueId, order: i64) -> ValueId {
     var y = x;
     var second_first = order == 2;
     if order == 0 && x.b.past > 0 && ctx.ir_values[the_value(x.b)].depth > ctx.ir_values[the_value(x.a)].depth { second_first = true; }
-    if x.c.past > 0 { y.c = some_value(placed(the_value(x.c), order)); }
     if second_first && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), order)); }
     if x.a.past > 0 { y.a = some_value(placed(the_value(x.a), order)); }
     if !second_first && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), order)); }
+    // A select's condition after its arms, beside the cmov that reads it.
+    if x.c.past > 0 { y.c = some_value(placed(the_value(x.c), order)); }
     if x.op == IR_MUL && ctx.ir_values[the_value(y.b)].op == IR_CONST {
         let d = decomposed(the_value(y.a), ctx.ir_values[the_value(y.b)].constant, x.bits, x.signed);
         if d.past > 0 { ctx.ir_values[v].map = d; return the_value(d); }
