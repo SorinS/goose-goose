@@ -366,7 +366,7 @@ optimize it as today, so the program can't get slower.
 | What each theorem says | The statement audit, pinned in CI |
 | The x86-64 model (Kraken) | Kraken's tests and fuzzing against hardware (Sapphire Rapids), and nasm's encodings |
 | The AArch64 model (DeepMind) | Sail, Unicorn, LLVM and qemu (DeepMind's own tests); then 243 instruction forms on an Apple M1, and the same forms plus 462 SVE and SVE2 forms on Graviton4, millions of random cases with no difference. It decodes nine SVE2.2 forms Graviton4 lacks, so an allowed list for that processor must leave them out |
-| hiss's translation | Differential tests (Lean's evaluation against `goose run`), and review. The weakest link: hiss translates signed arithmetic as wrapping, which matches Goose's release builds only |
+| hiss's translation | Differential tests (Lean's evaluation against `goose run`), and review. The weakest link: it is trusted to mean what the Goose source means. It translates release-build semantics by default (signed overflow wraps, as goose-goose's assembly does); `--mode debug` gives debug builds' checked signed arithmetic |
 | The assembler | Not trusted once the byte check covers the whole binary |
 | The byte decoder | Cross-checked against llvm-mc and GNU objdump |
 
