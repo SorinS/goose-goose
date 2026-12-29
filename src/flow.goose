@@ -10,7 +10,8 @@
 // line function with several results. Booleans are 8-bit unsigned values
 // that hold 0 or 1. A function the lowering does not take stays in C:
 // anything but integer and boolean locals, calls, memory, `/` and `%`
-// (which call the runtime), `match`, a range's counter.
+// (which call the runtime), `match`, a range's counter; and, unless
+// --loops asks for them, loops, which the C compilers write faster.
 
 // A variable's value at the block's start: `index` is the variable (from
 // the function's first). A block's result: variable `index` holds a after
@@ -126,7 +127,6 @@ fn flow_signed(ty: TypeId) -> bool { return ctx.types[ty].kind != T_BOOL && ir_s
 fn flow_boolean(ty: TypeId) -> bool { return ctx.types[ty].kind == T_BOOL; }
 
 fn flow_fail() { now.flow_failed = true; }
-fn flow_value(v: IrValue) -> ValueId { return ir_value(v); }
 fn flow_constant(bits: i64, signed: bool, c: u64) -> ValueId { return ir_value(IrValue { op: IR_CONST, bits: bits, signed: signed, constant: wrapped(c, bits, signed) }); }
 // A boolean as the constant a register holds: 1 or 0.
 fn bit_of(c: bool) -> u64 { if c { return 1; } return 0; }
