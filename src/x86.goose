@@ -3292,6 +3292,14 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // B2.4: and one with a constant local array in the frame, which the C
     // compilers read from .rodata (memory.goose's mem_bind_array).
     if !now.flow_all && now.flow_rodata { flow_why_rule("eligibility: a constant local array, which the C reads from .rodata"); now.flow_mode = false; return false; }
+    // And one with a loop this lowering unrolled (flow.goose's flow_for and
+    // flow_for_each): the C compilers unroll it too, then fold it to a
+    // closed form, vectorize it or fold its loads into its operations: of
+    // the nine such functions of the tests, five timed slower than clang's
+    // code (kernels' const_trip 3.2 times, memloops' reverse8 1.8, loops'
+    // for_const 1.26, tests/b5's copy_sum 1.16 and dot4 1.12) and none
+    // faster.
+    if !now.flow_all && now.flow_unrolled { flow_why_rule("eligibility: an unrolled loop"); now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.

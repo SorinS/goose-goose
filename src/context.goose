@@ -262,6 +262,7 @@ struct Progress {
     flags_arith: i64 = -1,
     flags_arith_width: i64 = 0,
     flow_rodata: bool = false,
+    flow_unrolled: bool = false,
     // `--lines`: %line before each run of instructions from one Goose line.
     asm_lines: bool = false,
     ir_pos: i64 = 0,

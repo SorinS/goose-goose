@@ -5,7 +5,9 @@
 // checks a loop's range makes redundant (0..s.len, 0..16 over an array of
 // 16) against those it does not (0..n). main prints a checksum; difftest's
 // (d) calls each with random buffers and lengths, and indices in and out of
-// bounds (sum_first panics where n passes the length).
+// bounds (sum_first panics where n passes the length). The eligibility rule
+// keeps a function with an unrolled loop in C without --all (unrolled,
+// dot4, xor_fold: the C compilers unroll it too, and fold or vectorize it).
 // asm: sum_slice weighted sum_array first_byte double_all sum_first hist
 // asm: find shrink unrolled dot4 xor_fold count_le mix
 
