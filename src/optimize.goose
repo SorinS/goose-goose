@@ -555,13 +555,21 @@ recursive fn chain(v: ValueId) -> ValueId {
 // A comparison of a and b of one type, a boolean: two constants folded, a
 // constant second, the same value compared with itself folded, and the
 // unsigned comparisons with 0 and 1 that are tests of 0 written as such.
-fn comparison(op: i64, first: ValueId, second: ValueId) -> ValueId {
+recursive fn comparison(op: i64, first: ValueId, second: ValueId) -> ValueId {
     var o = op; var a = first; var b = second;
     let p0 = ctx.ir_values[a]; let q0 = ctx.ir_values[b];
     if p0.op == IR_CONST && q0.op == IR_CONST { return constant(8, false, bit_of(compared(o, p0.bits, p0.signed, p0.constant, q0.constant))); }
     if p0.op == IR_CONST { o = swapped_compare(o); a = second; b = first; }
     if a == b { return constant(8, false, bit_of(o == IR_EQ || o == IR_LE || o == IR_GE)); }
     let p = ctx.ir_values[a]; let q = ctx.ir_values[b];
+    // (x & m) == m for m of one bit is (x & m) != 0, a test.
+    if (o == IR_EQ || o == IR_NE) && p.op == IR_AND && q.op == IR_CONST {
+        let k = ctx.ir_values[the_value(p.b)];
+        let m = q.constant & width_mask(p.bits);
+        if k.op == IR_CONST && k.constant & width_mask(p.bits) == m && m != 0 && m & (m - 1) == 0 {
+            return comparison(inverse_compare(o), a, constant(p.bits, p.signed, 0));
+        }
+    }
     if q.op == IR_CONST && !p.signed {
         let c = wrapped(q.constant, p.bits, false);
         if c == 0 && o == IR_GT { o = IR_NE; }
@@ -582,6 +590,15 @@ fn comparison(op: i64, first: ValueId, second: ValueId) -> ValueId {
         if (o == IR_GT && c == least) || (o == IR_LT && c == most) { o = IR_NE; }
     }
     return numbered(IrValue { op: o, bits: 8, signed: false, a: some_value(a), b: some_value(b), boolean: true });
+}
+// Whether a value is a boolean, 0 or 1: a comparison, a boolean leaf, a
+// constant 0 or 1, or & | ^ of booleans.
+recursive fn boolean_value(v: ValueId) -> bool {
+    let x = ctx.ir_values[v];
+    if is_compare(x.op) || x.boolean { return true; }
+    if x.op == IR_CONST { return x.constant == 0 || x.constant == 1; }
+    if (x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR) && x.bits == 8 { return boolean_value(the_value(x.a)) && boolean_value(the_value(x.b)); }
+    return false;
 }
 // What comparison c says of comparison y, where c holds (holds true) or
 // does not: 1 that y holds, 0 that it does not, -1 neither (or another
@@ -651,6 +668,14 @@ recursive fn selection(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
     let x = ctx.ir_values[c];
     if x.op == IR_CONST { return if x.constant != 0 { a } else { b }; }
     if a == b { return a; }
+    // A condition of comparisons joined by & or |, or inverted, as selects
+    // of each, as clang writes them: c1 && c2 ? a : b is c1 ? (c2 ? a : b) :
+    // b, c1 || c2 ? a : b is c1 ? a : (c2 ? a : b), and !c swaps the arms.
+    if (x.op == IR_AND || x.op == IR_OR) && x.bits == 8 && boolean_value(the_value(x.a)) && boolean_value(the_value(x.b)) {
+        if x.op == IR_AND { return selection(the_value(x.a), selection(the_value(x.b), a, b), b); }
+        return selection(the_value(x.a), a, selection(the_value(x.b), a, b));
+    }
+    if x.op == IR_XOR && x.bits == 8 && boolean_value(the_value(x.a)) && ctx.ir_values[the_value(x.b)].op == IR_CONST && ctx.ir_values[the_value(x.b)].constant == 1 { return selection(the_value(x.a), b, a); }
     // An arm that is a select on a comparison of the same operands, which
     // the condition decides: its arm.
     if is_compare(x.op) {

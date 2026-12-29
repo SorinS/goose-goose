@@ -452,6 +452,14 @@ fn flow_store(dest: i64, v: ValueId) {
 recursive fn flow_into(n: NodeId, dest: i64) {
     if !flow_open() || now.flow_failed { return; }
     let x = ctx.nodes[n];
+    // An if every arm of which returns a cheap value, an else-if chain
+    // among them: one select each.
+    if x.tag == N_IF && x.c.past > 0 && (dest == FLOW_RETURN || dest == FLOW_DISCARD) && flow_else_returns(n, 3) {
+        let r = flow_else_returned(n);
+        if r.past == 0 { flow_fail(); return; }
+        flow_store(FLOW_RETURN, the_value(r));
+        return;
+    }
     if x.tag == N_IF && x.a.past > 0 && x.b.past > 0 && !(dest != FLOW_DISCARD && flow_selectable(n)) {
         if x.c.past == 0 && dest != FLOW_DISCARD { flow_fail(); return; }
         if dest == FLOW_DISCARD {
@@ -674,8 +682,26 @@ recursive fn flow_return_chain(e: i64, last: MaybeNode, budget: i64) -> bool {
     let next = ctx.edges[e - 1].next.past;
     if flow_return_of(s).past > 0 { return budget < 3; }
     if x.tag != N_IF || budget <= 0 || !flow_pure(the_node(x.a)) || flow_return_of(the_node(x.b)).past == 0 { return false; }
-    if x.c.past > 0 { return flow_return_of(the_node(x.c)).past > 0; }
+    if x.c.past > 0 { return flow_else_returns(the_node(x.c), budget - 1); }
     return flow_return_chain(next, last, budget - 1);
+}
+// Whether an else arm returns a cheap value: `{ return v; }`, or `if c {
+// return x; } else ...` of an else-if chain, at most `budget` ifs more.
+recursive fn flow_else_returns(n: NodeId, budget: i64) -> bool {
+    if flow_return_of(n).past > 0 { return true; }
+    let x = ctx.nodes[n];
+    if x.tag != N_IF || x.c.past == 0 || budget <= 0 || !flow_pure(the_node(x.a)) || flow_return_of(the_node(x.b)).past == 0 { return false; }
+    return flow_else_returns(the_node(x.c), budget - 1);
+}
+recursive fn flow_else_returned(n: NodeId) -> MaybeValue {
+    let r = flow_return_of(n);
+    if r.past > 0 { return flow_result_value(the_node(r)); }
+    let x = ctx.nodes[n];
+    let c = flow_expression(the_node(x.a));
+    let a = flow_result_value(the_node(flow_return_of(the_node(x.b))));
+    let b = flow_else_returned(the_node(x.c));
+    if c.past == 0 || a.past == 0 || b.past == 0 || !ctx.ir_values[the_value(c)].boolean { return MaybeValue {}; }
+    return some_value(flow_select(the_value(c), the_value(a), the_value(b)));
 }
 // The value such a chain returns, in the result's type.
 recursive fn flow_returned(e: i64, last: MaybeNode) -> MaybeValue {
@@ -687,7 +713,7 @@ recursive fn flow_returned(e: i64, last: MaybeNode) -> MaybeValue {
     let c = flow_expression(the_node(x.a));
     let a = flow_result_value(the_node(flow_return_of(the_node(x.b))));
     var b = MaybeValue {};
-    if x.c.past > 0 { b = flow_result_value(the_node(flow_return_of(the_node(x.c)))); }
+    if x.c.past > 0 { b = flow_else_returned(the_node(x.c)); }
     else { b = flow_returned(ctx.edges[e - 1].next.past, last); }
     if c.past == 0 || a.past == 0 || b.past == 0 || !ctx.ir_values[the_value(c)].boolean { return MaybeValue {}; }
     return some_value(flow_select(the_value(c), the_value(a), the_value(b)));
