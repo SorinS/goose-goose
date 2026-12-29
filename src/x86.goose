@@ -185,11 +185,11 @@ fn hints(first: i64, last: i64, parameters: i64) {
             let a = the_value(x.a);
             var pick = -1;
             let fixed_a = ctx.ir_values[a].op == IR_PARAM || ctx.ir_values[a].op == IR_CONST;
-            if ctx.ir_values[a].last_use == i && !fixed_a { pick = a; }
+            if ctx.ir_values[a].last_use == i && !fixed_a && !ctx.ir_values[a].fused { pick = a; }
             let commutes = x.op == IR_ADD || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
             if commutes && x.b.past > 0 && pick < 0 {
                 let b = the_value(x.b);
-                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_PARAM && ctx.ir_values[b].op != IR_CONST { pick = b; }
+                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_PARAM && ctx.ir_values[b].op != IR_CONST && !ctx.ir_values[b].fused { pick = b; }
             }
             if pick >= 0 && ctx.ir_values[pick].hint < 0 { ctx.ir_values[pick].hint = x.hint; }
         }
@@ -263,6 +263,52 @@ fn immediate(x: IrValue, width: i64) -> const u8[:] {
     if width == 64 || x.signed { return save_text(str(x.constant as! i64)); }
     return save_text(str(x.constant));
 }
+// The immediate of a sum or a product: for an 8- or 16-bit value, its
+// constant sign-extended from its width, the shortest form with the same
+// low bits.
+fn arithmetic_immediate(x: IrValue, width: i64) -> const u8[:] {
+    if x.bits < 32 { return save_text(str(wrapped(x.constant, x.bits, true) as! i64)); }
+    return immediate(x, width);
+}
+
+// lea's address: a base register (or none, -1), an index register scaled
+// (or none), and a displacement, of 64-bit registers. An index without a
+// base is scaled by 4 or 8, never 2 or 1, which nasm writes as a base.
+fn address(base: i64, index: i64, scale: i64, disp: i64) -> const u8[:] {
+    var text = save_text("[");
+    if base >= 0 { text = save_text(str(text, x86_register(base, 64))); }
+    if index >= 0 {
+        if base >= 0 { text = save_text(str(text, "+")); }
+        text = save_text(str(text, x86_register(index, 64)));
+        if scale > 1 { text = save_text(str(text, "*", scale)); }
+    }
+    if disp > 0 { text = save_text(str(text, "+", disp)); }
+    if disp < 0 { text = save_text(str(text, "-", 0 - disp)); }
+    return save_text(str(text, "]"));
+}
+fn lea(d: i64, width: i64, base: i64, index: i64, scale: i64, disp: i64) {
+    x86("lea", str(x86_register(d, width), ", ", address(base, index, scale, disp)));
+    wrote(d, width);
+}
+// The displacement lea takes for a constant added in an operation `width`
+// bits wide: any 32-bit one, as signed, for a 32-bit operation, and a
+// signed 32-bit number for a 64-bit one; or none, false.
+fn displacement_fits(value: u64, width: i64) -> bool { return immediate_fits(value, width); }
+fn displacement(value: u64, bits: i64, width: i64) -> i64 {
+    if width == 64 { return value as! i64; }
+    if bits < 32 { return wrapped(value, bits, true) as! i64; }
+    let low = value & 4294967295;
+    if low >= 2147483648 { return (low as! i64) - 4294967296; }
+    return low as! i64;
+}
+// The register its value would best be computed in, where an instruction
+// that reads its operands before it writes may write it at i; -1 where
+// there is none, or where it is one of the operands' registers ra and rb.
+fn hint_writable(i: i64, ra: i64, rb: i64) -> i64 {
+    let hint = ctx.ir_values[i].hint;
+    if hint < 0 || hint == ra || hint == rb || (hint == RCX && now.asm_cl) || !register_dies(hint, i) { return -1; }
+    return hint;
+}
 
 // ---- Instructions ----------------------------------------------------------
 
@@ -299,6 +345,7 @@ fn select_binary(i: i64) {
     let commutes = x.op != IR_SUB;
     if commutes && ctx.ir_values[a].op == IR_CONST && ctx.ir_values[b].op != IR_CONST { let t = a; a = b; b = t; }
     let width = x86_width(x);
+    if x.op == IR_ADD && select_add(i, a, b, width) { return; }
     let mnemonic = x86_mnemonic(x.op);
     let right = ctx.ir_values[b];
     let logic = x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
@@ -306,12 +353,15 @@ fn select_binary(i: i64) {
         let ra = operand_register(a, i, width);
         if x.op == IR_MUL {
             let d = destination(a, ra, i);
-            x86(mnemonic, str(x86_register(d, width), ", ", x86_register(ra, width), ", ", immediate(right, width)));
+            // A product by 3, 5 or 9 is one lea, of a cycle.
+            let m = right.constant & width_mask(x.bits);
+            if m == 3 || m == 5 || m == 9 { lea(d, width, ra, ra, (m - 1) as! i64, 0); define(i, d); return; }
+            x86(mnemonic, str(x86_register(d, width), ", ", x86_register(ra, width), ", ", arithmetic_immediate(right, width)));
             wrote(d, width); define(i, d); return;
         }
         let d = in_place(a, ra, i, width);
         let before = ctx.asm_bits[d];
-        x86(mnemonic, str(x86_register(d, width), ", ", immediate(right, width)));
+        x86(mnemonic, str(x86_register(d, width), ", ", if logic { immediate(right, width) } else { arithmetic_immediate(right, width) }));
         if logic { set_bits(d, logic_bits(x.op, before, value_bits(right.constant, width), width)); } else { wrote(d, width); }
         define(i, d); return;
     }
@@ -328,6 +378,45 @@ fn select_binary(i: i64) {
     }
     if logic { set_bits(d, logic_bits(x.op, p, q, width)); } else { wrote(d, width); }
     define(i, d);
+}
+// A sum, where lea computes it better than add: into another register
+// than its operands', where the register it would best be computed in is
+// another or neither operand's register is free after it, and with a
+// shifted operand fused into the address. Returns false where add in place
+// does as well.
+fn select_add(i: i64, a: ValueId, b: ValueId, width: i64) -> bool {
+    let x = ctx.ir_values[a]; let y = ctx.ir_values[b];
+    // A + B << k, B << k read here alone: [a + b * 2^k], or [b * 2^k + c]
+    // for k of 2 or 3.
+    if x.fused || y.fused {
+        let shifted = if y.fused { b } else { a };
+        let other = if y.fused { a } else { b };
+        let s = ctx.ir_values[shifted];
+        let t = ctx.ir_values[the_value(s.a)];
+        let scale = (1 as i64) << (ctx.ir_values[the_value(s.b)].constant & 63);
+        let o = ctx.ir_values[other];
+        if o.op == IR_CONST {
+            let d = if hint_writable(i, t.home, -1) >= 0 { hint_writable(i, t.home, -1) } else if register_dies(t.home, i) { t.home } else { free_register(i) };
+            lea(d, width, -1, t.home, scale, displacement(o.constant, o.bits, width));
+            define(i, d); return true;
+        }
+        let d = if hint_writable(i, o.home, t.home) >= 0 { hint_writable(i, o.home, t.home) } else if register_dies(o.home, i) { o.home } else if register_dies(t.home, i) { t.home } else { free_register(i) };
+        lea(d, width, o.home, t.home, scale, 0);
+        define(i, d); return true;
+    }
+    if x.op == IR_CONST { return false; }
+    let hint = hint_writable(i, x.home, if y.op == IR_CONST { -1 } else { y.home });
+    if y.op == IR_CONST {
+        if !displacement_fits(y.constant, width) { return false; }
+        if hint < 0 && dies(a, i) { return false; }
+        let d = if hint >= 0 { hint } else { free_register(i) };
+        lea(d, width, x.home, -1, 1, displacement(y.constant, y.bits, width));
+        define(i, d); return true;
+    }
+    if hint < 0 && (dies(a, i) || dies(b, i)) { return false; }
+    let d = if hint >= 0 { hint } else { free_register(i) };
+    lea(d, width, x.home, y.home, 1, 0);
+    define(i, d); return true;
 }
 // - and ~ in place.
 fn select_unary(i: i64) {
@@ -359,6 +448,16 @@ fn select_shift(i: i64) {
         if x.bits < 32 { x86("and", str("ecx, ", x.bits - 1)); }
     }
     let ra = operand_register(a, i, width);
+    // << 1, 2 or 3 into another register than a's: [a + a], [a * 4], [a * 8].
+    if x.op == IR_SHL && count.op == IR_CONST {
+        let n = (count.constant & ((x.bits - 1) as u64)) as! i64;
+        let hint = hint_writable(i, ra, -1);
+        if n >= 1 && n <= 3 && (hint >= 0 || !dies(a, i)) {
+            let d = if hint >= 0 { hint } else { free_register(i) };
+            if n == 1 { lea(d, width, ra, ra, 1, 0); } else { lea(d, width, -1, ra, (1 as i64) << n, 0); }
+            define(i, d); return;
+        }
+    }
     var d = 0;
     let extended = if x.signed { sign_above(ra, x.bits, 32) } else { zero_above(ra, x.bits) };
     if x.op == IR_SHR && x.bits < 32 && !extended {
@@ -415,6 +514,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     while i <= last {
         let x = ctx.ir_values[i];
         ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
+        ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false;
         if x.op == IR_PARAM { parameters++; }
         i++;
     }
@@ -427,7 +527,47 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
             for operand in [x.a, x.b] {
                 if operand.past == 0 { continue; }
                 ctx.ir_values[the_value(operand)].read = true;
-                if ctx.ir_values[the_value(operand)].last_use < 0 { ctx.ir_values[the_value(operand)].last_use = i; }
+                ctx.ir_values[the_value(operand)].readers++;
+            }
+        }
+        i--;
+    }
+    // A sum's operand shifted left by 1, 2 or 3 and read there alone is
+    // computed by the sum's lea, as its index: one per sum, the other
+    // operand a register or a constant lea's displacement holds.
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.read && x.op == IR_ADD {
+            for k in 2 {
+                let s = the_value(if k == 0 { x.b } else { x.a });
+                let o = ctx.ir_values[the_value(if k == 0 { x.a } else { x.b })];
+                let y = ctx.ir_values[s];
+                if y.op != IR_SHL || y.readers != 1 || ctx.ir_values[the_value(y.b)].op != IR_CONST || x86_width(y) != x86_width(x) || o.fused { continue; }
+                let n = ctx.ir_values[the_value(y.b)].constant & ((y.bits - 1) as u64);
+                if n < 1 || n > 3 || ctx.ir_values[the_value(y.a)].op == IR_CONST { continue; }
+                // [b + b + c] would be a lea of three parts, slow on Intel.
+                if o.op == IR_CONST && (n == 1 || !displacement_fits(o.constant, x86_width(x))) { continue; }
+                ctx.ir_values[s].fused = true;
+                break;
+            }
+        }
+        i++;
+    }
+    // The last instruction that reads each value: a fused value's operand is
+    // read where the value is.
+    i = last;
+    while i >= first {
+        let x = ctx.ir_values[i];
+        if x.read && !x.fused {
+            for operand in [x.a, x.b] {
+                if operand.past == 0 { continue; }
+                let o = the_value(operand);
+                if ctx.ir_values[o].fused {
+                    let t = the_value(ctx.ir_values[o].a);
+                    if ctx.ir_values[t].last_use < 0 { ctx.ir_values[t].last_use = i; }
+                }
+                if ctx.ir_values[o].last_use < 0 { ctx.ir_values[o].last_use = i; }
             }
         }
         i--;
@@ -465,7 +605,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     while i < last {
         let x = ctx.ir_values[i];
         now.asm_scratch = 0;
-        if !x.read || x.op == IR_CONST { i++; continue; }
+        if !x.read || x.fused || x.op == IR_CONST { i++; continue; }
         if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR { select_binary(i); }
         else if x.op == IR_NEG || x.op == IR_NOT { select_unary(i); }
         else if x.op == IR_SHL || x.op == IR_SHR { select_shift(i); }

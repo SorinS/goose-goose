@@ -26,7 +26,8 @@ const IR_RETURN = 14;
 // optimize.goose's: how many values the result reads read this one, the
 // last that does, the value that replaces it, and how many cycles after the
 // arguments it is ready at the soonest.
-// The rest is the backend's: whether the result reads it, the last
+// The rest is the backend's: whether the result reads it, how many
+// values read it, whether its reader's lea computes it, the last
 // instruction that reads it, the register it would best be computed in,
 // and its register.
 struct IrValue {
@@ -42,6 +43,8 @@ struct IrValue {
     map: MaybeValue = MaybeValue {},
     depth: i64 = 0,
     read: bool = false,
+    readers: i64 = 0,
+    fused: bool = false,
     last_use: i64 = -1,
     hint: i64 = -1,
     home: i64 = -1,

@@ -25,7 +25,8 @@
 // checked against the form Graken's asm_text_nasm reads (goose-graken's
 // Graken/Nasm/AsmText.lean, which follows Doppio's AsmRead): `section
 // .text`, `global gg_function_<id>`, the label, instructions and `ret`; only
-// the registers the caller saves; no memory operand and no label operand.
+// the registers the caller saves; no memory operand but lea's address, and
+// no label operand.
 // Each instruction's AT&T spelling, as Graken's ATT.attLine writes it in
 // AsmRead's conventions (the mnemonic with its width's suffix, `movslq`,
 // `movzbl`, `movabsq`, `retq`, the operands in AT&T's order), must be a
@@ -330,8 +331,74 @@ func suffix(bits int) string {
 type operand struct {
 	text string
 	reg  bool
+	mem  bool
 	bits int
 	imm  *bigInt
+}
+
+// lea's address as goose-goose writes it, `[base+index*scale+disp]` with
+// each part optional: 64-bit registers the caller saves, the base the
+// first register written without a scale, a scale of 1, 2, 4 or 8, and a
+// displacement in a signed 32-bit field. An index of scale 1 or 2 with no
+// base is refused, since nasm writes `[r*2]` as `[r+r]` and `[r*1]` as
+// `[r]` (Graken's README), so that the bytes would not be the text's.
+func parseAddress(o string) error {
+	inner := strings.TrimSuffix(strings.TrimPrefix(o, "["), "]")
+	if inner == "" || strings.ContainsAny(inner, " \t[]") {
+		return fmt.Errorf("%s: not an address", o)
+	}
+	var terms []string
+	start := 0
+	for k := 1; k <= len(inner); k++ {
+		if k == len(inner) || inner[k] == '+' || inner[k] == '-' {
+			terms = append(terms, inner[start:k])
+			start = k
+		}
+	}
+	base, index, scale, disps := "", "", 0, 0
+	for _, t := range terms {
+		negative := strings.HasPrefix(t, "-")
+		t = strings.TrimPrefix(strings.TrimPrefix(t, "+"), "-")
+		reg, factor, scaled := strings.Cut(t, "*")
+		if bits, ok := registerBits[reg]; ok {
+			if negative || bits != 64 || !callerSaved[reg] {
+				return fmt.Errorf("%s: %s is not a 64-bit register the caller saves, added", o, reg)
+			}
+			n := 1
+			if scaled {
+				switch factor {
+				case "1", "2", "4", "8":
+					n = int(factor[0] - '0')
+				default:
+					return fmt.Errorf("%s: scale %s", o, factor)
+				}
+			}
+			switch {
+			case !scaled && base == "":
+				base = reg
+			case index == "":
+				index, scale = reg, n
+			default:
+				return fmt.Errorf("%s: more than two registers", o)
+			}
+			continue
+		}
+		v, ok := parseImmediate(t)
+		if !ok || scaled || v.neg || disps > 0 {
+			return fmt.Errorf("%s: %s is not a register or one displacement", o, t)
+		}
+		if (negative && v.mag > 1<<31) || (!negative && v.mag >= 1<<31) {
+			return fmt.Errorf("%s: the displacement is out of range", o)
+		}
+		disps++
+	}
+	if base == "" && index != "" && scale <= 2 {
+		return fmt.Errorf("%s: nasm writes an index of scale %d without a base as a base", o, scale)
+	}
+	if base == "" && index == "" {
+		return fmt.Errorf("%s: no register", o)
+	}
+	return nil
 }
 
 // The AT&T form of a NASM instruction of registers and immediates, as
@@ -371,6 +438,16 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 			return "", nil, fmt.Errorf("bad operands")
 		}
 		return "mov" + mnemonic[3:4] + suffix(ops[1].bits) + suffix(ops[0].bits), [][]string{kinds(ops[1]), kinds(ops[0])}, nil
+	case "lea":
+		if len(ops) != 2 || !ops[0].reg || !ops[1].mem || ops[0].bits < 32 {
+			return "", nil, fmt.Errorf("lea takes a 32- or 64-bit register and an address")
+		}
+		return "lea" + suffix(ops[0].bits), [][]string{{"m" + strconv.Itoa(ops[0].bits)}, kinds(ops[0])}, nil
+	}
+	for _, o := range ops {
+		if o.mem {
+			return "", nil, fmt.Errorf("only lea takes an address")
+		}
 	}
 	if len(ops) == 0 || !ops[0].reg {
 		return "", nil, fmt.Errorf("the destination is not a register")
@@ -475,9 +552,16 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 					ops = append(ops, operand{text: o, reg: true, bits: bits})
 					continue
 				}
+				if strings.HasPrefix(o, "[") && strings.HasSuffix(o, "]") {
+					if err := parseAddress(o); err != nil {
+						return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
+					}
+					ops = append(ops, operand{text: o, mem: true})
+					continue
+				}
 				v, ok := parseImmediate(o)
 				if !ok {
-					return "", nil, fmt.Errorf("%s: %q: %s is a memory or label operand, or no number", path, line, o)
+					return "", nil, fmt.Errorf("%s: %q: %s is a label operand, or no number", path, line, o)
 				}
 				ops = append(ops, operand{text: o, imm: v})
 			}
