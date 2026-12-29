@@ -1306,9 +1306,31 @@ fn block_busy(first: i64, last: i64) -> i64 {
     }
     return busy;
 }
-// A jump to block t from the end of block b, unless t follows b.
+// A jump to block t from the end of block b, unless t follows b; where t
+// only returns a variable or a constant (and pushes nothing), the return
+// itself, as clang duplicates it.
 fn emit_jump(b: i64, t: i64) {
     if flow_next(b) == t { return; }
+    let k = ctx.ir_blocks[t];
+    if now.flow_pushed == 0 && k.sfirst >= 0 {
+        let r = ctx.ir_values[k.slast];
+        if r.op == IR_RETURN {
+            let v = ctx.ir_values[the_value(r.a)];
+            var only = k.slast - k.sfirst <= 2;
+            var i = k.sfirst;
+            while i < k.slast { let y = ctx.ir_values[i]; if y.op != IR_GET && y.op != IR_CONST { only = false; } i++; }
+            if only && (v.op == IR_CONST || v.op == IR_GET) {
+                if v.op == IR_CONST { load_constant(if r.bits <= 32 { v.constant & 4294967295 } else { v.constant }, RAX); }
+                else {
+                    let reg = variable_register(v.index);
+                    if r.bits == 64 { if reg != RAX { x86("mov", str("rax, ", x86_register(reg, 64))); } }
+                    else if reg != RAX || (r.bits == 32 && !zero_above(reg, 32, 64)) { x86("mov", str("eax, ", x86_register(reg, 32))); }
+                }
+                x86("ret", "");
+                return;
+            }
+        }
+    }
     x86("jmp", block_label(t));
     ctx.ir_blocks[t].labeled = true;
 }

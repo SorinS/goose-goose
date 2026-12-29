@@ -256,13 +256,17 @@ recursive fn flow_cheap(n: NodeId, budget: i64) -> i64 {
     }
     if x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 {
         let op = ctx.tokens[x.token].text;
-        if op == "/" || op == "%" || op == "&&" || op == "||" { return -1; }
+        if op == "/" || op == "%" { return -1; }
         let left = flow_cheap(the_node(x.a), budget - 1);
         if left < 0 { return -1; }
         return flow_cheap(the_node(x.b), left);
     }
     return -1;
 }
+// Whether a condition is pure: it is computed whether a branch or a select
+// reads it, so that only a select's arms count against what a select may
+// compute.
+fn flow_pure(n: NodeId) -> bool { return flow_cheap(n, 16) >= 0; }
 // The arm of an `if` value as one expression: a block of no statements and
 // a value.
 recursive fn flow_arm(part: MaybeNode) -> MaybeNode {
@@ -278,7 +282,7 @@ fn flow_selectable(n: NodeId) -> bool {
     if x.tag != N_IF || x.c.past == 0 { return false; }
     let a = flow_arm(x.b); let b = flow_arm(x.c);
     if a.past == 0 || b.past == 0 { return false; }
-    return flow_cheap(the_node(x.a), 2) >= 0 && flow_cheap(the_node(a), 2) >= 0 && flow_cheap(the_node(b), 2) >= 0;
+    return flow_pure(the_node(x.a)) && flow_cheap(the_node(a), 2) >= 0 && flow_cheap(the_node(b), 2) >= 0;
 }
 fn flow_select(c: ValueId, a: ValueId, b: ValueId) -> ValueId {
     let x = ctx.ir_values[a];
@@ -513,12 +517,12 @@ recursive fn flow_into(n: NodeId, dest: i64) {
 // read. False where it is not that.
 fn flow_assign_select(n: NodeId) -> bool {
     let x = ctx.nodes[n];
-    if flow_cheap(the_node(x.a), 2) < 0 { return false; }
+    if !flow_pure(the_node(x.a)) { return false; }
     let a = flow_arm_cost(x.b);
     if a < 0 { return false; }
     var b = 0;
     if x.c.past > 0 { b = flow_arm_cost(x.c); if b < 0 { return false; } }
-    if a + b > 4 { return false; }
+    if a + b > 6 { return false; }
     let c = flow_expression(the_node(x.a));
     if c.past == 0 || !ctx.ir_values[the_value(c)].boolean { flow_fail(); return true; }
     // Each arm run on the values the variables have here; what each
@@ -669,7 +673,7 @@ recursive fn flow_return_chain(e: i64, last: MaybeNode, budget: i64) -> bool {
     let x = ctx.nodes[s];
     let next = ctx.edges[e - 1].next.past;
     if flow_return_of(s).past > 0 { return budget < 3; }
-    if x.tag != N_IF || budget <= 0 || flow_cheap(the_node(x.a), 2) < 0 || flow_return_of(the_node(x.b)).past == 0 { return false; }
+    if x.tag != N_IF || budget <= 0 || !flow_pure(the_node(x.a)) || flow_return_of(the_node(x.b)).past == 0 { return false; }
     if x.c.past > 0 { return flow_return_of(the_node(x.c)).past > 0; }
     return flow_return_chain(next, last, budget - 1);
 }
@@ -987,6 +991,16 @@ fn flow_range_test(index: i64, bound_variable: i64, bound_is_constant: bool, bou
 
 // ---- The function -------------------------------------------------------------
 
+recursive fn flow_has_loop(part: MaybeNode) -> bool {
+    if part.past == 0 { return false; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_WHILE || x.tag == N_LOOP || x.tag == N_FOR { return true; }
+    if flow_has_loop(x.a) || flow_has_loop(x.b) || flow_has_loop(x.c) { return true; }
+    var e = x.first.past;
+    while e > 0 { if flow_has_loop(some_node(ctx.edges[e - 1].value)) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+
 // The blocks of a function the lowering takes, from now.flow_blocks on, the
 // first its entry; false where it does not take it. Its variables are from
 // now.flow_vars on, the parameters first.
@@ -1021,6 +1035,10 @@ fn flow_function(id: SpecId) -> bool {
     }
     let body = ctx.nodes[the_node(spec.body)];
     if body.tag != N_BLOCK { return false; }
+    // The eligibility rule: a function with a loop stays in C, unless
+    // --loops asks for it (the C compilers unroll, vectorize or close most
+    // loops, and win; README).
+    if !now.flow_loops && flow_has_loop(spec.body) { return false; }
     let entry = flow_new_block();
     flow_start(entry);
     // The body's value, or a return on each path.
