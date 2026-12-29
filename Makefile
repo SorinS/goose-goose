@@ -79,7 +79,7 @@ bootstrap: $(BUILD)/stage2.c $(BUILD)/stage3.c
 	@out=$$($(RUN) $(BUILD)/stage2 --check $(MAIN)); echo "self-check: $$out"; echo "$$out" | grep -Eq '^checked [0-9]+ specializations, [0-9]+ types$$'
 
 difftest: $(BUILD)/stage1
-	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose
+	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags --loops tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose
 
 goosetests: $(BUILD)/stage1
 	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS)

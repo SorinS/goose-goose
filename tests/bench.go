@@ -109,6 +109,7 @@ var (
 	macArch    = flag.String("macarch", "x86_64", "on macOS, the -arch of the C; empty for a C compiler that writes x86-64 alone (a cross compiler, with -code-only)")
 	overrides  = flag.String("override", "", "comma-separated .asm files, each timed in place of the backend's file for the function its `; goose-goose: name(` line names: a variant tried by hand")
 	timeout    = flag.Duration("timeout", 10*time.Minute, "the limit for each command")
+	ggFlags    = flag.String("ggflags", "", "flags for goose-goose's -s build, before the program (--loops: functions with loops too)")
 )
 
 func envOr(name, fallback string) string {
@@ -560,7 +561,7 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	if err := build(*gg, "-o", cFile, program); err != nil {
 		return nil, err
 	}
-	if err := build(*gg, "-o", hFile, "-s", sDir, program); err != nil {
+	if err := build(*gg, append(append([]string{"-o", hFile, "-s", sDir}, strings.Fields(*ggFlags)...), program)...); err != nil {
 		return nil, err
 	}
 	files, err := filepath.Glob(filepath.Join(sDir, "*.asm"))

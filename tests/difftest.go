@@ -95,6 +95,7 @@ var (
 	keep      = flag.Bool("keep", false, "keep the work directory")
 	calls     = flag.Int("calls", 20000, "the random calls (d) makes of each function")
 	timeout   = flag.Duration("timeout", 2*time.Minute, "the limit for each command")
+	ggFlags   = flag.String("ggflags", "", "flags for goose-goose's -s build, before the program (--loops: functions with loops too)")
 )
 
 func envOr(name, fallback string) string {
@@ -992,7 +993,7 @@ func testProgram(program, work, mode string, allowedForms map[string]bool) (repo
 		return rep, err
 	}
 	hFile, hExe := filepath.Join(dir, "h.c"), filepath.Join(dir, "h")
-	if err := build(*gg, "-o", hFile, "-s", sDir, program); err != nil {
+	if err := build(*gg, append(append([]string{"-o", hFile, "-s", sDir}, strings.Fields(*ggFlags)...), program)...); err != nil {
 		return rep, err
 	}
 	files, err := filepath.Glob(filepath.Join(sDir, "*.asm"))

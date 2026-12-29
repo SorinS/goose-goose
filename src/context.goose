@@ -161,5 +161,6 @@ struct Progress {
     flow_order: i64 = 0,
     flags_live: bool = false,
     flow_measure: bool = false,
+    flow_loops: bool = false,
 }
 var now = Progress {};
