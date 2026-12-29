@@ -170,7 +170,7 @@ fn mem_load(p: FlowPlace) -> ValueId {
 // A store of value v (of the place's type) at place p.
 fn mem_store(p: FlowPlace, v: ValueId) {
     let ty = the_type(p.ty);
-    let s = ir_value(IrValue { op: IR_MSTORE, bits: mem_bits(ty), signed: false, a: p.base, b: p.index, c: some_value(v), boolean: flow_boolean(ty), constant: p.disp as! u64, index: p.scale, epoch: now.mem_epoch });
+    let s = ir_value(IrValue { op: IR_MSTORE, bits: mem_bits(ty), signed: false, a: p.base, b: p.index, c: some_value(v), boolean: flow_boolean(ty), exact: now.mem_result_store, constant: p.disp as! u64, index: p.scale, epoch: now.mem_epoch });
     mem_effect(s);
     now.mem_epoch++;
 }
@@ -610,12 +610,15 @@ fn mem_return_struct(n: NodeId) {
         let ptr = flow_read(now.flow_result_hidden);
         var off = 0; var k = mark;
         var f = ctx.types[st].first.past;
+        // The result's stores (`exact`): what the caller reads back.
+        now.mem_result_store = true;
         while f > 0 {
             let ft = ctx.fielddefs[f - 1].ty;
             mem_store(FlowPlace { ok: true, base: some_value(ptr), disp: off, ty: some_type(ft) }, ctx.flow_struct_values[k]);
             off += ctx.types[ft].bytes; k++;
             f = ctx.fielddefs[f - 1].next.past;
         }
+        now.mem_result_store = false;
         ctx.flow_struct_values.resize(mark);
         flow_end(IR_RETURN, some_value(flow_read(now.flow_result_hidden)), -1, -1);
         return;

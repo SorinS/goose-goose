@@ -1240,6 +1240,22 @@ fn cl_orders(first: i64, last: i64) -> bool {
     return shifts >= 2 && changed;
 }
 
+// Whether stores mem_ops[q..r] each write their own bytes at a constant
+// offset from one base, of no index.
+fn disjoint_stores(q: i64, r: i64) -> bool {
+    for t in q..r {
+        let x = ctx.ir_values[ctx.mem_ops[t]];
+        let y = ctx.ir_values[ctx.mem_ops[q]];
+        if !x.exact || x.b.past > 0 || x.a.past != y.a.past || x.c.past == 0 { return false; }
+        for u in q..t {
+            let z = ctx.ir_values[ctx.mem_ops[u]];
+            let xs = x.constant as! i64; let zs = z.constant as! i64;
+            let xn = if x.bits < 8 { 1 } else { x.bits / 8 }; let zn = if z.bits < 8 { 1 } else { z.bits / 8 };
+            if xs < zs + zn && zs < xs + xn { return false; }
+        }
+    }
+    return true;
+}
 // Whether value v reads a load, through its operands.
 recursive fn reads_load(v: ValueId, depth: i64) -> bool {
     let x = ctx.ir_values[v];
@@ -1426,8 +1442,11 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
         }
         // As clang orders ChaCha20's quarter round (chacha_state's quarter
         // timed 15% to 19% slower than clang's code otherwise): the checks
-        // of a stretch between divisions first, where they read no load
-        // (a check reads no memory, and comes no later for it); then the
+        // of a stretch between divisions first, up to its first store, where
+        // they read no load (a check reads no memory, and comes no later for
+        // it; one after a store stays after it, as in clang's code: arrays'
+        // set_other and store_load, their second check before the store,
+        // timed 5% to 8% slower in latency than clang's); then the
         // loads and stores in order, a run of stores after the values all of
         // them store; or, in the dry runs of `reverse`, each store after its
         // value alone (structs' mixed_set: m.b = v, then v >> 16 in place, as
@@ -1438,6 +1457,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
             while end < ctx.mem_ops.len && ctx.ir_values[ctx.mem_ops[end]].op != IR_UDIV && ctx.ir_values[ctx.mem_ops[end]].op != IR_UMOD { end++; }
             for q in k..end {
                 let v = ctx.mem_ops[q];
+                if ctx.ir_values[v].op == IR_MSTORE { break; }
                 if ctx.ir_values[v].op == IR_CHECK && !reads_load(v, 0) { placed(v, order); }
             }
             var q = k;
@@ -1451,6 +1471,16 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
                             let w = ctx.ir_values[ctx.mem_ops[t]];
                             if w.c.past > 0 { placed(the_value(w.c), order); }
                         }
+                    }
+                    // Of a struct result written through the hidden pointer,
+                    // which the caller reads back, the stores of constants
+                    // first: they wait on nothing, and a store waiting on its
+                    // value holds back the stores after it (structs'
+                    // make_mixed, its stores in field order, timed 5% slower in
+                    // latency than GCC's code, which stores the argument read
+                    // last after the first).
+                    if disjoint_stores(q, r) {
+                        for t in q..r { if ctx.ir_values[the_value(ctx.ir_values[ctx.mem_ops[t]].c)].op == IR_CONST { placed(ctx.mem_ops[t], order); } }
                     }
                     for t in q..r { placed(ctx.mem_ops[t], order); }
                     q = r;

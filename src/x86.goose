@@ -697,6 +697,31 @@ fn in_place(a: ValueId, ra: i64, i: i64, width: i64) -> i64 {
     copied(d, ra, width);
     return d;
 }
+// Whether value v is read only as a load's or a store's index and a bounds
+// check's index (B2.3): its zero extension in place costs nothing then (the
+// slices' at_i8, at_i16 and bounds' load_at, each mov r8d, edx into another
+// register, timed 6% to 7% slower in latency than GCC's mov edx, edx in
+// GCC's harness, and even with clang's mov eax, edx in clang's), so the dry
+// runs do not count it against the variant.
+fn index_only(v: i64) -> bool {
+    var any = false;
+    var j = v + 1;
+    while j <= now.asm_last {
+        let y = ctx.ir_values[j];
+        if y.read {
+            let ra = y.a.past > 0 && the_value(y.a) == v as ValueId;
+            let rb = y.b.past > 0 && the_value(y.b) == v as ValueId;
+            let rc = y.c.past > 0 && the_value(y.c) == v as ValueId;
+            if ra || rb || rc {
+                let ok = ((y.op == IR_MLOAD || y.op == IR_MSTORE) && rb && !ra && !rc) || (y.op == IR_CHECK && ra && !rb);
+                if !ok { return false; }
+                any = true;
+            }
+        }
+        j++;
+    }
+    return any;
+}
 // The low `bits` of register s, zero- or sign-extended to `to` bits (32 or
 // 64; a zero extension to 32 is one to 64), into register d at instruction
 // i, or into another free register where s and d are both rax and nasm
@@ -704,14 +729,14 @@ fn in_place(a: ValueId, ra: i64, i: i64, width: i64) -> i64 {
 fn extend(i: i64, s: i64, d: i64, bits: i64, signed: bool, to: i64) -> i64 {
     let from = x86_register(s, bits);
     if !signed {
-        if bits == 32 { x86("mov", str(x86_register(d, 32), ", ", from)); copied(d, s, 32); if d == s { now.asm_inplace++; } return d; }
+        if bits == 32 { x86("mov", str(x86_register(d, 32), ", ", from)); copied(d, s, 32); if d == s && !index_only(i) { now.asm_inplace++; } return d; }
         // An 8- or 16-bit value whose register is zero through bit 31 (an
         // argument, as callers extend it) is extended to 64 bits by a 32-bit
         // mov, which the renamer eliminates where movzx of 16 bits costs a
         // cycle (conv_two, 20% in latency against clang's mov on the i7-8700).
         else if zero_above(s, bits, 32) { x86("mov", str(x86_register(d, 32), ", ", x86_register(s, 32))); set_bits(d, RegisterBits { zero_from: bits }); }
         else { x86("movzx", str(x86_register(d, 32), ", ", from)); set_bits(d, RegisterBits { zero_from: bits }); }
-        if d == s && (bits == 8 || bits == 32 || zero_above(s, bits, 32)) { now.asm_inplace++; }
+        if d == s && (bits == 8 || bits == 32 || zero_above(s, bits, 32)) && !index_only(i) { now.asm_inplace++; }
         return d;
     }
     let width = if bits == 32 { 64 } else { to };
@@ -1864,7 +1889,7 @@ fn fuse_memory(first: i64, last: i64) {
                 if operand.past == 0 { continue; }
                 let l = the_value(operand);
                 let z = ctx.ir_values[l];
-                if z.op == IR_MLOAD && z.readers == 1 && !z.fused && !z.boolean && (z.bits == 32 || z.bits == 64) && x86_width(x) == z.bits && no_store_between(l, i) {
+                if z.op == IR_MLOAD && z.readers == 1 && !z.fused && !z.boolean && (z.bits == 32 || z.bits == 64) && x86_width(x) == z.bits && no_store_between(l, i) && !load_between(l, i) {
                     // The other operand in a register (not a constant), and,
                     // where the operation commutes, read no later in the
                     // block: else the load is the result's register and the
@@ -1879,6 +1904,19 @@ fn fuse_memory(first: i64, last: i64) {
         }
         i++;
     }
+}
+// Whether a load the selection emits lies between load l and instruction i:
+// a load fused into i would be issued after it (arrays' inner_get: words[i]
+// fused into the second add, after the loads of n and tag, timed 10% slower
+// in latency than clang's code, which loads words[i] among the first two).
+fn load_between(l: ValueId, i: i64) -> bool {
+    var j = (l as i64) + 1;
+    while j < i {
+        let y = ctx.ir_values[j];
+        if y.read && y.op == IR_MLOAD && !y.fused { return true; }
+        j++;
+    }
+    return false;
 }
 // Whether value v is read after instruction i, up to last.
 fn read_after(v: ValueId, i: i64, last: i64) -> bool {

@@ -32,7 +32,7 @@ fn narrowed(s: const u32[:], k: i64) -> i64 { let t = s[..k]; let u = t[1..]; re
 fn from_array(a: u32[16]&, lo: i64, hi: i64) -> u32 { let t = a[lo..hi]; return t[0] + (t.len as! u32); }
 fn rebound(s: const u8[:], k: i64) -> u8 { var t = s; t = t[k..]; return t[0]; }
 fn last_byte(s: const u8[:]) -> u8 { let t = s[^1..]; return t[0]; }
-fn last_two(s: const u8[:]) -> u32 { let t = s[^2..]; return (t[0] as u32) + (t[1] as u32) * 256 + (t.len as! u32); }
+fn last_two(s: const u8[:]) -> u32 { let t = s[^2..]; return (t[0] as u32) * 7 + (t[1] as u32) + (t.len as! u32); }
 fn two_slices(a: const u8[:], b: const u8[:], i: i64) -> u32 { return (a[i] as u32) * (b[i] as u32); }
 fn fifth(a: u64, b: u64, c: u64, d: u64, e: u64, s: const u32[:], i: i64) -> u64 { return a + b + c + d + e + (s[i] as u64); }
 fn sixth(a: u64, b: u64, c: u64, d: u64, s: const u32[:], i: i64) -> u64 { return a ^ b ^ c ^ d ^ (s[i] as u64); }
