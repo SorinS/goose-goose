@@ -6,11 +6,12 @@
 // operation on the same operands is computed once, and each chain of + and
 // -, of ^, of & or of | is gathered into its terms, which cancel or combine
 // (x ^ y ^ x is y, x + y + x is 2 * x + y), and combined again with the two
-// ready soonest first, so that what is computed last waits least. Then the
-// values are put in the order the result reads them, each operand just
-// before its first reader, so that an operand's register is free after its
-// last reader has run. Every rewrite computes what the C computes: in 64
-// bits, wrapped to the type, a shift's count taken modulo the width.
+// ready soonest first, so that what is computed last waits least. Then
+// `scheduled` puts the values in the order the result reads them, each
+// operand just before its first reader, so that an operand's register is
+// free after its last reader has run; the backend tries both orders of
+// each operation's operands. Every rewrite computes what the C computes: in
+// 64 bits, wrapped to the type, a shift's count taken modulo the width.
 
 // A term of a chain being gathered: a value, and how many times it counts
 // (a coefficient for + and -, a parity for ^, presence for & and |).
@@ -74,6 +75,22 @@ fn folded(op: i64, bits: i64, signed: bool, x: u64, y: u64) -> u64 {
     return x >> n;
 }
 
+// A shift's or a rotate's count as the low bits that count: the width
+// `bits` divides 2^8, so only the count modulo the width matters, which a
+// conversion keeps, as an addition or a subtraction of a multiple of the
+// width (w - n is -n) and a mask of every bit below the width.
+recursive fn counted(v: ValueId, bits: i64) -> ValueId {
+    let x = ctx.ir_values[v];
+    let low = (bits - 1) as u64;
+    if x.op == IR_CONVERT { return counted(the_value(x.a), bits); }
+    if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_AND {
+        let p = ctx.ir_values[the_value(x.a)]; let q = ctx.ir_values[the_value(x.b)];
+        if x.op == IR_SUB && p.op == IR_CONST && p.constant & low == 0 { return operation(IR_NEG, x.bits, x.signed, counted(the_value(x.b), bits), MaybeValue {}); }
+        if x.op == IR_ADD && q.op == IR_CONST && q.constant & low == 0 { return counted(the_value(x.a), bits); }
+        if x.op == IR_AND && q.op == IR_CONST && q.constant & low == low { return counted(the_value(x.a), bits); }
+    }
+    return v;
+}
 // An operation's value, simplified as the top of the file says. `second` is
 // none for unary - and ~, and a shift's count, of any integer type, for <<
 // and >>.
@@ -85,10 +102,12 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
         return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first) });
     }
     if op == IR_SHL || op == IR_SHR || op == IR_ROTL || op == IR_ROTR {
-        let count = ctx.ir_values[the_value(second)];
+        // The count first: counted may add a value, and the table moves.
+        let c = counted(the_value(second), bits);
+        let count = ctx.ir_values[c];
         if count.op != IR_CONST {
             if x.op == IR_CONST && (x.constant == 0 || ((op == IR_ROTL || op == IR_ROTR) && x.constant == all_ones(bits, signed))) { return first; }
-            return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: second });
+            return numbered(IrValue { op: op, bits: bits, signed: signed, a: some_value(first), b: some_value(c) });
         }
         let n = count.constant & ((bits - 1) as u64);
         if n == 0 { return first; }
@@ -368,29 +387,44 @@ fn copied_parameters(first: i64, last: ValueId) {
     while i <= last {
         let x = ctx.ir_values[i];
         ctx.ir_values[i].map = MaybeValue {};
-        if x.op == IR_PARAM { ctx.ir_values[i].map = some_value(ir_value(IrValue { op: IR_PARAM, bits: x.bits, signed: x.signed, index: x.index })); }
+        if x.op == IR_PARAM {
+            let n = ir_value(IrValue { op: IR_PARAM, bits: x.bits, signed: x.signed, index: x.index });
+            ctx.ir_values[i].map = some_value(n);
+        }
         i++;
     }
 }
 // Old value v copied after the values being scheduled, its operands first,
-// the first operand's before the second's: each value lands just before
-// the first that reads it.
-recursive fn placed(v: ValueId) -> ValueId {
+// the first operand's before the second's or, with `flip`, the second's
+// before the first's: each value lands just before the first that reads it.
+recursive fn placed(v: ValueId, flip: bool) -> ValueId {
     let x = ctx.ir_values[v];
     if x.map.past > 0 { return the_value(x.map); }
     var y = x;
-    if x.a.past > 0 { y.a = some_value(placed(the_value(x.a))); }
-    if x.b.past > 0 { y.b = some_value(placed(the_value(x.b))); }
+    if flip && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), flip)); }
+    if x.a.past > 0 { y.a = some_value(placed(the_value(x.a), flip)); }
+    if !flip && x.b.past > 0 { y.b = some_value(placed(the_value(x.b), flip)); }
     y.map = MaybeValue {}; y.uses = 0; y.user = MaybeValue {};
     let n = ir_value(y);
     ctx.ir_values[v].map = some_value(n);
     return n;
 }
+// The simplified values first..last copied after them in the order the
+// result reads them, as `placed` orders them; now.opt_first is the new
+// first value. Returns the new IR_RETURN.
+fn scheduled(first: i64, last: ValueId, flip: bool) -> ValueId {
+    now.opt_first = ctx.ir_values.len;
+    copied_parameters(first, last);
+    let result = ctx.ir_values[last];
+    let r = placed(the_value(result.a), flip);
+    return ir_value(IrValue { op: IR_RETURN, bits: result.bits, signed: result.signed, a: some_value(r) });
+}
 
 // Rebuilds a lowered function, values first..last with its IR_RETURN last,
-// as the top of the file says, after them in ctx.ir_values: the parameters
-// first, all of them, then what the result reads, the new IR_RETURN last.
-// Returns the new IR_RETURN; now.opt_first is the new first value.
+// simplified as the top of the file says, after them in ctx.ir_values: the
+// parameters first, all of them, then what the result reads, the new
+// IR_RETURN last. Returns the new IR_RETURN; now.opt_first is the new first
+// value. `scheduled` then orders them.
 fn optimize_function(first: i64, last: ValueId) -> ValueId {
     // How many values the result reads read each, and the last to.
     var i = first;
@@ -411,11 +445,6 @@ fn optimize_function(first: i64, last: ValueId) -> ValueId {
     now.opt_first = ctx.ir_values.len;
     copied_parameters(first, last);
     let ret = ctx.ir_values[last];
-    let simplified = ir_value(IrValue { op: IR_RETURN, bits: ret.bits, signed: ret.signed, a: some_value(rebuilt(the_value(ret.a))) });
-    // Then in the order the result reads them.
-    let start = now.opt_first;
-    now.opt_first = ctx.ir_values.len;
-    copied_parameters(start, simplified);
-    let result = ctx.ir_values[simplified];
-    return ir_value(IrValue { op: IR_RETURN, bits: result.bits, signed: result.signed, a: some_value(placed(the_value(result.a))) });
+    let r = rebuilt(the_value(ret.a));
+    return ir_value(IrValue { op: IR_RETURN, bits: ret.bits, signed: ret.signed, a: some_value(r) });
 }

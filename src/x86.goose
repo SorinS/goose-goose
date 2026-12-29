@@ -57,7 +57,9 @@ fn argument_register(index: i64) -> i64 {
     if index == 3 { return RCX; }
     return R8;
 }
+// An instruction, appended to asm_text, or in a dry run counted.
 fn x86(mnemonic: const u8[:], operands: const u8[:]) {
+    if now.asm_dry { now.asm_count++; return; }
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
 }
@@ -173,7 +175,8 @@ fn destination(a: ValueId, ra: i64, i: i64) -> i64 {
 // rax for the result, and for each value computed in place, the same for
 // the operand it is computed from where that operand is read last there,
 // either operand where the operation commutes, one that an instruction
-// computes before one that arrives as an argument.
+// computes before one that arrives as an argument, and of two the first,
+// or with now.asm_later_hint the one computed later.
 fn hints(first: i64, last: i64, parameters: i64) {
     var i = first;
     while i <= last { ctx.ir_values[i].hint = -1; i++; }
@@ -187,9 +190,9 @@ fn hints(first: i64, last: i64, parameters: i64) {
             let fixed_a = ctx.ir_values[a].op == IR_PARAM || ctx.ir_values[a].op == IR_CONST;
             if ctx.ir_values[a].last_use == i && !fixed_a && !ctx.ir_values[a].fused { pick = a; }
             let commutes = x.op == IR_ADD || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
-            if commutes && x.b.past > 0 && pick < 0 {
+            if commutes && x.b.past > 0 && (pick < 0 || now.asm_later_hint) {
                 let b = the_value(x.b);
-                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_PARAM && ctx.ir_values[b].op != IR_CONST && !ctx.ir_values[b].fused { pick = b; }
+                if ctx.ir_values[b].last_use == i && ctx.ir_values[b].op != IR_PARAM && ctx.ir_values[b].op != IR_CONST && !ctx.ir_values[b].fused && (pick < 0 || b > a) { pick = b; }
             }
             if pick >= 0 && ctx.ir_values[pick].hint < 0 { ctx.ir_values[pick].hint = x.hint; }
         }
@@ -429,6 +432,27 @@ fn select_unary(i: i64) {
     else { x86("not", x86_register(d, width)); set_bits(d, RegisterBits { zero_from: width, sign32_from: before.sign32_from, sign64_from: if width == 64 { before.sign64_from } else { 64 } }); }
     define(i, d);
 }
+// A variable count into cl for instruction i, masked with `mask` (the
+// width less one, for an 8- or 16-bit shift), unless cl holds it so: a
+// count read before, the fourth argument where it arrived; a count -n,
+// computed here alone, is cl negated where cl holds n (and masked again),
+// since x86 and the mask take it modulo the width.
+fn count_in_cl(b: ValueId, mask: i64, i: i64) {
+    let x = ctx.ir_values[b];
+    if now.asm_cl_value == b && (now.asm_cl_mask == mask || (mask != 0 && (now.asm_cl_mask == 0 || now.asm_cl_mask > mask))) {
+        if now.asm_cl_mask != mask { x86("and", str("ecx, ", mask)); now.asm_cl_mask = mask; }
+        return;
+    }
+    if x.fused {
+        let n = the_value(x.a);
+        if !(now.asm_cl_value == n && (now.asm_cl_mask == 0 || (mask != 0 && now.asm_cl_mask >= mask))) {
+            x86("mov", str("ecx, ", x86_register(ctx.ir_values[n].home, 32)));
+        }
+        x86("neg", "ecx");
+    } else { x86("mov", str("ecx, ", x86_register(operand_register(b, i, 32), 32))); }
+    if mask != 0 { x86("and", str("ecx, ", mask)); }
+    now.asm_cl_value = b; now.asm_cl_mask = mask;
+}
 // << and >>, the count taken modulo the width. A constant count is masked
 // here. Any other goes to cl, which x86 masks to 5 bits for 8-, 16- and
 // 32-bit shifts and to 6 for 64-bit ones, so an 8- or 16-bit count is
@@ -443,10 +467,7 @@ fn select_shift(i: i64) {
     let count = ctx.ir_values[b];
     let name = if x.op == IR_SHL { "shl" } else if x.signed { "sar" } else { "shr" };
     let width = x86_width(x);
-    if count.op != IR_CONST {
-        x86("mov", str("ecx, ", x86_register(operand_register(b, i, 32), 32)));
-        if x.bits < 32 { x86("and", str("ecx, ", x.bits - 1)); }
-    }
+    if count.op != IR_CONST { count_in_cl(b, if x.bits < 32 { x.bits - 1 } else { 0 }, i); }
     let ra = operand_register(a, i, width);
     // << 1, 2 or 3 into another register than a's: [a + a], [a * 4], [a * 8].
     if x.op == IR_SHL && count.op == IR_CONST {
@@ -495,7 +516,7 @@ fn select_rotate(i: i64) {
     let count = ctx.ir_values[b];
     let name = if x.op == IR_ROTL { "rol" } else { "ror" };
     let width = x86_width(x);
-    if count.op != IR_CONST { x86("mov", str("ecx, ", x86_register(operand_register(b, i, 32), 32))); }
+    if count.op != IR_CONST { count_in_cl(b, 0, i); }
     let d = in_place(a, operand_register(a, i, width), i, width);
     let before = ctx.asm_bits[d];
     if count.op == IR_CONST { x86(name, str(x86_register(d, x.bits), ", ", (count.constant & ((x.bits - 1) as u64)) as! i64)); }
@@ -525,6 +546,7 @@ fn select_convert(i: i64) {
 // false where it needs more registers than the caller saves.
 fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     now.asm_first = first; now.asm_scratch = 0; now.asm_failed = false; now.asm_cl = false;
+    now.asm_cl_value = -1; now.asm_cl_mask = 0;
     while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     // Back from the return: which values are read, the last instruction
@@ -574,6 +596,17 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         }
         i++;
     }
+    // A count -n that only its shift or rotate reads is computed in cl
+    // there, by neg.
+    i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.read && (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) {
+            let c = ctx.ir_values[the_value(x.b)];
+            if c.op == IR_NEG && c.readers == 1 && ctx.ir_values[the_value(c.a)].op != IR_CONST { ctx.ir_values[the_value(x.b)].fused = true; }
+        }
+        i++;
+    }
     // The last instruction that reads each value: a fused value's operand is
     // read where the value is.
     i = last;
@@ -592,17 +625,19 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
         }
         i--;
     }
-    let spec = ctx.specializations[id];
-    let name = save_text(str("gg_function_", id));
-    let token = ctx.tokens[ctx.symbols[spec.symbol].token];
-    format(ctx.asm_text, "; goose-goose: ", token.text, "(");
-    for p in parameters {
-        let x = ctx.ir_values[first + p];
-        if p > 0 { format(ctx.asm_text, ", "); }
-        format(ctx.asm_text, type_name(x.bits, x.signed));
+    if !now.asm_dry {
+        let spec = ctx.specializations[id];
+        let name = save_text(str("gg_function_", id));
+        let token = ctx.tokens[ctx.symbols[spec.symbol].token];
+        format(ctx.asm_text, "; goose-goose: ", token.text, "(");
+        for p in parameters {
+            let x = ctx.ir_values[first + p];
+            if p > 0 { format(ctx.asm_text, ", "); }
+            format(ctx.asm_text, type_name(x.bits, x.signed));
+        }
+        format(ctx.asm_text, ") -> ", type_name(ctx.ir_values[last].bits, ctx.ir_values[last].signed), ", line ", token.line, ", specialization ", id, "\n");
+        format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
     }
-    format(ctx.asm_text, ") -> ", type_name(ctx.ir_values[last].bits, ctx.ir_values[last].signed), ", line ", token.line, ", specialization ", id, "\n");
-    format(ctx.asm_text, "section .text\nglobal ", name, "\n", name, ":\n");
     hints(first, last, parameters);
     // Each argument where it arrives, nothing known above its bits; one in
     // rcx moves where a shift needs cl.
@@ -617,6 +652,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
             x86("mov", str(x86_register(d, width), ", ", x86_register(RCX, width)));
             copied(d, RCX, width);
             ctx.ir_values[i].home = d;
+            now.asm_cl_value = i;
         }
         i++;
     }
@@ -654,9 +690,25 @@ fn assemble_program(directory: const u8[:]) {
         let first = ctx.ir_values.len;
         let returned = lower_function(id);
         if returned.past == 0 { continue; }
-        let optimized = optimize_function(first, the_value(returned));
+        let simplified = optimize_function(first, the_value(returned));
+        let simple_first = now.opt_first;
+        // The orders of operands and the operand that takes its value's
+        // register, each tried in a dry run that counts the instructions:
+        // the fewest wins, the first of those alike.
+        var best = -1; var fewest = 0;
+        for strategy in 4 {
+            let ret = scheduled(simple_first, simplified, strategy & 1 != 0);
+            now.asm_dry = true; now.asm_count = 0; now.asm_later_hint = strategy >= 2;
+            let fits = assemble_function(id, now.opt_first, ret);
+            now.asm_dry = false;
+            if fits && (best < 0 || now.asm_count < fewest) { best = strategy; fewest = now.asm_count; }
+        }
+        if best < 0 { continue; }
+        let ret = scheduled(simple_first, simplified, best & 1 != 0);
+        now.asm_later_hint = best >= 2;
         let start = ctx.asm_text.len;
-        if !assemble_function(id, now.opt_first, optimized) { continue; }
+        let fits = assemble_function(id, now.opt_first, ret);
+        if !fits { continue; }
         if !write_file(str(directory, separator, "gg_function_", id, ".asm"), ctx.asm_text[start..]) { write_stderr("cannot write assembly output\n"); exit(1); }
         ctx.specializations[id].assembly = true;
     }

@@ -125,6 +125,11 @@ struct Progress {
     asm_first: i64 = 0,
     asm_scratch: i64 = 0,
     asm_cl: bool = false,
+    asm_cl_value: i64 = -1,
+    asm_cl_mask: i64 = 0,
+    asm_dry: bool = false,
+    asm_count: i64 = 0,
+    asm_later_hint: bool = false,
     asm_failed: bool = false,
 }
 var now = Progress {};
