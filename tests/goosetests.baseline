@@ -54,13 +54,16 @@ match syntax/root_identifier.goose
 match typing/let_contents.goose
 match typing/nested_call_depth.goose
 
-# 6 programs whose C-and-assembly path matches, and their functions in assembly
+# 9 programs whose C-and-assembly path matches, and their functions in assembly
 asm codegen/local_name_suffixes.goose 3
 asm codegen/narrow_shift_sign.goose 2
 asm codegen/reftops_call_sync.goose 1
+asm optimizer/bce_slice_always_aborts.goose 1
 asm optimizer/reassoc_discarded_value.goose 4
+asm syntax/namespaces_lib.goose 1
 asm syntax/root_identifier.goose 3
-asm typing/nested_call_depth.goose 2
+asm typing/let_contents.goose 1
+asm typing/nested_call_depth.goose 3
 
 # 98 rejection tests goose-goose accepts
 accepts errors/extern_symbol_twice.goose
