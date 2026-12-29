@@ -3052,33 +3052,9 @@ fn flow_divides_by_constant() -> bool {
     }
     return false;
 }
-// B2.4: whether each loop of the function, as laid out, is a body of at
-// least LOOP_BIG values (its blocks from its header on, while they are as
-// deep in loops) in which no load or store has an index that is not
-// constant: the loops the eligibility rule lets into assembly.
-const LOOP_BIG = 64;
-fn flow_loops_kept() -> bool {
-    var k = now.flow_order;
-    while k < ctx.flow_order.len {
-        let h = ctx.flow_order[k];
-        if !ctx.ir_blocks[h].header { k++; continue; }
-        let d = ctx.ir_blocks[h].depth;
-        var size = 0;
-        var j = k;
-        while j < ctx.flow_order.len && ctx.ir_blocks[ctx.flow_order[j]].depth >= d {
-            let blk = ctx.ir_blocks[ctx.flow_order[j]];
-            size += blk.slast - blk.sfirst;
-            var i = blk.sfirst;
-            while i <= blk.slast {
-                let x = ctx.ir_values[i];
-                if (x.op == IR_MLOAD || x.op == IR_MSTORE) && x.b.past > 0 { return false; }
-                i++;
-            }
-            j++;
-        }
-        if size < LOOP_BIG { return false; }
-        k++;
-    }
+// B2.4: whether no loop is left in the function's code, after unrolling.
+fn flow_loop_free() -> bool {
+    for k in now.flow_order..ctx.flow_order.len { if ctx.ir_blocks[ctx.flow_order[k]].header { return false; } }
     return true;
 }
 // Whether every call of function id's code is one its C keeps a call: to
@@ -3247,49 +3223,51 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // booleans in byte registers (setl cl; setl al; and al, cl), which this
     // backend does not write, and its zeroing costs it two instructions to
     // their five, 17% on the i7-8700 (README).
-    if now.flow_setcc >= 2 && !now.flow_all { flow_why("eligibility: two setcc"); now.flow_mode = false; return false; }
+    if now.flow_setcc >= 2 && !now.flow_all { flow_why_rule("eligibility: two setcc"); now.flow_mode = false; return false; }
     // The first part: a function with a loop left after unrolling stays in
     // C (the C compilers close, vectorize or unroll most loops, and win:
-    // README), unless each loop's body is at least LOOP_BIG values and
-    // indexes no memory with a value the loop changes (B2.4: ChaCha20's
-    // rounds, eight quarter rounds inlined over the state in variables,
-    // which neither compiler vectorizes or unrolls).
-    if !now.flow_all && !flow_loops_kept() { flow_why("eligibility: a loop"); now.flow_mode = false; return false; }
+    // README). B2.4 timed the loops it takes beyond those (--all), and they
+    // lose too: ChaCha20's rounds, which neither compiler vectorizes or
+    // unrolls, 4% slower than clang's code (3% faster than GCC's), the whole
+    // program 2% to 3.5% slower than clang's; tests/b5/crowded's roomy,
+    // eleven words in registers, 7% and 12% slower than clang's and GCC's;
+    // its crowd 16% and blake_rounds 4% to 6% slower than clang's (README).
+    if !now.flow_all && !flow_loop_free() { flow_why_rule("eligibility: a loop"); now.flow_mode = false; return false; }
     // And the third: a function whose code keeps a conditional branch, the
     // ifs that are not selects, stays in C. Its branches meet the C
     // compilers' layout and their choice of a branch or a cmov, which the
     // backend's do not match yet: three of tests/b2's five such functions
     // timed slower than clang's or GCC's code (README).
-    if now.flow_branches > 0 && !now.flow_all { flow_why("eligibility: a conditional branch"); now.flow_mode = false; return false; }
+    if now.flow_branches > 0 && !now.flow_all { flow_why_rule("eligibility: a conditional branch"); now.flow_mode = false; return false; }
     // And the fourth: a function whose code has three or more cmov stays in
     // C. A long chain of selects pays every arm and every cmov on each call,
     // where the C compilers keep some of the tests as branches, which the
     // gate's inputs let the processor predict: five of tests/b2's seven such
     // functions timed slower than clang's or GCC's code, and none of the
     // 202 with one cmov or none (README).
-    if now.flow_cmovs >= 3 && !now.flow_all { flow_why("eligibility: three cmov"); now.flow_mode = false; return false; }
+    if now.flow_cmovs >= 3 && !now.flow_all { flow_why_rule("eligibility: three cmov"); now.flow_mode = false; return false; }
     // And B2.2's: a function that calls a goose function its C version would
     // inline, or the runtime (a signed / or %), stays in C: the C compilers
     // inline a static callee that is small or called once, and a call from
     // assembly cannot be inlined. A call to a function that can call this
     // one back (recursion) is a call in the C too. (README.)
     let kept = flow_calls_kept(id);
-    if !now.flow_all && !kept { flow_why("eligibility: a call the C inlines"); now.flow_mode = false; return false; }
+    if !now.flow_all && !kept { flow_why_rule("eligibility: a call the C inlines"); now.flow_mode = false; return false; }
     // And a division by a constant other than a power of two stays in C: the
     // C compilers multiply by its reciprocal, a few cycles, where div takes
     // some 26; and so does one of 8 or 16 bits, which clang divides with
     // div of 8 or 16 bits, some 3 cycles sooner than div of 32 (and which no
     // X86WP rule steps yet). (README.)
-    if !now.flow_all && flow_divides_by_constant() { flow_why("eligibility: a division by a constant or of 8 or 16 bits"); now.flow_mode = false; return false; }
+    if !now.flow_all && flow_divides_by_constant() { flow_why_rule("eligibility: a division by a constant or of 8 or 16 bits"); now.flow_mode = false; return false; }
     // And a function some of whose variables live in stack slots: the C
     // compilers' allocators spill better, or not at all (README).
-    if !now.flow_all && now.flow_slots > 0 { flow_why("eligibility: stack slots"); now.flow_mode = false; return false; }
+    if !now.flow_all && now.flow_slots > 0 { flow_why_rule("eligibility: stack slots"); now.flow_mode = false; return false; }
     // And one that reads a declared argument from the stack (a seventh or
     // later): the C compilers read it within the instruction that uses it
     // (an add, a cmp of memory), which the backend's forms do not, and
     // calls' seven, nine and ten timed 5% to 12% slower than their C
     // (README).
-    if !now.flow_all && now.flow_stack_args { flow_why("eligibility: an argument on the stack"); now.flow_mode = false; return false; }
+    if !now.flow_all && now.flow_stack_args { flow_why_rule("eligibility: an argument on the stack"); now.flow_mode = false; return false; }
     now.flow_pushed = callee_saved(now.flow_used);
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.

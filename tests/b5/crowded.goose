@@ -6,8 +6,12 @@
 // state of sixteen words (kept in variables), its G inlined, the message
 // words read at constant indices; crowd: seventeen words through an ARX
 // round, the count of turns a u8 argument that may be 0; crowd_call: a call
-// in the loop; flat: as many words and no loop. main prints a checksum.
-// asm: rotr g blake_rounds crowd spin crowd_call flat mix
+// in the loop; flat: as many words and no loop; and roomy, whose eleven
+// words and count fit the registers. The eligibility rule keeps them in C
+// without --all (a loop: roomy timed 7% and 12% slower than clang's and
+// GCC's code, crowd 16% and blake_rounds 4% to 6% slower than clang's;
+// flat, stack slots). main prints a checksum.
+// asm: rotr g blake_rounds roomy crowd spin crowd_call flat mix
 
 fn rotr(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32 - n)); }
 fn g(v: u32[16]&, a: i64, b: i64, c: i64, d: i64, x: u32, y: u32) {
@@ -28,6 +32,19 @@ fn blake_rounds(h: u32[8]&, m: u32[16]&, rounds: u8) -> u32 {
     var x: u32 = 0;
     for i in 0..16 { x = (x ^ v[i]) * 3; }
     return x;
+}
+// Eleven words and a count: they fit the registers.
+fn roomy(s: u32[11]&, n: u8) -> u32 {
+    var a0 = s[0]; var a1 = s[1]; var a2 = s[2]; var a3 = s[3]; var a4 = s[4]; var a5 = s[5];
+    var a6 = s[6]; var a7 = s[7]; var a8 = s[8]; var a9 = s[9]; var a10 = s[10];
+    for i in 0..n {
+        a0 += a4; a8 = rotr(a8 ^ a0, 16); a1 += a8; a4 = rotr(a4 ^ a1, 20);
+        a2 += a5; a9 = rotr(a9 ^ a2, 24); a3 += a9; a5 = rotr(a5 ^ a3, 25);
+        a6 += a7; a10 = rotr(a10 ^ a6, 16); a0 += a10; a7 = rotr(a7 ^ a0, 20);
+        a1 += a5; a9 = rotr(a9 ^ a1, 24); a2 += a9; a5 = rotr(a5 ^ a2, 25);
+        a3 += a4; a8 = rotr(a8 ^ a3, 16); a6 += a8; a4 = rotr(a4 ^ a6, 20);
+    }
+    return a0 ^ a1 ^ a2 ^ a3 ^ (a4 + a5 + a6) ^ (a7 - a8) ^ (a9 * 3) ^ a10;
 }
 fn crowd(s: u32[17]&, n: u8) -> u32 {
     var a0 = s[0]; var a1 = s[1]; var a2 = s[2]; var a3 = s[3]; var a4 = s[4]; var a5 = s[5];
@@ -68,15 +85,16 @@ fn mix(h: u64, v: u64) -> u64 { return (h ^ v) * 0x100000001b3; }
 fn main() {
     var hs: u32[8] = [0; 8];
     var m: u32[16] = [0; 16];
+    var s11: u32[11] = [0; 11];
     var s17: u32[17] = [0; 17];
     var s20: u32[20] = [0; 20];
     var seed: u64 = 0xbb67ae8584caa73b;
     var h: u64 = 0;
     for n in 0..2000 {
         seed = seed * 6364136223846793005 + 1442695040888963407;
-        hs[n & 7] = (seed >> 17) as! u32; m[n & 15] = (seed >> 29) as! u32; s17[n % 17] = (seed >> 11) as! u32; s20[n % 20] = (seed >> 23) as! u32;
+        hs[n & 7] = (seed >> 17) as! u32; m[n & 15] = (seed >> 29) as! u32; s17[n % 17] = (seed >> 11) as! u32; s11[n % 11] = (seed >> 3) as! u32; s20[n % 20] = (seed >> 23) as! u32;
         let k = (seed >> 50) as! u8;
-        h = mix(h, blake_rounds(hs, m, k)); h = mix(h, crowd(s17, k & 31)); h = mix(h, crowd_call(hs, k)); h = mix(h, flat(s20));
+        h = mix(h, blake_rounds(hs, m, k)); h = mix(h, roomy(s11, k & 31)); h = mix(h, crowd(s17, k & 31)); h = mix(h, crowd_call(hs, k)); h = mix(h, flat(s20));
     }
     print("crowded ", h);
 }

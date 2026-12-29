@@ -4,8 +4,13 @@
 // in C and call them, eight calls a quarter round. main checks block 1
 // against the RFC's vector and prints a checksum of the keystream. Since
 // B2.3 the quarter round over the u32[16] state compiles too (--all: its
-// calls, which the C inlines, keep it in C otherwise); the block function's
-// local copy of the state and its calls with a reference do not yet.
+// calls, which the C inlines, keep it in C otherwise), and since B2.4 the
+// block function: its local copy of the state in sixteen variables, the
+// quarter rounds and their steps inlined, the ten double rounds a loop
+// counted down, rbp a register and two words and the count in stack slots.
+// The eligibility rule keeps it in C without --all (a loop: 4% slower than
+// clang's code, 3% faster than GCC's), and with it the steps the C inlines
+// into it.
 // asm: qr_step qr_b12 qr_d8 qr_b7 add32 quarter_round chacha_block
 
 fn qr_step(a: u32, b: u32, d: u32) -> u32 { let s = a + b; let t = d ^ s; return (t << 16) | (t >> 16); }

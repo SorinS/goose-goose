@@ -206,6 +206,10 @@ fn flow_fail_why(reason: const u8[:]) {
     now.flow_failed = true;
 }
 fn flow_why(reason: const u8[:]) { if now.flow_why.len == 0 { now.flow_why = reason; } }
+// An eligibility rule's reason, which comes after the blocks fit: it is the
+// one that kept the function in C, whatever an earlier try that did not fit
+// recorded.
+fn flow_why_rule(reason: const u8[:]) { now.flow_why = reason; }
 fn flow_constant(bits: i64, signed: bool, c: u64) -> ValueId { return ir_value(IrValue { op: IR_CONST, bits: bits, signed: signed, constant: wrapped(c, bits, signed) }); }
 // A boolean as the constant a register holds: 1 or 0.
 fn bit_of(c: bool) -> u64 { if c { return 1; } return 0; }
@@ -1868,7 +1872,7 @@ fn flow_function(id: SpecId) -> bool {
     let body = ctx.nodes[the_node(spec.body)];
     if body.tag != N_BLOCK { return false; }
     // The eligibility rule's first part, since B2.4 after the lowering (a
-    // loop of few trips is unrolled): x86.goose's flow_loops_kept.
+    // loop of few trips is unrolled): x86.goose's flow_loop_free.
     let entry = flow_new_block();
     flow_start(entry);
     // A struct argument's fields, each a variable, taken from its
