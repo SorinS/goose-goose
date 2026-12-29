@@ -704,6 +704,7 @@ fn generate_c() {
     for spec, i in ctx.specializations {
         let symbol = ctx.symbols[spec.symbol]; if symbol.ns.past == 0 && symbol.scope == 0 && ctx.tokens[symbol.token].text == "main" { main_id = i; }
     }
+    if main_id < 0 { write_stderr("error: no root-file main function\n"); exit(1); }
     emit(str("  ", function_symbol(main_id as SpecId), "(frame.base + ", now.c_slots, ");\n  return 0;\n}\n"));
     ctx.c_final.append("static int gg_program(int argc, char **argv) {\n");
     ctx.c_final.append(ctx.c_declarations[declaration_start..]); ctx.c_final.append(ctx.c_output[body_start..]);

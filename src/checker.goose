@@ -926,8 +926,15 @@ fn check_program() {
     for n in ctx.global_order { check_binding(n, global_scope()); }
     var main_symbol = MaybeSymbol {};
     for s, i in ctx.symbols { if s.scope == 0 && s.kind == 3 && s.ns.past == 0 && ctx.tokens[s.token].text == "main" { main_symbol = some_symbol(i as SymbolId); } }
-    if main_symbol.past == 0 { write_stderr("error: no root-file main function\n"); exit(1); }
-    check_function(the_symbol(main_symbol), MaybeNode {}, global_scope());
+    // A module without main checks as goose check checks it; only a
+    // program's C needs main (generate_c). A root file that declares a main
+    // in a namespace and none global is a program without its entry.
+    if main_symbol.past > 0 { check_function(the_symbol(main_symbol), MaybeNode {}, global_scope()); }
+    else {
+        for n in ctx.declarations {
+            if ctx.nodes[n].tag == N_FUNCTION && ctx.tokens[ctx.nodes[n].token].file == 0 && ctx.tokens[ctx.nodes[n].token].text == "main" { error_at(ctx.nodes[n].token, "program needs exactly one global fn main()"); }
+        }
+    }
     // Fully annotated, non-generic top-level bodies are checked even unused.
     // Generic and nested declarations remain demand-driven.
     let original_symbols = ctx.symbols.len;
@@ -936,6 +943,7 @@ fn check_program() {
         if s.scope != 0 || (s.kind != 1 && s.kind != 3) { continue; }
         let n = the_node(s.decl); let d = ctx.nodes[n];
         if d.tag == N_ALIAS { resolve_type(the_node(d.a), global_scope()); }
+        if d.tag == N_ENUM { error_at(d.token, "not implemented yet: enum type checking"); }
         if d.tag == N_STRUCT && ctx.nodes[the_node(d.a)].first.past == 0 { struct_type(n, global_scope()); }
         if s.kind == 3 && d.first.past == 0 && d.flags & 2 == 0 {
             var typed = true;
