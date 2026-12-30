@@ -143,6 +143,9 @@ struct IrBlock {
     sfirst: i64 = -1,
     slast: i64 = -1,
     depth: i64 = 0,
+    // B2.5: a loop's header that counts its trips over an integer range
+    // (up to its bound, or down to 0).
+    counted: bool = false,
 }
 // A set of the function's variables, variable now.flow_vars + k at bit k %
 // 64 of word k / 64: since B2.4 an inlined callee's parameters and locals
@@ -1654,7 +1657,7 @@ recursive fn flow_for(n: NodeId) {
         let count = flow_hidden(64, false);
         flow_write(count, ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(ir_convert_to(h0, 64, signed)), b: some_value(ir_convert_to(l0, 64, signed)) }));
         let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
-        ctx.ir_blocks[body].header = true;
+        ctx.ir_blocks[body].header = true; ctx.ir_blocks[body].counted = true;
         ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
         let runs = flow_compare(IR_LT, l0, h0);
         if ctx.ir_values[runs].op == IR_CONST { flow_jump(if ctx.ir_values[runs].constant != 0 { body } else { exit }); }
@@ -1722,7 +1725,7 @@ recursive fn flow_for(n: NodeId) {
     let hmark = ctx.flow_hoists.len;
         flow_hoist(n, x.c, MaybeNode {});
     let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
-    ctx.ir_blocks[body].header = true;
+    ctx.ir_blocks[body].header = true; ctx.ir_blocks[body].counted = true;
     ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
     flow_range_test(index, bound_variable, bound_is_constant, bound_constant, body, exit);
     let cmark = ctx.flow_controls.len;
@@ -2265,6 +2268,14 @@ fn flow_color(cl: bool) -> bool {
             var j = 0;
             while j < count {
                 let w = now.flow_vars + j;
+                // A register argument whose variable lives in a slot is read
+                // from its register in the entry block all the same (x86's
+                // slot_held).
+                let wx = ctx.ir_vars[w];
+                if j != k && wx.register < 0 && wx.parameter >= 0 && wx.parameter < 6 && wx.stack_param < 0 && b == now.flow_blocks {
+                    let vw = def_at[row + k] >= 0 && read_at[row + j] > def_at[row + k] && copy_of[row + k] != j;
+                    if vw { soft |= 1 << argument_register(wx.parameter); }
+                }
                 if j != k && ctx.ir_vars[w].register >= 0 {
                     let both = (vin && live_into(b, w)) || (vout && live_out_of(b, w));
                     if both { taken |= 1 << ctx.ir_vars[w].register; }

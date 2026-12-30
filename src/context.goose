@@ -279,6 +279,10 @@ struct Progress {
     // `--line-prefix=OLD=NEW`: OLD at the start of a %line's file made NEW.
     asm_line_old: const u8[:] = "",
     asm_line_new: const u8[:] = "",
+    // B2.5: the conditional jumps of counted loops' own tests, and whether
+    // the one being written is one.
+    flow_loop_tests: i64 = 0,
+    asm_loop_test: bool = false,
     // Development switches (--x=N), off by default.
     asm_x: i64 = 0,
 }

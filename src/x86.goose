@@ -93,7 +93,9 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
         }
     }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
-    if mnemonic[0] == 'j' && mnemonic != "jmp" { now.flow_branches++; }
+    // A counted loop's own test (its guard before it, its test at the
+    // bottom) is the loop's, which flow_loops_why judges (B2.5).
+    if mnemonic[0] == 'j' && mnemonic != "jmp" { if now.asm_loop_test { now.flow_loop_tests++; } else { now.flow_branches++; } }
     if mnemonic.len > 4 && mnemonic[..4] == "cmov" { now.flow_cmovs++; }
     // A product of two registers (B2.3's eligibility rule counts them).
     if mnemonic == "imul" && imul_registers(operands) { now.asm_products++; }
@@ -2554,6 +2556,23 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; now.flags_arith = -1;
     while ctx.slot_held.len < 16 { ctx.slot_held.push(-1); }
     for r in 16 { ctx.slot_held[r] = -1; }
+    // B2.5: at the entry, a register argument whose variable lives in a slot
+    // (entry_moves stored it there) is still in its register, unless the
+    // entry's moves gave that register to another parameter: read from it,
+    // not from the slot just stored (ChaCha20's block loaded its sixteen
+    // words through the state pointer reloaded from its slot, a store
+    // forwarded to a load before any of them could start).
+    if entry {
+        var moved = 0;
+        for v in now.flow_vars..ctx.ir_vars.len {
+            let x = ctx.ir_vars[v];
+            if x.parameter >= 0 && x.register >= 0 && (x.stack_param >= 0 || x.parameter >= 6 || argument_register(x.parameter) != x.register) { moved |= 1 << x.register; }
+        }
+        for v in now.flow_vars..ctx.ir_vars.len {
+            let x = ctx.ir_vars[v];
+            if x.parameter >= 0 && x.parameter < 6 && x.register < 0 && x.slot >= 0 && moved & (1 << argument_register(x.parameter)) == 0 { ctx.slot_held[argument_register(x.parameter)] = v; }
+        }
+    }
     now.asm_hoist_register = -1; now.asm_hoist_until = -1;
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     var i = first;
@@ -2902,9 +2921,11 @@ fn block_exit(b: i64, first: i64, last: i64) {
     }
     block_seen(first, last);
     let next = flow_next(b);
-    if next == blk.other { x86(save_text(str("j", cc)), block_label(blk.target)); ctx.ir_blocks[blk.target].labeled = true; now.flow_falls = true; return; }
-    if next == blk.target { x86(save_text(str("j", inverse_code(cc))), block_label(blk.other)); ctx.ir_blocks[blk.other].labeled = true; now.flow_falls = true; return; }
+    now.asm_loop_test = (blk.target >= 0 && ctx.ir_blocks[blk.target].counted) || (blk.other >= 0 && ctx.ir_blocks[blk.other].counted);
+    if next == blk.other { x86(save_text(str("j", cc)), block_label(blk.target)); now.asm_loop_test = false; ctx.ir_blocks[blk.target].labeled = true; now.flow_falls = true; return; }
+    if next == blk.target { x86(save_text(str("j", inverse_code(cc))), block_label(blk.other)); now.asm_loop_test = false; ctx.ir_blocks[blk.other].labeled = true; now.flow_falls = true; return; }
     x86(save_text(str("j", cc)), block_label(blk.target));
+    now.asm_loop_test = false;
     ctx.ir_blocks[blk.target].labeled = true;
     emit_jump(b, blk.other);
 }
@@ -3014,6 +3035,14 @@ fn flow_choose(entry: i64) -> bool {
     var state = uop_save();
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
+        // B2.5: a variant that does not fit sets now.flow_pressure (free_
+        // register), which asks flow_assemble_tries to lower the function
+        // again with fewer registers for variables; only where no variant of
+        // the block fits (with the source's order competing, some always
+        // fails: tests/b4/chacha_state's double_round, which the stack-slot
+        // rule then kept in C, went through every retry and the compiler's
+        // 2 GB of data stack).
+        let pressure = now.flow_pressure;
         var best = -1; var fewest = 0; var least_inplace = 0; var best_cached = false; var least_ways = 0;
         var best_state = state;
         let extra = if cl_orders(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast) { 96 } else { 0 };
@@ -3050,6 +3079,7 @@ fn flow_choose(entry: i64) -> bool {
         }
         }
         if best < 0 { return false; }
+        now.flow_pressure = pressure;
         ctx.ir_blocks[b].strategy = best;
         state = best_state;
     }
@@ -3121,6 +3151,95 @@ fn flow_divides_by_constant() -> bool {
 fn flow_loop_free() -> bool {
     for k in now.flow_order..ctx.flow_order.len { if ctx.ir_blocks[ctx.flow_order[k]].header { return false; } }
     return true;
+}
+// B2.5: why the function's loops stay in C, or "" where they are those the
+// gate shows at least as fast as the C compilers' code: loops over an
+// integer range, none inside another, whose turns read and write no memory
+// and no stack slot, branch only to go round again, call nothing, and carry
+// a value through a recurrence the C compilers can neither close, sum in
+// vectors nor strength-reduce: some variable they change other than by a
+// constant whose new value is not its old one combined by + - ^ | & * with
+// terms the loop does not carry (fnv's and mix's main, an ARX round,
+// ChaCha20's rounds once in registers). Sums of the counter (closed forms),
+// reductions (vectorized), loops over memory (vectorized or unrolled),
+// loops whose exit depends on the data and crowded loops stay in C, as
+// B2.1 to B2.4 timed them.
+fn flow_loops_why() -> const u8[:] {
+    if now.flow_slots > 0 { return "eligibility: a loop with stack slots"; }
+    var recurrence = false;
+    var tests = 0;
+    for k in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[k];
+        let blk = ctx.ir_blocks[b];
+        if blk.header && !blk.counted { return "eligibility: a loop not over an integer range"; }
+        if blk.header && blk.depth > 1 { return "eligibility: a loop inside another"; }
+        if blk.depth == 0 { continue; }
+        let t = ctx.ir_values[blk.slast];
+        if t.op == IR_BRANCH { tests++; }
+        if t.op == IR_CALL { return "eligibility: a call in a loop"; }
+        var i = blk.sfirst;
+        while i < blk.slast {
+            let x = ctx.ir_values[i];
+            if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_FRAME || x.op == IR_LOAD || x.op == IR_UDIV || x.op == IR_UMOD { return "eligibility: a loop over memory or dividing"; }
+            if x.op == IR_KEEP && loop_recurrence(x) { recurrence = true; }
+            i++;
+        }
+    }
+    if tests > 1 { return "eligibility: a loop that branches but to go round again"; }
+    if !recurrence { return "eligibility: a loop of sums or reductions the C compilers close or vectorize"; }
+    return "";
+}
+// Whether a variable kept by `keep` in a loop's block changes by a
+// recurrence: not as a reduction (reduction_of).
+fn loop_recurrence(keep: IrValue) -> bool { return !reduction_of(the_value(keep.a), keep.index, 0); }
+// Whether value v is variable `index`'s value at its block's start combined
+// by + - ^ | & * with terms of no variable the loop carries, or chosen by
+// a select of such between such (a counter, a sum, a count of the turns a
+// test holds: what the C compilers close or vectorize).
+recursive fn reduction_of(v: ValueId, index: i64, depth: i64) -> bool { return reduction_by(v, index, depth, -1); }
+// The same, every operation of the chain of one kind (+ and - alike), `op`
+// once the first sets it (-1 before): (x ^ b) * k is no reduction.
+recursive fn reduction_by(v: ValueId, index: i64, depth: i64, op: i64) -> bool {
+    let y = ctx.ir_values[v];
+    if depth > 16 { return false; }
+    if y.op == IR_GET { return y.index == index; }
+    if y.op == IR_SELECT && y.a.past > 0 && y.b.past > 0 && y.c.past > 0 {
+        return !reads_carried(the_value(y.c), 0) && reduction_by(the_value(y.a), index, depth + 1, op) && reduction_by(the_value(y.b), index, depth + 1, op);
+    }
+    let reducing = y.op == IR_ADD || y.op == IR_SUB || y.op == IR_XOR || y.op == IR_OR || y.op == IR_AND || y.op == IR_MUL;
+    if !reducing || y.a.past == 0 || y.b.past == 0 { return false; }
+    let kind = if y.op == IR_SUB { IR_ADD } else { y.op };
+    if op >= 0 && kind != op { return false; }
+    if reduction_by(the_value(y.a), index, depth + 1, kind) && !reads_carried(the_value(y.b), 0) { return true; }
+    return y.op != IR_SUB && reduction_by(the_value(y.b), index, depth + 1, kind) && !reads_carried(the_value(y.a), 0);
+}
+// Whether value v reads a variable at its block's start that some block of
+// the loop changes (but a counter's).
+recursive fn reads_carried(v: ValueId, depth: i64) -> bool {
+    let x = ctx.ir_values[v];
+    if depth > 24 { return true; }
+    if x.op == IR_GET {
+        // A variable no block of a loop keeps is the loop's constant.
+        for k in now.flow_order..ctx.flow_order.len {
+            let blk = ctx.ir_blocks[ctx.flow_order[k]];
+            if blk.depth == 0 { continue; }
+            var i = blk.sfirst;
+            while i < blk.slast {
+                let y = ctx.ir_values[i];
+                if y.op == IR_KEEP && y.index == x.index {
+                    let z = ctx.ir_values[the_value(y.a)];
+                    let counter = (z.op == IR_ADD || z.op == IR_SUB) && z.a.past > 0 && z.b.past > 0 && ctx.ir_values[the_value(z.a)].op == IR_GET && ctx.ir_values[the_value(z.a)].index == x.index && ctx.ir_values[the_value(z.b)].op == IR_CONST;
+                    // A block keeps a variable it leaves as it came, too.
+                    let unchanged = z.op == IR_GET && z.index == x.index;
+                    if !counter && !unchanged { return true; }
+                }
+                i++;
+            }
+        }
+        return false;
+    }
+    for o in [x.a, x.b, x.c] { if o.past > 0 && reads_carried(the_value(o), depth + 1) { return true; } }
+    return false;
 }
 // Whether every call of function id's code is one its C keeps a call: to
 // a function that can call id back. A runtime helper (signed / and %) the
@@ -3280,7 +3399,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
-    now.flow_setcc = 0; now.flow_branches = 0; now.flow_cmovs = 0; now.flow_panics = 0; now.flow_panic_kinds = 0;
+    now.flow_setcc = 0; now.flow_branches = 0; now.flow_loop_tests = 0; now.flow_cmovs = 0; now.flow_panics = 0; now.flow_panic_kinds = 0;
     let measured = flow_dry_run(entry);
     if !measured { now.flow_mode = false; return false; }
     let panics = now.flow_panics;
@@ -3299,7 +3418,12 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // program 2% to 3.5% slower than clang's; tests/b5/crowded's roomy,
     // eleven words in registers, 7% and 12% slower than clang's and GCC's;
     // its crowd 16% and blake_rounds 4% to 6% slower than clang's (README).
-    if !now.flow_all && !flow_loop_free() { flow_why_rule("eligibility: a loop"); now.flow_mode = false; return false; }
+    // B2.5: but the loops flow_loops_why lets through, which the gate times
+    // at least as fast as the C compilers' code (README).
+    if !now.flow_all && !flow_loop_free() {
+        let why = flow_loops_why();
+        if why.len > 0 { flow_why_rule(why); now.flow_mode = false; return false; }
+    }
     // And the third: a function whose code keeps a conditional branch, the
     // ifs that are not selects, stays in C. Its branches meet the C
     // compilers' layout and their choice of a branch or a cmov, which the
