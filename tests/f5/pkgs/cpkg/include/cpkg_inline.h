@@ -2,7 +2,9 @@
    "Using Goose types in a C header"): gs_u64, the struct cpkg_Pair_g4
    (cpkg::Pair, fields lo_g and hi_g), the slices sl_cpkg_Pair_g4 and
    sl_u32, the array a4_u32 (elements e), the limited array l8_u8 (len,
-   then e). Included after the types, before the extern prototypes, its
+   then e), and r_f32, which only an extern no call reaches names (its
+   types are in the C all the same, spec 7.10). Included after the
+   types, before the extern prototypes, its
    functions static in the program's C. As goose-crypto's cpu.h: under
    TinyCC (goose run) it defines nothing, and src/cpkg.c compiles it once
    more with external functions for the JIT's library. */
@@ -59,7 +61,7 @@ CPKG_STATIC gs_i64 cpkg_short_len(l8_u8 *s) { return s->len * 10 + (s->len ? s->
 
 CPKG_STATIC gs_i32 cpkg_negate(gs_i16 x, gs_i32 y) { return -(gs_i32)x - y; }
 
-CPKG_STATIC gs_f32 cpkg_unused_scale(gs_f32 *v) { return *v * 2; }
+CPKG_STATIC gs_f32 cpkg_unused_scale(r_f32 v) { return *v * 2; }
 
 #endif
 #endif

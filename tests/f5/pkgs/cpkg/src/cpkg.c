@@ -15,6 +15,7 @@ typedef uint32_t gs_u32;
 typedef uint64_t gs_u64;
 typedef float gs_f32;
 typedef double gs_f64;
+typedef gs_f32 *r_f32;
 #pragma pack(push, 1)
 typedef struct { uint8_t *data; int64_t len; } sl_u8;
 typedef struct { gs_u32 *data; int64_t len; } sl_u32;

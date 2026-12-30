@@ -129,6 +129,8 @@ root struct Compiler {
     // typedefs and the types it has defined (boundary.goose).
     goose_names: (const u8[:])[>..<] = [],
     goose_types: u8[>..] = [],
+    // The types of the extern fns no call reaches (boundary.goose).
+    goose_unused: TypeId[>..<] = [],
 }
 var ctx = Compiler {};
 

@@ -306,11 +306,55 @@ fn has_c_headers() -> bool {
     for e in ctx.natives { if sidecar_base(e.key) == "c_headers" { return true; } }
     return false;
 }
+// Whether a type, as written, is one an extern's signature may name and
+// goose-goose resolves without a check of its own: a scalar, a reference or
+// a slice of such, a fixed or limited array of such of a literal size, or a
+// struct already resolved, fixed-size.
+recursive fn plain_type_syntax(n: NodeId, scope: ScopeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_TYPE {
+        let name = ctx.tokens[x.token].text;
+        if builtin_type(name).past > 0 { return name != "varint"; }
+        if x.first.past > 0 { return false; }
+        let found = lookup(n, scope, 1);
+        if found.past == 0 { return false; }
+        let decl = ctx.symbols[the_symbol(found)].decl;
+        if decl.past == 0 || ctx.nodes[the_node(decl)].tag != N_STRUCT { return false; }
+        for t in ctx.types { if t.kind == T_STRUCT && t.decl == decl && t.state == 2 && t.size_class == 0 { return true; } }
+        return false;
+    }
+    if (x.tag == N_TYPE_SLICE || x.tag == N_TYPE_REF) && x.a.past > 0 { return plain_type_syntax(the_node(x.a), scope); }
+    if x.tag == N_TYPE_ARRAY && x.a.past > 0 && x.b.past > 0 && ctx.nodes[the_node(x.b)].tag == N_INT && ((x.flags & 15) == 0 || (x.flags & 15) == 2) { return plain_type_syntax(the_node(x.a), scope); }
+    return false;
+}
+// The types of each extern fn no call reaches (spec 7.10: they are in the
+// C even where the function is unused, for a header that implements it),
+// where they are plain (plain_type_syntax), into ctx.goose_unused.
+fn unused_extern_types() {
+    for n in ctx.declarations {
+        let x = ctx.nodes[n];
+        if x.tag != N_FUNCTION || x.flags & 2 == 0 || x.a.past == 0 { continue; }
+        if runtime_extern(ctx.tokens[the_token(if x.foreign_name.past > 0 { x.foreign_name } else { some_token(x.token) })].text) { continue; }
+        var symbol = MaybeSymbol {};
+        for s, i in ctx.symbols { if s.kind == 3 && s.decl == some_node(n) { symbol = some_symbol(i as SymbolId); } }
+        if symbol.past == 0 || ctx.symbols[the_symbol(symbol)].first_spec > 0 { continue; }
+        let scope = ctx.symbols[the_symbol(symbol)].scope;
+        var plain = true;
+        var p = ctx.nodes[the_node(x.a)].first.past;
+        while p > 0 { let q = ctx.nodes[ctx.edges[p - 1].value]; if q.a.past == 0 || !plain_type_syntax(the_node(q.a), scope) { plain = false; } p = ctx.edges[p - 1].next.past; }
+        if x.b.past > 0 { let results = ctx.nodes[the_node(x.b)]; if child_count(the_node(x.b)) != 1 || !plain_type_syntax(ctx.edges[results.first.past - 1].value, scope) { plain = false; } }
+        if !plain { continue; }
+        p = ctx.nodes[the_node(x.a)].first.past;
+        while p > 0 { let t = resolve_type(the_node(ctx.nodes[ctx.edges[p - 1].value].a), scope); ctx.goose_unused.push(t); mark_boundary(t); p = ctx.edges[p - 1].next.past; }
+        if x.b.past > 0 { let t = resolve_type(ctx.edges[ctx.nodes[the_node(x.b)].first.past - 1].value, scope); ctx.goose_unused.push(t); mark_boundary(t); }
+    }
+}
 // Before the types are emitted: the boundary's structs and arrays, and
 // whether the program's C crosses it at all (a package's header, or an
 // extern fn neither the runtime nor the C library has).
 fn prepare_boundary() {
-    now.boundary = has_c_headers();
+    unused_extern_types();
+    now.boundary = has_c_headers() || ctx.goose_unused.len > 0;
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         if !boundary_extern(id) { continue; }
@@ -362,6 +406,7 @@ fn boundary_prelude() -> const u8[:] {
 // signatures name, u8's slice always (goose's EmitCoreTypes).
 fn boundary_typedefs() {
     goose_ctype(slice_type(byte_type(), false), true);
+    for t in ctx.goose_unused { goose_ctype(t, true); }
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         if !boundary_extern(id) { continue; }
