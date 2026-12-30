@@ -984,14 +984,27 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
     let rest = ctx.nodes[n].flags & CONSTRUCT_REST != 0;
     let ty = if ctx.nodes[n].flags & CONSTRUCT_TYPED != 0 { the_type(ctx.nodes[n].ty) } else { construct_type(n, scope) };
     var f = ctx.types[ty].first.past; var e = ctx.nodes[n].first.past;
+    let written_first = e;
+    // Named initializers are taken by name, in any order (spec 4.2); each
+    // added initializer's bits are its place in the source, 0 for a default.
+    let named = e > 0 && ctx.nodes[ctx.edges[e - 1].value].flags == 1;
     ctx.nodes[n].first = MaybeEdge {}; ctx.nodes[n].last = MaybeEdge {};
     var root = MaybeSymbol {};
     while f > 0 {
         let field = ctx.fielddefs[f - 1];
         var init = MaybeNode {};
-        if e > 0 {
+        var written_at: u64 = 0;
+        if named {
+            var w = written_first;
+            var k: u64 = 1;
+            while w > 0 {
+                let written = ctx.edges[w - 1].value;
+                if ctx.nodes[written].field.past == 0 && same_name(ctx.nodes[written].token, field.token) { init = ctx.nodes[written].a; ctx.nodes[written].field.past = f; written_at = k; break; }
+                k++; w = ctx.edges[w - 1].next.past;
+            }
+        } else if e > 0 {
             let written = ctx.edges[e - 1].value;
-            if ctx.nodes[written].flags == 0 || same_name(ctx.nodes[written].token, field.token) { init = ctx.nodes[written].a; ctx.nodes[written].field.past = f; e = ctx.edges[e - 1].next.past; }
+            init = ctx.nodes[written].a; ctx.nodes[written].field.past = f; e = ctx.edges[e - 1].next.past;
         }
         var init_scope = scope;
         var defaulted = false;
@@ -1006,7 +1019,7 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
                 init = some_node(default_value_node(field.ty, field.token));
             } else { error_at(ctx.nodes[n].token, str("missing field '", ctx.tokens[field.token].text, "'")); }
         }
-        let added = node(N_INIT, field.token); ctx.nodes[added].a = init; ctx.nodes[added].field.past = f; child(n, added);
+        let added = node(N_INIT, field.token); ctx.nodes[added].a = init; ctx.nodes[added].field.past = f; ctx.nodes[added].bits = written_at; child(n, added);
         let value = the_node(init);
         // A declared default may not lead to a construction that takes it
         // again (spec 3.2).
@@ -1024,8 +1037,114 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
         if contains_view(stored.ty) { root = innermost(root, content_root(stored)); }
         f = field.next.past;
     }
-    if e > 0 { error_at(ctx.nodes[ctx.edges[e - 1].value].token, "unknown or out-of-order field initializer"); }
+    if !named && e > 0 { error_at(ctx.nodes[ctx.edges[e - 1].value].token, "unknown or out-of-order field initializer"); }
+    if named {
+        var w = written_first;
+        while w > 0 {
+            let written = ctx.edges[w - 1].value;
+            if ctx.nodes[written].field.past == 0 {
+                let again = find_field(ty, ctx.nodes[written].token).past > 0;
+                error_at(ctx.nodes[written].token, str(if again { "duplicate initializer of field '" } else { "unknown field '" }, ctx.tokens[ctx.nodes[written].token].text, "'"));
+            }
+            w = ctx.edges[w - 1].next.past;
+        }
+        check_initializer_order(n, written_first, ty);
+    }
     return Value { ty: ty, held: root, fields: ctx.nodes[n].first };
+}
+// Named initializers written out of declaration order (spec 4.2), which are
+// evaluated in declaration order all the same: every initializer of a
+// reversed pair, and every default between them, is free of effects,
+// runtime checks and nonlocal exits (order_free). The initializers are n's,
+// in declaration order; written, the source's.
+fn check_initializer_order(n: NodeId, written: EdgeEnd, ty: TypeId) {
+    var worst = 0;
+    var k = ctx.nodes[n].first.past;
+    while k > 0 {
+        // Inside a reversed span: a source place before it, or at it, later
+        // than one at or after it.
+        var high: u64 = 0;
+        var low: u64 = 18446744073709551615;
+        var seen_self = false;
+        var j = ctx.nodes[n].first.past;
+        while j > 0 {
+            let place = ctx.nodes[ctx.edges[j - 1].value].bits;
+            if j == k { seen_self = true; }
+            if place > 0 {
+                if !seen_self || j == k { if place > high { high = place; } }
+                if seen_self { if place < low { low = place; } }
+            }
+            j = ctx.edges[j - 1].next.past;
+        }
+        if high > low {
+            let item = ctx.nodes[ctx.edges[k - 1].value];
+            let init = item.a;
+            if init.past > 0 {
+                var free = order_free(the_node(init));
+                // A destination whose construction checks the value: a
+                // limited array's capacity, a variable array's length range.
+                let ft = ctx.fielddefs[the_field(item.field)].ty;
+                if array_limit(ft) >= 0 && decay(value_of(the_node(init))).ty != ft { free = 1; }
+                if free > worst { worst = free; }
+            }
+        }
+        k = ctx.edges[k - 1].next.past;
+    }
+    if worst == 0 { return; }
+    // goose's words: the first field written after one declared later.
+    var later = MaybeNode {}; var earlier = MaybeNode {};
+    var w = written;
+    while w > 0 && later.past == 0 {
+        let item = ctx.edges[w - 1].value;
+        var v = written;
+        while v > 0 && v != w {
+            let before = ctx.edges[v - 1].value;
+            if field_position(ty, ctx.nodes[before].field) > field_position(ty, ctx.nodes[item].field) { later = some_node(item); earlier = some_node(before); break; }
+            v = ctx.edges[v - 1].next.past;
+        }
+        w = ctx.edges[w - 1].next.past;
+    }
+    if worst == 2 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: initializers out of declaration order around a call, which goose may prove free of effects"); }
+    var supplied: u8[>..] = [];
+    var a = ctx.nodes[n].first.past;
+    while a > 0 {
+        let item = ctx.nodes[ctx.edges[a - 1].value];
+        if item.bits > 0 { if supplied.len > 0 { supplied.append(", "); } supplied.append(ctx.tokens[ctx.fielddefs[the_field(item.field)].token].text); }
+        a = ctx.edges[a - 1].next.past;
+    }
+    let first = if later.past > 0 { ctx.tokens[ctx.nodes[the_node(later)].token].text } else { "" };
+    let second = if earlier.past > 0 { ctx.tokens[ctx.nodes[the_node(earlier)].token].text } else { "" };
+    error_at(ctx.nodes[n].token, str("field initializers must follow declaration order: ", first, " comes before ", second, "; reordering may cross a side effect, runtime check, or nonlocal exit; supplied fields in declaration order: ", supplied, "; fields are evaluated and constructed front-to-back"));
+}
+fn field_position(ty: TypeId, field: MaybeField) -> i64 {
+    var k = 0;
+    var f = ctx.types[ty].first.past;
+    while f > 0 { if f == field.past { return k; } k++; f = ctx.fielddefs[f - 1].next.past; }
+    return -1;
+}
+// Whether an initializer is free of effects, runtime checks and nonlocal
+// exits, so that it may be evaluated before what is written before it
+// (spec 4.2): 0 where it is (literals, constants, reads, the operations
+// that cannot fail; goose's arithmetic is checked, even of constants, and
+// so are `-` and conversions), 1 where it may not be, 2 where it calls a function,
+// whose checked body goose may prove free of them, which this checker does
+// not do yet.
+recursive fn order_free(n: NodeId) -> i64 {
+    let x = ctx.nodes[n];
+    if x.tag == N_INT || x.tag == N_FLOAT || x.tag == N_STRING || x.tag == N_BOOL || x.tag == N_NULL || x.tag == N_NAME { return 0; }
+    let op = ctx.tokens[x.token].text;
+    if x.tag == N_MEMBER && x.a.past > 0 { return order_free(the_node(x.a)); }
+    if x.tag == N_UNARY && x.a.past > 0 && (op == "(" || op == "&" || op == "!" || op == "~") { return order_free(the_node(x.a)); }
+    if x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 && (op == "&" || op == "|" || op == "^" || op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||") {
+        let a = order_free(the_node(x.a)); let b = order_free(the_node(x.b));
+        return if a > b { a } else { b };
+    }
+    if x.tag == N_CALL && x.builtin == 0 && x.callee.past > 0 {
+        var e = x.first.past;
+        while e > 0 { if order_free(ctx.edges[e - 1].value) == 1 { return 1; } e = ctx.edges[e - 1].next.past; }
+        return 2;
+    }
+    return 1;
 }
 recursive fn check_block(n: NodeId, parent: ScopeId, expected: MaybeType) -> Value {
     let scope = scope_new(some_scope(parent), now.checking_function);
