@@ -73,9 +73,43 @@ fn index_type_syntax(base: NodeId) -> NodeId {
     let n = node(N_TYPE_INDEX, here());
     ctx.nodes[n].flags = if at("in") { INT_INDEX } else { INT_BOUND };
     now.cursor++;
+    // `u32 in? a`, an index that may be none (spec 3.11).
+    if ctx.nodes[n].flags == INT_INDEX && take("?") { ctx.nodes[n].flags |= INDEX_OPTIONAL; }
     ctx.nodes[n].a = some_node(base); ctx.nodes[n].b = some_node(name_node(N_NAME));
     if take(".") { ctx.nodes[n].c = some_node(node(N_NAME, identifier())); }
     return n;
+}
+// A for binder's type, which `in` ends: `for i: u8 in 0..256` names no
+// index type.
+recursive fn binder_type() -> NodeId {
+    let spelling = ctx.tokens[here()].text;
+    if (spelling == "u8" || spelling == "u16" || spelling == "u32" || spelling == "u64") && ahead("in") { return name_node(N_TYPE); }
+    return parse_type();
+}
+// A `const for` or `const if` fragment of a match's arms or a struct
+// literal's initializers (spec 6.5), which goose-goose does not compile
+// yet: its header up to its braces, and those, skipped; an else's too. Its
+// node, of the fragment's tag, says where it was.
+fn skip_fragment() -> NodeId {
+    let t = here();
+    now.cursor++;
+    let n = node(if at("for") { N_CONST_FOR } else { N_CONST_IF }, t);
+    loop {
+        while !at("{") { if ctx.tokens[here()].kind == TK_END { error_at(t, "expected '{'"); } now.cursor++; }
+        skip_braces();
+        if !take("else") { break; }
+        if at("const") { now.cursor++; }
+    }
+    return n;
+}
+fn skip_braces() {
+    let t = expect("{");
+    var depth = 1;
+    while depth > 0 {
+        if ctx.tokens[here()].kind == TK_END { error_at(t, "expected '}'"); }
+        if at("{") { depth++; } else if at("}") { depth--; }
+        now.cursor++;
+    }
 }
 recursive fn parse_type() -> NodeId {
     // `linear T` (spec 5.5) parses; goose-goose refuses it where it resolves.
@@ -261,6 +295,11 @@ recursive fn expression(minimum: i64, constructs: bool, statement: bool) -> Node
                     // `..` last: the fields not written take their
                     // defaults (hiss: parse_struct_lit_fields, its rest flag).
                     if take("..") { ctx.nodes[n].flags |= CONSTRUCT_REST; break; }
+                    if at("const") && (ahead("for") || ahead("if")) {
+                        skip_fragment(); ctx.nodes[n].flags |= CONSTRUCT_FRAGMENT;
+                        if !take(",") || at("}") { break; }
+                        continue;
+                    }
                     let item = node(N_INIT, here());
                     if ctx.tokens[here()].kind == TK_NAME && ahead(":") {
                         if style == 2 { error_at(here(), "cannot mix named and positional fields"); }
@@ -321,10 +360,10 @@ recursive fn primary(constructs: bool) -> NodeId {
         // A binder may name its type (hiss: parse_for_binders' typed form).
         let binder = node(N_NAME, identifier());
         ctx.nodes[n].a = some_node(binder);
-        if take(":") { ctx.nodes[binder].a = some_node(parse_type()); ctx.nodes[n].flags |= FOR_TYPED; }
+        if take(":") { ctx.nodes[binder].a = some_node(binder_type()); ctx.nodes[n].flags |= FOR_TYPED; }
         if take(",") {
             let index = node(N_NAME, identifier());
-            if take(":") { ctx.nodes[index].a = some_node(parse_type()); ctx.nodes[n].flags |= FOR_TYPED; }
+            if take(":") { ctx.nodes[index].a = some_node(binder_type()); ctx.nodes[n].flags |= FOR_TYPED; }
             child(n, index);
         }
         expect("in"); ctx.nodes[n].b = some_node(expression(0, false, false));
@@ -347,6 +386,7 @@ recursive fn primary(constructs: bool) -> NodeId {
     if take("match") {
         let n = node(N_MATCH, t); ctx.nodes[n].a = some_node(expression(0, false, false)); expect("{");
         while !at("}") {
+            if at("const") && (ahead("for") || ahead("if")) { child(n, skip_fragment()); if !take(",") { break; } continue; }
             let arm = node(N_ARM, here());
             ctx.nodes[arm].a = some_node(match_pattern(arm));
             // Several patterns, `1, 2 => ...` (hiss: parse_match_pat_chain):

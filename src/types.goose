@@ -358,7 +358,10 @@ recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) 
                 resolved = some_type(instantiate_struct(d, syntax.first, scope, reference_target));
             }
         }
-    } else if syntax.tag == N_TYPE_INDEX { resolved = some_type(index_type(n)); }
+    } else if syntax.tag == N_TYPE_INDEX {
+        if syntax.flags & INDEX_OPTIONAL != 0 { error_at(syntax.token, "not supported by goose-goose yet: optional index types (in?)"); }
+        resolved = some_type(index_type(n));
+    }
     else if syntax.tag == N_TYPE_ARRAY {
         let mode = syntax.flags & 15;
         if mode == 2 && syntax.b.past == 0 { error_at(syntax.token, "not supported by goose-goose yet: a limited array whose capacity each value chooses (T[..])"); }

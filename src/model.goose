@@ -124,6 +124,10 @@ const PARAM_DISTINCT = 4;
 // and a type's `linear`.
 const FN_REQUIRES = 2048;
 const CONSTRUCT_REST = 1;
+// A struct literal with a `const for` or `const if` among its initializers.
+const CONSTRUCT_FRAGMENT = 4;
+// An index type's flag besides INT_INDEX and INT_BOUND: `in?`.
+const INDEX_OPTIONAL = 64;
 // A struct literal the checker makes for a default value, of its type, and
 // a zeroed default<T>() of its type: neither names it.
 const CONSTRUCT_TYPED = 2;

@@ -969,6 +969,7 @@ recursive fn default_value_node(ty: TypeId, at: TokenId) -> NodeId {
     return node(N_INT, at);
 }
 recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
+    if ctx.nodes[n].flags & CONSTRUCT_FRAGMENT != 0 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: const for and const if among a struct literal's initializers"); }
     let rest = ctx.nodes[n].flags & CONSTRUCT_REST != 0;
     let ty = if ctx.nodes[n].flags & CONSTRUCT_TYPED != 0 { the_type(ctx.nodes[n].ty) } else { construct_type(n, scope) };
     var f = ctx.types[ty].first.past; var e = ctx.nodes[n].first.past;
@@ -1465,7 +1466,6 @@ fn own_local(root: MaybeSymbol) -> bool {
 recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     let x = ctx.nodes[n];
     if x.tag == N_FOR && x.flags & FOR_PARALLEL != 0 { error_at(x.token, "not supported by goose-goose yet: simd and par loops"); }
-    if x.tag == N_FOR && x.flags & FOR_TYPED != 0 { error_at(x.token, "not supported by goose-goose yet: a for binder with a type"); }
     now.loop_depth++;
     let outer_break = now.break_seen;
     now.break_seen = false;
@@ -1488,16 +1488,38 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
         let name = the_node(x.a); let over = the_node(x.b);
         var binding_type = default_integer();
         var root = MaybeSymbol {};
+        // A type on the binder is its values' (spec 6.5): each bound a value
+        // of it, the end one past its largest where literals alone write it.
+        let counter = x.first.past;
+        let counter_typed = counter > 0 && ctx.nodes[ctx.edges[counter - 1].value].a.past > 0;
+        var typed = MaybeType {};
+        if ctx.nodes[name].a.past > 0 {
+            let t = resolve_type(the_node(ctx.nodes[name].a), scope);
+            if ctx.types[t].kind != T_INTEGER { error_at(x.token, "a type on a for loop's binder is an integer type"); }
+            if is_index(t) { error_at(x.token, "not supported by goose-goose yet: a range of indices"); }
+            typed = some_type(t);
+        }
+        if counter_typed && ctx.nodes[over].tag == N_RANGE { error_at(x.token, "the index of a range or count counts its iterations as an i64; a type on the loop's binder gives the values their type"); }
         if ctx.nodes[over].tag == N_RANGE {
-            let a = decay(check_expression(the_node(ctx.nodes[over].a), scope, MaybeType {}));
-            let b = decay(check_expression(the_node(ctx.nodes[over].b), scope, MaybeType {}));
+            let a = decay(check_expression(the_node(ctx.nodes[over].a), scope, typed));
+            let b = decay(check_expression(the_node(ctx.nodes[over].b), scope, typed));
             if is_index(a.ty) && is_index(b.ty) { error_at(x.token, "not supported by goose-goose yet: a range of indices"); }
-            binding_type = merge_numeric(operand_of(a), operand_of(b), x.token);
+            if typed.past > 0 {
+                binding_type = the_type(typed);
+                typed_bound(the_node(ctx.nodes[over].a), a, binding_type, false);
+                typed_bound(the_node(ctx.nodes[over].b), b, binding_type, true);
+            } else { binding_type = merge_numeric(operand_of(a), operand_of(b), x.token); }
             ctx.nodes[over].ty = some_type(binding_type);
         } else {
-            let iterable = decay(check_expression(over, scope, MaybeType {}));
+            let iterable = decay(check_expression(over, scope, typed));
             let element = element_type(iterable.ty); root = iterable.root;
-            if element.past == 0 {
+            if element.past > 0 && typed.past > 0 { error_at(x.token, "an array's element binds at its element type; a type on a for loop's binder is for an integer range or count"); }
+            if element.past == 0 && counter_typed { error_at(x.token, "the index of a range or count counts its iterations as an i64; a type on the loop's binder gives the values their type"); }
+            if element.past == 0 && typed.past > 0 {
+                binding_type = the_type(typed);
+                if ctx.types[iterable.ty].kind != T_INTEGER { error_at(x.token, "for requires an integer or array"); }
+                typed_bound(over, iterable, binding_type, true);
+            } else if element.past == 0 {
                 binding_type = iterable.ty;
                 if ctx.types[binding_type].kind != T_INTEGER { error_at(x.token, "for requires an integer or array"); }
                 if is_index(binding_type) { error_at(x.token, "not supported by goose-goose yet: a range of indices"); }
@@ -1524,7 +1546,18 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
         let counter = x.first.past;
         if counter > 0 {
             let index = ctx.edges[counter - 1].value; let i = register_symbol(ctx.nodes[index].token, MaybeToken {}, 2, some_node(n), inner, 0);
-            ctx.symbols[i].ty = some_type(default_integer()); ctx.symbols[i].state = 2; ctx.nodes[index].symbol = some_symbol(i);
+            // An array's index binder may name a type that holds every
+            // index the array can have (spec 6.5).
+            var index_type = default_integer();
+            if counter_typed {
+                index_type = resolve_type(the_node(ctx.nodes[index].a), scope);
+                if ctx.types[index_type].kind != T_INTEGER || is_index(index_type) { error_at(x.token, "a type on a for loop's index is an integer type"); }
+                let arr = ctx.types[decay(value_of(over)).ty];
+                let fixed = arr.kind == T_ARRAY && (arr.flags == 0 || limited(decay(value_of(over)).ty));
+                let reach: u64 = if fixed { if arr.count > 0 { (arr.count - 1) as u64 } else { 0 } } else { 281474976710655 };
+                if !integer_fits(reach, index_type) { error_at(x.token, str("an index into the array can reach ", if fixed { str(reach) } else { str("2^48 - 1") }, ", which ", rendered_name(index_type), " does not hold; bind the index as an i64 and convert it with `as`")); }
+            }
+            ctx.symbols[i].ty = some_type(index_type); ctx.symbols[i].state = 2; ctx.nodes[index].symbol = some_symbol(i);
         }
         check_expression(the_node(x.c), inner, some_type(void_type()));
         if now.held_revision != revision { check_expression(the_node(x.c), inner, some_type(void_type())); }
@@ -1537,6 +1570,22 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     now.break_seen = outer_break;
     if x.tag == N_LOOP && !broke { return Value { ty: bottom_type() }; }
     return Value {};
+}
+// A bound of a typed for binder's range (spec 6.5): a value of its type,
+// or for the end, where the type is narrower than 64 bits, one past its
+// largest value written with literals alone (`for i: u8 in 0..256`).
+fn typed_bound(n: NodeId, v: Value, t: TypeId, end: bool) {
+    let width = ctx.types[t].bytes * 8;
+    let past = if ctx.types[t].flags & INT_UNSIGNED != 0 { (1 as u64) << width } else { (1 as u64) << (width - 1) };
+    if end && v.known && width < 64 && v.bits == past && literals_alone(n) { return; }
+    require_fit(n, v, t);
+}
+recursive fn literals_alone(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_INT { return true; }
+    if x.tag == N_UNARY && x.a.past > 0 { return literals_alone(the_node(x.a)); }
+    if x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 { return literals_alone(the_node(x.a)) && literals_alone(the_node(x.b)); }
+    return false;
 }
 // `return a, b, ...` (spec 7.1): its values, the results' struct built
 // from them, its type the function's, or theirs where its result is
