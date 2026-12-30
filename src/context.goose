@@ -24,6 +24,7 @@ root struct Compiler {
     check_stack: SpecId[>..] = [],
     // What a call's arguments give the parameters (check_function's given_by).
     given: Given[>..] = [],
+    spec_table: SpecEnd[>..] = [],
     // Definite assignment's flow (spec 4.4): the tracked locals, the first
     // now.da_tracked of them live; saved states, a stack to now.da_top; the
     // loops and blocks being checked, to now.da_loop_depth; and for each
@@ -237,6 +238,8 @@ struct Progress {
     da_assigning: bool = false,
     // A count of the changes to a tracked local's state.
     da_revision: i64 = 0,
+    // The entries of ctx.spec_table.
+    spec_table_count: i64 = 0,
     // The root struct's field a constructed array is appended to
     // (check_appended_construction).
     construct_field: MaybeField = MaybeField {},

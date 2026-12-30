@@ -3362,6 +3362,15 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     // A provisional record closes recursion before the body is checked.
     // The function's own, in the order they were made.
     var next_spec = ctx.symbols[symbol].first_spec;
+    // Of a function nested in none, the first one made for what this call
+    // gives is found by its hash; it comes first, unless one being checked
+    // was made before it, where the walk below starts.
+    if symbol_function(symbol).past == 0 && call.past > 0 {
+        let found = spec_lookup(symbol, given);
+        let pending = pending_spec(symbol);
+        if found.past > 0 && (pending.past == 0 || found.past < pending.past) { recheck_nested(the_spec(found)); spec_insert(the_spec(found)); return the_spec(found); }
+        next_spec = pending.past as SpecEnd;
+    }
     while next_spec > 0 {
         let i = next_spec - 1;
         next_spec = ctx.specializations[i].next_same;
@@ -3479,6 +3488,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     if ctx.specializations[id].result.past == 0 { ctx.specializations[id].result = some_type(void_type()); }
     ctx.specializations[id].state = 2;
     ctx.specializations[id].revision = now.view_revision;
+    if symbol_function(symbol).past == 0 { spec_insert(id); }
     return id;
 }
 // What a call's arguments give a function's parameters (check_function), in
@@ -3506,6 +3516,116 @@ fn given_by(symbol: SymbolId, params: NodeId, arguments: MaybeEdge) -> i64 {
         p = ctx.edges[p - 1].next.past; a = ctx.edges[a - 1].next.past;
     }
     return count;
+}
+// The specializations of functions nested in none, by a hash of their
+// function and of what their parameters were given (given_by's): a table
+// of open addressing, each entry one past a specialization.
+fn given_hash(symbol: SymbolId, count: i64) -> u64 {
+    var h: u64 = (symbol as u64 + 1) * 1099511628211;
+    for k in count {
+        if k >= ctx.given.len { break; }
+        let g = ctx.given[k];
+        h = (h ^ (g.kind as! u64) ^ (if g.growshrink { 64 } else { 0 })) * 1099511628211;
+        if g.kind == 1 || g.kind == 2 { h = (h ^ g.root.past) * 1099511628211; }
+        if g.kind == 2 && g.readonly { h = (h ^ 128) * 1099511628211; }
+        if g.kind == 3 { h = (h ^ g.held.past) * 1099511628211; }
+    }
+    return h;
+}
+// What a specialization's parameters were given, into ctx.given (as
+// given_by does for a call's arguments): their count.
+fn given_of(id: SpecId) -> i64 {
+    var count = 0;
+    var p = ctx.nodes[ctx.specializations[id].parameters].first.past;
+    while p > 0 {
+        let ps = ctx.symbols[the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol)];
+        let t = the_type(ps.ty);
+        var g = Given { kind: 0, growshrink: ps.growshrink, root: MaybeSymbol {}, readonly: false, held: MaybeSymbol {} };
+        if ctx.types[t].kind == T_REFERENCE || ctx.types[t].kind == T_SLICE {
+            g.kind = if ctx.types[t].flags & 1 == 0 { 2 } else { 1 };
+            g.root = ps.root; g.readonly = ps.readonly;
+        } else if contains_view(t) { g.kind = 3; g.held = ps.held; }
+        if count >= 0 && count < ctx.given.len { ctx.given[count] = g; } else { ctx.given.push(g); }
+        count++;
+        p = ctx.edges[p - 1].next.past;
+    }
+    return count;
+}
+// Whether a specialization checked in full was made for exactly what
+// ctx.given's first count say.
+fn spec_given(id: SpecId, count: i64) -> bool {
+    var p = ctx.nodes[ctx.specializations[id].parameters].first.past;
+    var k = 0;
+    while p > 0 {
+        if k >= count || k >= ctx.given.len { return false; }
+        let ps = ctx.symbols[the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol)];
+        let g = ctx.given[k];
+        if ps.growshrink != g.growshrink { return false; }
+        if (g.kind == 1 || g.kind == 2) && ps.root != g.root { return false; }
+        if g.kind == 2 && ps.readonly != g.readonly { return false; }
+        if g.kind == 3 && ps.held != g.held { return false; }
+        k++; p = ctx.edges[p - 1].next.past;
+    }
+    return k == count;
+}
+fn spec_lookup(symbol: SymbolId, count: i64) -> MaybeSpec {
+    let size = ctx.spec_table.len;
+    if size == 0 { return MaybeSpec {}; }
+    var slot = (given_hash(symbol, count) % (size as u64)) as i64;
+    while slot >= 0 && slot < ctx.spec_table.len && ctx.spec_table[slot] > 0 {
+        let id = (ctx.spec_table[slot] - 1) as SpecId;
+        if ctx.specializations[id].symbol == symbol && ctx.specializations[id].state == 2 && spec_given(id, count) { return some_spec(id); }
+        slot = (slot + 1) % size;
+    }
+    return MaybeSpec {};
+}
+// Adds a specialization checked in full, unless one made before it for the
+// same is there; ctx.given is overwritten.
+fn spec_insert(id: SpecId) {
+    if ctx.spec_table.len == 0 || 2 * (now.spec_table_count + 1) > ctx.spec_table.len { spec_rehash(); }
+    let count = given_of(id);
+    let symbol = ctx.specializations[id].symbol;
+    let size = ctx.spec_table.len;
+    if size == 0 { return; }
+    var slot = (given_hash(symbol, count) % (size as u64)) as i64;
+    while slot >= 0 && slot < ctx.spec_table.len && ctx.spec_table[slot] > 0 {
+        let other = (ctx.spec_table[slot] - 1) as SpecId;
+        if other == id || (ctx.specializations[other].symbol == symbol && spec_given(other, count) && other < id) { return; }
+        slot = (slot + 1) % size;
+    }
+    if slot >= 0 && slot < ctx.spec_table.len { ctx.spec_table[slot] = (id + 1) as SpecEnd; now.spec_table_count++; }
+}
+// The table, twice as large, with every specialization checked in full of
+// a function nested in none.
+fn spec_rehash() {
+    var size = if ctx.spec_table.len == 0 { 65536 } else { ctx.spec_table.len * 2 };
+    while ctx.spec_table.len < size { ctx.spec_table.push(0 as SpecEnd); }
+    for k in ctx.spec_table.len { ctx.spec_table[k] = 0 as SpecEnd; }
+    now.spec_table_count = 0;
+    for spec, i in ctx.specializations {
+        if spec.state != 2 || spec.instance || symbol_function(spec.symbol).past > 0 { continue; }
+        let count = given_of(i as SpecId);
+        var slot = (given_hash(spec.symbol, count) % (ctx.spec_table.len as u64)) as i64;
+        var placed = false;
+        while !placed && slot >= 0 && slot < ctx.spec_table.len {
+            let entry = ctx.spec_table[slot];
+            if entry == 0 { ctx.spec_table[slot] = (i + 1) as SpecEnd; now.spec_table_count++; placed = true; }
+            else if ctx.specializations[entry - 1].symbol == spec.symbol && spec_given((entry - 1) as SpecId, count) { placed = true; }
+            else { slot = (slot + 1) % ctx.spec_table.len; }
+        }
+    }
+}
+// The first specialization of a function made that is being checked.
+fn pending_spec(symbol: SymbolId) -> MaybeSpec {
+    var first = MaybeSpec {};
+    var d = now.check_depth;
+    if d > ctx.check_stack.len { d = ctx.check_stack.len; }
+    while d > 0 {
+        d--;
+        let id = ctx.check_stack[d];
+        if ctx.specializations[id].symbol == symbol && ctx.specializations[id].state == 1 && (first.past == 0 || id + 1 < first.past) { first = some_spec(id); }
+    }
+    return first;
 }
 // `distinct` parameters (spec 7.1): each holds a reference or a slice; at a
 // call, no other argument may reach what a distinct one does, by goose's
