@@ -95,6 +95,13 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
             if w >= 0 && w < 16 && ctx.reg_known.len == 16 { ctx.reg_known[w] = false; }
         }
     }
+    // B2.5: in the measuring run, the instructions of the loops' blocks and
+    // those of them that read or write a stack slot (flow_loops_why).
+    if now.flow_counting && now.cur_block >= 0 && ctx.ir_blocks[now.cur_block].depth > 0 {
+        now.loop_insns++;
+        var k = 0;
+        while k + 3 < operands.len { if operands[k] == '[' && operands[k + 1] == 'r' && operands[k + 2] == 's' && operands[k + 3] == 'p' { now.loop_slot_insns++; break; } k++; }
+    }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     // A counted loop's own test (its guard before it, its test at the
     // bottom) is the loop's, which flow_loops_why judges (B2.5).
@@ -2324,7 +2331,7 @@ fn fuse_slot_rmw(first: i64, last: i64) {
     var i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP && x.read && variable_register(x.index) < 0 && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 && (x.bits == 64 || x.bits == 32) {
+        if x.op == IR_KEEP && x.read && exit_reg(x.index) < 0 && entry_reg(x.index) < 0 && ctx.ir_vars[now.flow_vars + x.index].slot >= 0 && (x.bits == 64 || x.bits == 32) {
             let v = the_value(x.a);
             let y = ctx.ir_values[v];
             if (y.op == IR_ADD || y.op == IR_SUB) && y.bits == x.bits && y.a.past > 0 && y.b.past > 0 && ctx.ir_values[the_value(y.b)].op == IR_CONST && immediate_fits(ctx.ir_values[the_value(y.b)].constant, 64) {
@@ -2378,7 +2385,7 @@ fn block_hints(first: i64, last: i64) {
         let x = ctx.ir_values[i];
         if x.op == IR_KEEP {
             let v = the_value(x.a); let y = ctx.ir_values[v];
-            if y.op != IR_CONST && y.op != IR_GET && y.hint < 0 && variable_register(x.index) >= 0 { ctx.ir_values[v].hint = variable_register(x.index); }
+            if y.op != IR_CONST && y.op != IR_GET && y.hint < 0 && exit_reg(x.index) >= 0 { ctx.ir_values[v].hint = exit_reg(x.index); }
         }
         // An argument's value in its register.
         if x.op == IR_ARG && x.index < 6 {
@@ -2430,8 +2437,8 @@ fn block_moves(first: i64, last: i64) {
     var i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP && variable_register(x.index) >= 0 {
-            let dst = variable_register(x.index);
+        if x.op == IR_KEEP && exit_reg(x.index) >= 0 {
+            let dst = exit_reg(x.index);
             let y = ctx.ir_values[the_value(x.a)];
             let width = if x.bits == 64 { 64 } else { 32 };
             if y.op == IR_CONST && y.home < 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, value: if width == 64 { y.constant } else { y.constant & 4294967295 }, width: width }); }
@@ -2585,6 +2592,9 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     for r in 16 { ctx.slot_held[r] = -1; }
     while ctx.reg_known.len < 16 { ctx.reg_known.push(false); ctx.reg_value.push(0); }
     for r in 16 { ctx.reg_known[r] = false; }
+    // B2.5: a block a branch alone reaches makes its own places of its
+    // variables at its start (flow_residency: the loop's exit stores one).
+    loc_fixups(b);
     // B2.5: at the entry, a register argument whose variable lives in a slot
     // (entry_moves stored it there) is still in its register, unless the
     // entry's moves gave that register to another parameter: read from it,
@@ -2713,7 +2723,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             // A root's value is read at the block's end, where it moves; a
             // division kept for its panic alone lives no longer than itself.
             if x.op == IR_EFFECT { i--; continue; }
-            let at = if (x.op == IR_KEEP && variable_register(x.index) >= 0) || x.op == IR_ARG { last } else { i };
+            let at = if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || x.op == IR_ARG { last } else { i };
             for operand in [x.a, x.b, x.c] {
                 if operand.past == 0 { continue; }
                 let o = the_value(operand);
@@ -2740,9 +2750,10 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         let x = ctx.ir_values[i];
         if x.op == IR_GET {
             let v = ctx.ir_vars[now.flow_vars + x.index];
-            ctx.ir_values[i].home = v.register;
-            if entry && v.parameter >= 0 { set_bits(v.register, argument_bits(v)); }
-            else { set_bits(v.register, v.facts); }
+            let r = entry_reg(x.index);
+            ctx.ir_values[i].home = r;
+            if entry && v.parameter >= 0 { set_bits(r, argument_bits(v)); }
+            else { set_bits(r, v.facts); }
         }
         // A call's result, in rax: nothing is known above its bits (a C
         // callee need not extend a 32-bit result).
@@ -2784,7 +2795,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         now.asm_scratch = 0;
         at_value(i);
         // A variable in memory: stored where its value is computed.
-        if x.op == IR_KEEP && variable_register(x.index) < 0 && in_memory(now.flow_vars + x.index) {
+        if x.op == IR_KEEP && exit_reg(x.index) < 0 && exit_mem(x.index) {
             let y = ctx.ir_values[the_value(x.a)];
             if y.rmw {
                 // The variable's slot itself, added to (B2.4).
@@ -2836,7 +2847,7 @@ fn block_busy(first: i64, last: i64) -> i64 {
     while i < last {
         let x = ctx.ir_values[i];
         if x.op == IR_KEEP {
-            if variable_register(x.index) >= 0 { busy |= 1 << variable_register(x.index); }
+            if exit_reg(x.index) >= 0 { busy |= 1 << exit_reg(x.index); }
             let y = ctx.ir_values[the_value(x.a)];
             if y.home >= 0 { busy |= 1 << y.home; }
         }
@@ -2857,10 +2868,10 @@ fn emit_jump(b: i64, t: i64) {
             var only = k.slast - k.sfirst <= 2;
             var i = k.sfirst;
             while i < k.slast { let y = ctx.ir_values[i]; if y.op != IR_GET && y.op != IR_CONST { only = false; } i++; }
-            if only && (v.op == IR_CONST || v.op == IR_GET) {
+            if only && (v.op == IR_CONST || (v.op == IR_GET && loc_in(t, v.index) >= 0)) {
                 if v.op == IR_CONST { load_constant(if r.bits <= 32 { v.constant & 4294967295 } else { v.constant }, RAX); }
                 else {
-                    let reg = variable_register(v.index);
+                    let reg = loc_in(t, v.index);
                     if r.bits == 64 { if reg != RAX { x86("mov", str("rax, ", x86_register(reg, 64))); } }
                     else if reg != RAX || (r.bits == 32 && !zero_above(reg, 32, 64)) { x86("mov", str("eax, ", x86_register(reg, 32))); }
                 }
@@ -2986,9 +2997,9 @@ fn block_seen(first: i64, last: i64) {
     var i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP && ctx.ir_vars[now.flow_vars + x.index].register >= 0 {
+        if x.op == IR_KEEP && exit_reg(x.index) >= 0 {
             let v = now.flow_vars + x.index;
-            ctx.ir_vars[v].seen = meet_bits(ctx.ir_vars[v].seen, ctx.asm_bits[ctx.ir_vars[v].register]);
+            ctx.ir_vars[v].seen = meet_bits(ctx.ir_vars[v].seen, ctx.asm_bits[exit_reg(x.index)]);
         }
         i++;
     }
@@ -3023,6 +3034,26 @@ fn entry_moves() {
         let x = ctx.ir_vars[v];
         if x.parameter < 0 || x.register < 0 || x.stack_param < 0 { continue; }
         load_variable(x.register, v);
+    }
+}
+// B2.5: the moves, loads and stores at the start of block b that make its
+// variables' places its own (loc_in) from those its one predecessor, a
+// branch, leaves (loc_out): a store, where a register's variable goes to
+// its slot (the loop's exit); a load, the other way.
+fn loc_fixups(b: i64) {
+    if ctx.flow_loc.len == 0 || ctx.flow_preds[b - now.flow_blocks] != 1 { return; }
+    var pred = -1;
+    for q in now.flow_order..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q]]; if c.target == b || c.other == b { pred = ctx.flow_order[q]; } }
+    if pred < 0 || ctx.ir_blocks[pred].other < 0 { return; }
+    let n = ctx.ir_vars.len - now.flow_vars;
+    for k in 0..n {
+        if !live_into(b, now.flow_vars + k) { continue; }
+        let from = loc_out(pred, k); let to = loc_in(b, k);
+        let x = ctx.ir_vars[now.flow_vars + k];
+        let width = if x.bits == 64 { 64 } else { 32 };
+        if from >= 0 && to < 0 && x.slot >= 0 { x86("mov", str(variable_address(k), ", ", x86_register(from, width))); }
+        else if from < 0 && to >= 0 { load_variable(to, now.flow_vars + k); }
+        else if from >= 0 && to >= 0 && from != to { x86("mov", str(x86_register(to, 64), ", ", x86_register(from, 64))); copied(to, from, 64); }
     }
 }
 // The callee-saved registers a function pushes, in the order it pushes them.
@@ -3064,6 +3095,7 @@ fn flow_choose(entry: i64) -> bool {
     var state = uop_save();
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
+        now.cur_block = b;
         // B2.5: a variant that does not fit sets now.flow_pressure (free_
         // register), which asks flow_assemble_tries to lower the function
         // again with fewer registers for variables; only where no variant of
@@ -3107,11 +3139,12 @@ fn flow_choose(entry: i64) -> bool {
             if fits && (best < 0 || better) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; best_cached = cached; least_ways = now.uop_total; best_state = uop_save(); }
         }
         }
-        if best < 0 { return false; }
+        if best < 0 { now.cur_block = -1; return false; }
         now.flow_pressure = pressure;
         ctx.ir_blocks[b].strategy = best;
         state = best_state;
     }
+    now.cur_block = -1;
     return true;
 }
 // The chosen code of every block, in a dry run: false where it does not fit.
@@ -3122,6 +3155,7 @@ fn flow_dry_run(entry: i64) -> bool {
     var ok = true;
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
+        now.cur_block = b;
         let strategy = ctx.ir_blocks[b].strategy % SHARE_LOADS;
         now.opt_share_loads = ctx.ir_blocks[b].strategy >= SHARE_LOADS;
         let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
@@ -3131,6 +3165,7 @@ fn flow_dry_run(entry: i64) -> bool {
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
     }
+    now.cur_block = -1;
     now.asm_dry = false; now.asm_eliminable = false;
     return ok;
 }
@@ -3194,7 +3229,10 @@ fn flow_loop_free() -> bool {
 // loops whose exit depends on the data and crowded loops stay in C, as
 // B2.1 to B2.4 timed them.
 fn flow_loops_why() -> const u8[:] {
-    if now.flow_slots > 0 { return "eligibility: a loop with stack slots"; }
+    // A crowded loop whose turns read and write slots little, as clang's
+    // allocator leaves ChaCha20's rounds (flow_residency: four of 102
+    // instructions and the count), may go; one more of slots stays in C.
+    if now.flow_slots > 0 && now.loop_slot_insns * 16 > now.loop_insns { return "eligibility: a loop with stack slots"; }
     var recurrence = false;
     var tests = 0;
     for k in now.flow_order..ctx.flow_order.len {
@@ -3209,7 +3247,9 @@ fn flow_loops_why() -> const u8[:] {
         var i = blk.sfirst;
         while i < blk.slast {
             let x = ctx.ir_values[i];
-            if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_FRAME || x.op == IR_LOAD || x.op == IR_UDIV || x.op == IR_UMOD { return "eligibility: a loop over memory or dividing"; }
+            // (A variable's loads from its slot, IR_LOAD, are the slots'
+            // traffic, which the first test measures.)
+            if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_FRAME || x.op == IR_UDIV || x.op == IR_UMOD { return "eligibility: a loop over memory or dividing"; }
             if x.op == IR_KEEP && loop_recurrence(x) { recurrence = true; }
             i++;
         }
@@ -3295,6 +3335,7 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // B2.4: a local array kept in variables that a use sends to the frame
     // (flow_sroa_fail) is lowered again from the start, with it there.
     ctx.flow_memory_syms.resize(0);
+    now.flow_no_residency = false;
     var taken = false;
     var tries = 0;
     while tries < 8 {
@@ -3307,7 +3348,13 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
 }
 fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
     now.flow_pressure = false; now.flow_budget = 14;
+    now.flow_resident_failed = false;
     var taken = flow_assemble_once(id, path);
+    // B2.5: the loop's places of its variables (flow_residency) did not fit.
+    if !taken && now.flow_resident_failed && !now.flow_sroa_retry {
+        now.flow_no_residency = true; now.flow_pressure = false;
+        taken = flow_assemble_once(id, path);
+    }
     if now.flow_sroa_retry { return false; }
     // B2.4: fewer registers for the variables first, a block's values in
     // the rest, before any block is split (an inlined body's values were
@@ -3357,6 +3404,8 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let cl = flow_needs_cl();
     let colored = flow_color(cl);
     if !colored { return false; }
+    // B2.5: a crowded loop's variables at its blocks' edges (flow_residency).
+    let planned = flow_residency();
     if now.asm_x & 4 != 0 { flow_dump(ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text); }
     while ctx.asm_bits.len < 16 { ctx.asm_bits.push(RegisterBits {}); }
     now.asm_cl = cl; now.flow_mode = true; now.flow_pushed = 0; now.flow_frame = 0;
@@ -3364,9 +3413,11 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let entry = now.flow_blocks;
     for k in now.flow_order..ctx.flow_order.len {
         let b = ctx.flow_order[k];
+        now.cur_block = b;
         let r = optimize_block(b);
         ctx.ir_blocks[b].sfirst = now.opt_first; ctx.ir_blocks[b].slast = r;
     }
+    now.cur_block = -1;
     // A branch whose condition the optimizer folded is a jump, and what only
     // its other edge reached is dropped from the layout.
     var folded = false;
@@ -3424,12 +3475,17 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
             settled = true;
         }
     }
+    // Where the blocks do not fit with the loop's places, flow_assemble_tries
+    // lowers it again with every variable in its own.
+    if !ok && planned { now.flow_resident_failed = true; ctx.flow_loc.resize(0); }
     if !ok { flow_why("its blocks do not fit the registers"); now.flow_mode = false; return false; }
     // The registers the chosen code writes.
     now.flow_used = 0;
     for v in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
     now.flow_setcc = 0; now.flow_branches = 0; now.flow_loop_tests = 0; now.flow_cmovs = 0; now.flow_panics = 0; now.flow_panic_kinds = 0;
+    now.loop_insns = 0; now.loop_slot_insns = 0; now.flow_counting = true;
     let measured = flow_dry_run(entry);
+    now.flow_counting = false;
     if !measured { now.flow_mode = false; return false; }
     let panics = now.flow_panics;
     let kinds = now.flow_panic_kinds;
@@ -3481,7 +3537,10 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     if !now.flow_all && flow_divides_by_constant() { flow_why_rule("eligibility: a division by a constant or of 8 or 16 bits"); now.flow_mode = false; return false; }
     // And a function some of whose variables live in stack slots: the C
     // compilers' allocators spill better, or not at all (README).
-    if !now.flow_all && now.flow_slots > 0 { flow_why_rule("eligibility: stack slots"); now.flow_mode = false; return false; }
+    // B2.5: but a crowded loop the loop rule lets through, its slots' traffic
+    // little (flow_residency: clang's spills of ChaCha20's rounds).
+    let crowded_loop = !flow_loop_free() && flow_loops_why().len == 0;
+    if !now.flow_all && now.flow_slots > 0 && !crowded_loop { flow_why_rule("eligibility: stack slots"); now.flow_mode = false; return false; }
     // And one that reads a declared argument from the stack (a seventh or
     // later): the C compilers read it within the instruction that uses it
     // (an add, a cmp of memory), which the backend's forms do not, and
@@ -3498,7 +3557,9 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // code (kernels' const_trip 3.2 times, memloops' reverse8 1.8, loops'
     // for_const 1.26, tests/b5's copy_sum 1.16 and dot4 1.12) and none
     // faster.
-    if !now.flow_all && now.flow_unrolled { flow_why_rule("eligibility: an unrolled loop"); now.flow_mode = false; return false; }
+    // B2.5: but one whose loop the loop rule lets through, which is where its
+    // time goes (ChaCha20's block, its last 16 additions a loop unrolled).
+    if !now.flow_all && now.flow_unrolled && !(!flow_loop_free() && flow_loops_why().len == 0) { flow_why_rule("eligibility: an unrolled loop"); now.flow_mode = false; return false; }
     // And one that inlines a callee with an 8- or 16-bit parameter or result
     // (inline.goose's flow_inline): the C compilers fold the conversions at
     // the call into the callee's arithmetic. Of the twelve such functions of
@@ -3558,6 +3619,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         // jump to it became the return it holds) is no code.
         if !ctx.ir_blocks[b].labeled && !now.flow_falls { continue; }
         if ctx.ir_blocks[b].labeled { format(ctx.asm_text, block_label(b), ":\n"); }
+        now.cur_block = b;
         let strategy = ctx.ir_blocks[b].strategy % SHARE_LOADS;
         now.opt_share_loads = ctx.ir_blocks[b].strategy >= SHARE_LOADS;
         let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(strategy, 144), strategy_reverse(strategy, 144));
@@ -3567,6 +3629,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
     }
+    now.cur_block = -1;
     now.asm_eliminable = false;
     if has_epilogue() {
         // The ret after the pops, padded before the epilogue where it would

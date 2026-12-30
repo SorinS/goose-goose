@@ -2386,6 +2386,205 @@ fn popcount(x: u64) -> i64 {
     while v != 0 { v = v & (v - 1); n++; }
     return n;
 }
+// ---- B2.5: where each variable is at each block's edges ------------------------
+
+// Where variable k (counted from now.flow_vars) is at the entry of block b:
+// a register, or -1 for memory (its stack slot, or its argument's slot of
+// the caller's frame). By default the variable's own register, or memory
+// where it has none; ctx.flow_loc holds a block's own (LOC_DEFAULT where
+// it has none), which flow_residency gives only to a block one other block
+// alone reaches.
+const LOC_DEFAULT = -3;
+fn loc_default(k: i64) -> i64 { let r = ctx.ir_vars[now.flow_vars + k].register; return if r >= 0 { r } else { -1 }; }
+fn loc_in(b: i64, k: i64) -> i64 {
+    if ctx.flow_loc.len == 0 || b < now.flow_blocks { return loc_default(k); }
+    let o = ctx.flow_loc[(b - now.flow_blocks) * (ctx.ir_vars.len - now.flow_vars) + k];
+    return if o == LOC_DEFAULT { loc_default(k) } else { o };
+}
+// Where variable k is at the exit of block b, before its terminator: its
+// one successor's entry where b alone reaches that successor (the moves at
+// b's end make it so); else its own (a block a branch alone reaches makes
+// its own entry at its start: loc_fixups).
+fn loc_out(b: i64, k: i64) -> i64 {
+    if ctx.flow_loc.len == 0 || b < now.flow_blocks { return loc_default(k); }
+    let blk = ctx.ir_blocks[b];
+    if blk.other >= 0 || blk.target < 0 || ctx.flow_preds[blk.target - now.flow_blocks] != 1 { return loc_default(k); }
+    return loc_in(blk.target, k);
+}
+// Whether a variable at such a place is in memory: it has a slot (or an
+// argument's slot) and no register there.
+fn loc_memory(k: i64, loc: i64) -> bool {
+    let x = ctx.ir_vars[now.flow_vars + k];
+    return loc < 0 && (x.slot >= 0 || x.stack_param >= 0);
+}
+// The same for the block being worked on (now.cur_block), at its entry and
+// at its exit: by default the variable's own.
+fn entry_reg(k: i64) -> i64 { return if now.cur_block >= 0 { loc_in(now.cur_block, k) } else { loc_default(k) }; }
+fn exit_reg(k: i64) -> i64 { return if now.cur_block >= 0 { loc_out(now.cur_block, k) } else { loc_default(k) }; }
+fn entry_mem(k: i64) -> bool { return loc_memory(k, entry_reg(k)); }
+fn exit_mem(k: i64) -> bool { return loc_memory(k, exit_reg(k)); }
+
+// B2.5: where a crowded loop's variables are at its blocks' edges, as
+// clang places them (ChaCha20's block): more of them live in the loop than
+// the registers hold, the loop body is a chain of blocks (a quarter round
+// each), and a variable in a stack slot is loaded and stored in each block
+// that reads it (eight times a turn for two words). Instead:
+//   - a register no variable has (rbp, which a slot's loads used) becomes
+//     the register of the slot variable the loop reads most;
+//   - each other slot variable the loop reads takes, over the run of the
+//     loop's blocks from its first reader to its last, the register of a
+//     variable no block of that run reads, which goes to a slot of its own
+//     there (x10 takes x9's register from the third quarter round to the
+//     fifth: one store and one load at each end, four a turn);
+//   - a block a branch alone reaches where every register holds a
+//     variable (the loop's exit, which loads the state's pointers) stores
+//     one at its start, the one it reads last.
+// A block's own places go in ctx.flow_loc (loc_in), at the entry of a block
+// one other block alone reaches. False where the function is not one of
+// those, or nothing changes; flow_assemble then lowers it again without.
+fn flow_residency() -> bool {
+    ctx.flow_loc.resize(0); ctx.flow_preds.resize(0);
+    if !now.flow_rbp || now.flow_slots == 0 || now.flow_calls > 0 || now.asm_x & 128 != 0 || now.flow_no_residency { return false; }
+    let n = ctx.ir_vars.len - now.flow_vars;
+    let nb = ctx.ir_blocks.len - now.flow_blocks;
+    for z in 0..nb { ctx.flow_preds.push(0); }
+    var header = -1;
+    for k in now.flow_order..ctx.flow_order.len {
+        let blk = ctx.ir_blocks[ctx.flow_order[k]];
+        if blk.target >= 0 { ctx.flow_preds[blk.target - now.flow_blocks] += 1; }
+        if blk.other >= 0 { ctx.flow_preds[blk.other - now.flow_blocks] += 1; }
+        if blk.header { if header >= 0 { return false; } header = ctx.flow_order[k]; }
+    }
+    if header < 0 { return false; }
+    for z in 0..(nb * n) { ctx.flow_loc.push(LOC_DEFAULT); }
+    // How many of the loop's blocks read or keep each variable: a word the
+    // rounds read (two blocks or more), not the count of turns (one).
+    var uses: i64[>..<] = [];
+    for k in 0..n { uses.push(0); }
+    for q in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[q];
+        if ctx.ir_blocks[b].depth == 0 { continue; }
+        for k in 0..n { if block_touches(b, k) { uses[k] += 1; } }
+    }
+    for k in 0..n { if uses[k] < 2 { uses[k] = 0; } }
+    // The free registers.
+    var used = 0;
+    for k in 0..n { let r = ctx.ir_vars[now.flow_vars + k].register; if r >= 0 { used |= 1 << r; } }
+    var changed = false;
+    for r in [RBP, RBX, R12, R13, R14, R15, R11, R10, R9, R8, RDI, RSI, RDX, RCX, RAX] {
+        if used & (1 << r) != 0 || (r == RCX && now.asm_cl) { continue; }
+        // The slot variable of a local the loop reads most.
+        var best = -1;
+        for k in 0..n {
+            let x = ctx.ir_vars[now.flow_vars + k];
+            if x.register >= 0 || x.slot < 0 || x.parameter >= 0 || uses[k] == 0 { continue; }
+            if best < 0 || uses[k] > uses[best] { best = k; }
+        }
+        if best < 0 { break; }
+        ctx.ir_vars[now.flow_vars + best].register = r;
+        used |= 1 << r;
+        changed = true;
+    }
+    // Each other slot variable of a local the loop reads: a partner's
+    // register over the run of blocks from its first reader to its last.
+    var partnered = 0 as u64;
+    for k in 0..n {
+        let x = ctx.ir_vars[now.flow_vars + k];
+        if x.register >= 0 || x.slot < 0 || x.parameter >= 0 || uses[k] == 0 { continue; }
+        // The run, in the layout's order: from the first block of the loop
+        // that reads or keeps it to the last.
+        var w0 = -1; var w1 = -1;
+        for q in now.flow_order..ctx.flow_order.len {
+            let b = ctx.flow_order[q];
+            if ctx.ir_blocks[b].depth == 0 { continue; }
+            if block_touches(b, k) { if w0 < 0 { w0 = q; } w1 = q; }
+        }
+        if w0 < 0 || ctx.flow_order[w0] == header { continue; }
+        // A straight run: each block of it one other block alone reaches,
+        // that block going on to it alone, and none outside the loop.
+        var straight = true;
+        for q in w0..(w1 + 1) {
+            let b = ctx.flow_order[q];
+            let prev = ctx.flow_order[q - 1];
+            let pb = ctx.ir_blocks[prev];
+            if ctx.ir_blocks[b].depth == 0 || ctx.flow_preds[b - now.flow_blocks] != 1 || pb.target != b || pb.other >= 0 { straight = false; }
+        }
+        if !straight { continue; }
+        // The partner: a variable in a register, live into every block of the
+        // run, which no block of it reads, not partnered yet.
+        var partner = -1;
+        for j in 0..n {
+            let y = ctx.ir_vars[now.flow_vars + j];
+            if j == k || y.register < 0 || y.parameter >= 0 || (j < 64 && (partnered >> j) & 1 != 0) { continue; }
+            var ok = true;
+            for q in w0..(w1 + 1) {
+                let b = ctx.flow_order[q];
+                if !live_into(b, now.flow_vars + j) || block_touches(b, j) { ok = false; }
+            }
+            if ok { partner = j; break; }
+        }
+        if partner < 0 { continue; }
+        let pr = ctx.ir_vars[now.flow_vars + partner].register;
+        if ctx.ir_vars[now.flow_vars + partner].slot < 0 { ctx.ir_vars[now.flow_vars + partner].slot = now.flow_slots; now.flow_slots++; }
+        if partner < 64 { partnered |= (1 as u64) << partner; }
+        for q in w0..(w1 + 1) {
+            let row = (ctx.flow_order[q] - now.flow_blocks) * n;
+            ctx.flow_loc[row + k] = pr;
+            ctx.flow_loc[row + partner] = -1;
+        }
+        changed = true;
+    }
+    // A block a branch alone reaches, outside the loop, where every register
+    // holds a variable live into it: the one it reads last stores at its
+    // start.
+    var all = 0;
+    for r in [RAX, RCX, RDX, RBX, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15] { if !(r == RCX && now.asm_cl) { all |= 1 << r; } }
+    for q in now.flow_order..ctx.flow_order.len {
+        let b = ctx.flow_order[q];
+        let blk = ctx.ir_blocks[b];
+        if blk.depth > 0 || ctx.flow_preds[b - now.flow_blocks] != 1 { continue; }
+        var pred = -1;
+        for q2 in now.flow_order..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q2]]; if c.target == b || c.other == b { pred = ctx.flow_order[q2]; } }
+        if pred < 0 || ctx.ir_blocks[pred].other < 0 { continue; }
+        var held = 0;
+        for j in 0..n { if live_into(b, now.flow_vars + j) && loc_in(b, j) >= 0 { held |= 1 << loc_in(b, j); } }
+        if held & all != all { continue; }
+        // The variable whose first reader comes last.
+        var victim = -1; var latest = -1;
+        for j in 0..n {
+            if !live_into(b, now.flow_vars + j) || loc_in(b, j) < 0 { continue; }
+            var first = blk.last + 1;
+            var i = blk.first;
+            while i <= blk.last {
+                let x = ctx.ir_values[i];
+                for o in [x.a, x.b, x.c] { if o.past > 0 && ctx.ir_values[the_value(o)].op == IR_GET && ctx.ir_values[the_value(o)].index == j && i < first { first = i; } }
+                i++;
+            }
+            if first > latest { latest = first; victim = j; }
+        }
+        if victim < 0 { continue; }
+        if ctx.ir_vars[now.flow_vars + victim].slot < 0 { ctx.ir_vars[now.flow_vars + victim].slot = now.flow_slots; now.flow_slots++; }
+        ctx.flow_loc[(b - now.flow_blocks) * n + victim] = -1;
+        changed = true;
+    }
+    if !changed { ctx.flow_loc.resize(0); }
+    return changed;
+}
+// Whether block b reads variable k at its start or keeps a value of it.
+fn block_touches(b: i64, k: i64) -> bool {
+    let blk = ctx.ir_blocks[b];
+    var i = blk.first;
+    while i <= blk.last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_KEEP && x.index == k { let y = ctx.ir_values[the_value(x.a)]; if !(y.op == IR_GET && y.index == k) { return true; } }
+        if x.op != IR_KEEP {
+            for o in [x.a, x.b, x.c] { if o.past > 0 && ctx.ir_values[the_value(o)].op == IR_GET && ctx.ir_values[the_value(o)].index == k { return true; } }
+        }
+        i++;
+    }
+    return false;
+}
+
 // Whether variable v lives in memory: in a slot of its own, or in its
 // argument's slot of the caller's frame.
 fn in_memory(v: i64) -> bool {

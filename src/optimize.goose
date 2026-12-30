@@ -1516,29 +1516,42 @@ fn optimize_function(first: i64, last: ValueId) -> ValueId {
 // old one; every other value's new value cleared.
 fn copied_leaves(first: i64, last: i64) {
     var i = first;
-    while i <= last {
-        let x = ctx.ir_values[i];
-        ctx.ir_values[i].map = MaybeValue {};
-        if x.op == IR_PARAM || x.op == IR_GET || x.op == IR_RESULT {
-            // A variable that lives in memory is loaded where it is read.
-            let op = if x.op == IR_GET && in_memory(now.flow_vars + x.index) { IR_LOAD } else { x.op };
-            let n = ir_value(IrValue { op: op, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index });
-            ctx.ir_values[i].map = some_value(n);
+    while i <= last { ctx.ir_values[i].map = MaybeValue {}; i++; }
+    // The registers' values first, then the loads of variables in memory: an
+    // assembly block takes a register as free where no value before it holds
+    // one (x86's register_free), so a load among the registers' values could
+    // take the register of one after it (B2.5: flow_residency's loads of a
+    // word at a block's end took the register of a word passing through).
+    for pass in 2 {
+        i = first;
+        while i <= last {
+            let x = ctx.ir_values[i];
+            if x.op == IR_PARAM || x.op == IR_GET || x.op == IR_RESULT {
+                // A variable that lives in memory is loaded where it is read.
+                let load = x.op == IR_GET && entry_mem(x.index);
+                if load == (pass == 1) {
+                    let n = ir_value(IrValue { op: if load { IR_LOAD } else { x.op }, bits: x.bits, signed: x.signed, boolean: x.boolean, index: x.index });
+                    ctx.ir_values[i].map = some_value(n);
+                }
+            }
+            i++;
         }
-        i++;
     }
 }
 // The value among the leaves copied from now.opt_first on that is variable
 // v's at the block's start, made where there is none.
 fn block_leaf(index: i64) -> ValueId {
+    // B2.5: a variable in memory at the block's entry is loaded (where it is
+    // read: placed's loads of slots), not a register's value.
+    let load = entry_mem(index);
     var i = now.opt_first;
     while i < ctx.ir_values.len {
         let x = ctx.ir_values[i];
-        if x.op == IR_GET && x.index == index { return i as ValueId; }
+        if (x.op == IR_GET || x.op == IR_LOAD) && x.index == index && (x.op == IR_LOAD) == load { return i as ValueId; }
         i++;
     }
     let v = ctx.ir_vars[now.flow_vars + index];
-    return ir_value(IrValue { op: IR_GET, bits: v.bits, signed: v.signed, boolean: v.boolean, index: index });
+    return ir_value(IrValue { op: if load { IR_LOAD } else { IR_GET }, bits: v.bits, signed: v.signed, boolean: v.boolean, index: index });
 }
 // Rebuilds block b, as optimize_function a function, after its values in
 // ctx.ir_values: its leaves first, then what its roots read, then its
@@ -1601,7 +1614,7 @@ fn optimize_block(b: i64) -> ValueId {
     }
     for k in 0..(ctx.ir_vars.len - now.flow_vars) {
         // A variable in memory that the block leaves as it was stays there.
-        if vs_has(blk.live_out, now.flow_vars + k) && !vs_has(kept, now.flow_vars + k) && !in_memory(now.flow_vars + k) {
+        if vs_has(blk.live_out, now.flow_vars + k) && !vs_has(kept, now.flow_vars + k) && !(entry_mem(k) && exit_mem(k)) {
             let v = ctx.ir_vars[now.flow_vars + k];
             ir_value(IrValue { op: IR_KEEP, bits: v.bits, signed: v.signed, a: some_value(block_leaf(k)), boolean: v.boolean, index: k });
         }
@@ -1622,7 +1635,7 @@ fn flush_memory_keeps(first: i64, last: i64, done: bool[>..<]&) {
     var i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        if x.op == IR_KEEP && !done[i - first] && in_memory(now.flow_vars + x.index) && ctx.ir_values[the_value(x.a)].map.past > 0 {
+        if x.op == IR_KEEP && !done[i - first] && exit_mem(x.index) && ctx.ir_values[the_value(x.a)].map.past > 0 {
             done[i - first] = true;
             ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: ctx.ir_values[the_value(x.a)].map, boolean: x.boolean, index: x.index });
         }
@@ -1745,7 +1758,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
             let v = placed(the_value(x.a), order);
             // A variable in memory is stored as soon as its value is there,
             // which frees its register.
-            if x.op == IR_KEEP && in_memory(now.flow_vars + x.index) && !kept[k - first] { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(v), boolean: x.boolean, index: x.index }); }
+            if x.op == IR_KEEP && exit_mem(x.index) && !kept[k - first] { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(v), boolean: x.boolean, index: x.index }); }
         }
         i++;
     }
@@ -1757,7 +1770,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
     i = first;
     while i < last {
         let x = ctx.ir_values[i];
-        let memory = x.op == IR_KEEP && in_memory(now.flow_vars + x.index);
+        let memory = x.op == IR_KEEP && exit_mem(x.index);
         if (x.op == IR_KEEP && !memory) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index }); }
         i++;
     }

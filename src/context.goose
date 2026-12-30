@@ -73,6 +73,11 @@ root struct Compiler {
     island_reads: SymbolId[>..<] = [],
     flow_islands: i64[>..<] = [],
     asm_islands: i64[>..<] = [],
+    // B2.5: each block's own place of each variable at its entry
+    // (flow.goose's loc_in; empty where every variable keeps its own), and
+    // the blocks' counts of predecessors.
+    flow_loc: i64[>..<] = [],
+    flow_preds: i64[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -287,6 +292,16 @@ struct Progress {
     // the one being written is one.
     flow_loop_tests: i64 = 0,
     asm_loop_test: bool = false,
+    // B2.5: the block being optimized, scheduled or assembled (-1 for none),
+    // and flow_residency turned off for a function lowered again.
+    cur_block: i64 = -1,
+    flow_no_residency: bool = false,
+    flow_resident_failed: bool = false,
+    // B2.5: the measuring run's count of the loops' instructions and of those
+    // that touch a stack slot.
+    flow_counting: bool = false,
+    loop_insns: i64 = 0,
+    loop_slot_insns: i64 = 0,
     // Development switches (--x=N), off by default.
     asm_x: i64 = 0,
 }
