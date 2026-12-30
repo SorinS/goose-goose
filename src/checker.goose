@@ -229,7 +229,7 @@ fn store_in_array(value: Value, array: Value, scope: ScopeId, token: TokenId) {
         }
     }
 }
-fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId, balanced: bool, at_call: bool) {
+fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId, balanced: bool, at_call: bool, site: NodeId, op: const u8[:]) {
     let shrunk = some_symbol(root); let shape = some_type(element);
     // A shrink of the first parameter's array, in its own function.
     let current = now.checking_function.past;
@@ -237,7 +237,7 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
         let first = first_child(ctx.specializations[current - 1].parameters);
         if first.past > 0 && ctx.nodes[the_node(first)].symbol == shrunk { ctx.specializations[current - 1].shrinks_out = true; }
     }
-    for s in ctx.symbols {
+    for s, i in ctx.symbols {
         if balanced && at_call { continue; }
         if s.kind != 2 || s.state != 2 || s.ty.past == 0 || !scope_contains(s.scope, scope) { continue; }
         let ty = the_type(s.ty);
@@ -253,8 +253,17 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
         // its binding said for good (spec 5.1): nothing writes its slot.
         let settled = view && s.flags & 1 == 0 && (ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].flags & 1 != 0);
         let held = !settled && s.held.past > 0 && ((root_depth(s.held) >= root_depth(shrunk) && holds_view_of(ty, shape)) || (s.held == shrunk && holds_view_of(ty, bytes)));
+        // goose ends a view's life at its last use (spec 5.1, 5.2).
         if direct_view || held {
-            error_at(token, str("shrink may invalidate '", ctx.tokens[s.token].text, "'; this checker conservatively keeps views live to scope exit"));
+            let live = view_liveness(i as SymbolId, site);
+            // goose's error where it views the array itself, and a call
+            // passes the array: a holder's contents, which this checker
+            // never empties, and a bound only its roots by depth give, may
+            // well be of another array.
+            let exact = direct_view && s.root == shrunk && !s.inexact && (!at_call || passes_array(site, shrunk));
+            if live == 1 && exact { shrink_error(token, root, i as SymbolId, op); }
+            if live == 1 { error_at(token, str("not supported by goose-goose yet: a shrink while ", ctx.tokens[s.token].text, " is used after it, which may refer into the array as far as this checker's roots tell")); }
+            if live == 2 { error_at(token, str("not supported by goose-goose yet: a shrink while ", ctx.tokens[s.token].text, " may still be used: this checker cannot find its last use")); }
         }
     }
     // The for loops around the shrink walk the views they iterate in place
@@ -281,11 +290,215 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
         now.effect_revision++;
     }
 }
-fn shrink_array(array: Value, scope: ScopeId, token: TokenId, balanced: bool) {
+// Whether a call passes an array itself: a name of it, or & of one.
+fn passes_array(call: NodeId, array: MaybeSymbol) -> bool {
+    if ctx.nodes[call].tag != N_CALL { return false; }
+    var e = ctx.nodes[call].first.past;
+    while e > 0 {
+        var a = ctx.nodes[ctx.edges[e - 1].value];
+        if a.tag == N_UNARY && ctx.tokens[a.token].text == "&" && a.a.past > 0 { a = ctx.nodes[the_node(a.a)]; }
+        if a.tag == N_NAME && a.symbol == array { return true; }
+        e = ctx.edges[e - 1].next.past;
+    }
+    return false;
+}
+// goose's words for a shrink (op: "pop", "assign", "call f, which
+// shrinks", ...) while a view of the array, or a holder of views, may still
+// be read: of a grow-only array (spec 5.1), of a grow-shrink one (5.2).
+fn shrink_error(at: TokenId, root: SymbolId, view: SymbolId, op: const u8[:]) {
+    let array = ctx.tokens[ctx.symbols[root].token].text;
+    let bound = ctx.tokens[ctx.symbols[view].token];
+    let name = bound.text;
+    let owner = ctx.types[decay(Value { ty: symbol_type(root) }).ty];
+    if owner.kind == T_ARRAY && owner.flags == 3 { error_at(at, str("cannot ", op, " ", array, " while ", name, " is still used: it may hold a reference or slice into it (§5.1)")); }
+    error_at(at, str("cannot ", op, " ", array, " while ", name, " (bound at ", ctx.sources[bound.file].path, ":", bound.line, ") is still used: it may refer into ", array, " (§5.2)"));
+}
+// Whether a view, or a holder of views, is read after the shrink at site,
+// as goose ends a view's life at its last use (spec 5.1, 5.2): 0 where it
+// is not, 1 where it is, 2 where this checker cannot tell. A global's is
+// read after; a local's or a parameter's of the function being checked is
+// read where the rest of the shrink's statement, a statement after it that
+// control reaches, or another turn of a loop around it names it before its
+// block (a parameter's: the body) ends. One that a nested function names,
+// or that a reference to a slot of a slice or a reference, or anything
+// rooted at it or holding what it holds, may read, it cannot tell.
+fn view_liveness(view: SymbolId, site: NodeId) -> i64 {
+    let checking = now.checking_function.past;
+    let decl = ctx.symbols[view].decl;
+    if ctx.symbols[view].scope == 0 { return 1; }
+    if checking == 0 || ctx.scopes[ctx.symbols[view].scope].function != now.checking_function || decl.past == 0 { return 2; }
+    let parameter = ctx.nodes[the_node(decl)].tag == N_PARAM;
+    if !parameter && ctx.nodes[the_node(decl)].tag != N_BIND { return 2; }
+    for other, i in ctx.symbols {
+        if other.kind != 2 || other.ty.past == 0 || i as SymbolId == view { continue; }
+        let t = ctx.types[the_type(other.ty)];
+        if t.kind == T_REFERENCE && (ctx.types[the_type(t.element)].kind == T_SLICE || ctx.types[the_type(t.element)].kind == T_REFERENCE) && other.scope != 0 && ctx.scopes[other.scope].function == now.checking_function { return 2; }
+        if other.root == some_symbol(view) || other.held == some_symbol(view) { return 2; }
+    }
+    let body = ctx.specializations[checking - 1].body;
+    if body.past == 0 { return 2; }
+    let name = ctx.symbols[view].token;
+    if names_in_functions(the_node(body), name) { return 2; }
+    let state = live_walk(the_node(body), site, name, if parameter { the_node(body) } else { the_node(decl) }, ctx.tokens[ctx.nodes[site].token].offset);
+    if state == LIVE_USED { return 1; }
+    if state == LIVE_RETURNED || state == LIVE_DEAD { return 0; }
+    return 2;
+}
+// What control does after a subtree holding the shrink (live_walk): the
+// subtree does not hold it; the view is read; control goes on after it;
+// it returns, breaks, continues; the view's block has ended.
+const LIVE_NOT_HERE = 0;
+const LIVE_USED = 1;
+const LIVE_FLOW = 2;
+const LIVE_RETURNED = 3;
+const LIVE_BROKE = 4;
+const LIVE_CONTINUED = 5;
+const LIVE_DEAD = 6;
+recursive fn live_walk(n: NodeId, site: NodeId, name: TokenId, decl: NodeId, at: i64) -> i64 {
+    if n == site { return LIVE_FLOW; }
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNCTION { return LIVE_NOT_HERE; }
+    if x.tag == N_BLOCK {
+        // The view's block: the one its binding is a statement of, or for a
+        // parameter the body (decl).
+        var declaring = n == decl;
+        var e = x.first.past;
+        while e > 0 {
+            let t = ctx.edges[e - 1].value;
+            if t == decl { declaring = true; }
+            let state = live_walk(t, site, name, decl, at);
+            if state != LIVE_NOT_HERE {
+                if state == LIVE_USED || state == LIVE_DEAD { return state; }
+                if state == LIVE_FLOW && site_in_expression(t, site) && names_after(t, name, at) { return LIVE_USED; }
+                var result = state;
+                // A break or a continue a later statement may take goes on
+                // past this block, whatever the statements after it do.
+                var escapes = false;
+                var f = ctx.edges[e - 1].next.past;
+                while f > 0 && result == LIVE_FLOW {
+                    let u = ctx.edges[f - 1].value;
+                    if names_view(u, name) { return LIVE_USED; }
+                    result = statement_exit(u);
+                    if result == LIVE_FLOW && leaves_loop(u) { escapes = true; }
+                    f = ctx.edges[f - 1].next.past;
+                }
+                // The block's value, which may itself leave it.
+                if result == LIVE_FLOW && x.a.past > 0 {
+                    if names_view(the_node(x.a), name) { return LIVE_USED; }
+                    result = statement_exit(the_node(x.a));
+                    if result == LIVE_FLOW && leaves_loop(the_node(x.a)) { escapes = true; }
+                }
+                if escapes { result = LIVE_FLOW; }
+                return if declaring { LIVE_DEAD } else { result };
+            }
+            e = ctx.edges[e - 1].next.past;
+        }
+        if x.a.past > 0 {
+            let state = live_walk(the_node(x.a), site, name, decl, at);
+            if state == LIVE_NOT_HERE { return state; }
+            if state == LIVE_FLOW && site_in_expression(the_node(x.a), site) && names_after(the_node(x.a), name, at) { return LIVE_USED; }
+            return if declaring && state != LIVE_USED { LIVE_DEAD } else { state };
+        }
+        return LIVE_NOT_HERE;
+    }
+    var state = LIVE_NOT_HERE;
+    var at_condition = false;
+    for sub in [x.a, x.b, x.c] {
+        if state == LIVE_NOT_HERE && sub.past > 0 {
+            state = live_walk(the_node(sub), site, name, decl, at);
+            if state != LIVE_NOT_HERE && sub == x.a { at_condition = true; }
+        }
+    }
+    var e = x.first.past;
+    while state == LIVE_NOT_HERE && e > 0 { state = live_walk(ctx.edges[e - 1].value, site, name, decl, at); e = ctx.edges[e - 1].next.past; }
+    if state == LIVE_NOT_HERE || state == LIVE_USED || state == LIVE_DEAD || state == LIVE_RETURNED { return state; }
+    // An assignment's target is written after its value is computed.
+    if x.tag == N_ASSIGN && !at_condition && x.a.past > 0 && names_view(the_node(x.a), name) { return LIVE_USED; }
+    // After an if's condition, either branch.
+    if x.tag == N_IF && at_condition && state == LIVE_FLOW {
+        if (x.b.past > 0 && names_view(the_node(x.b), name)) || (x.c.past > 0 && names_view(the_node(x.c), name)) { return LIVE_USED; }
+        return LIVE_FLOW;
+    }
+    // A block a break leaves; a continue goes on to the loop around it.
+    if x.tag == N_EARLY { return if state == LIVE_BROKE { LIVE_FLOW } else { state }; }
+    if x.tag == N_WHILE || x.tag == N_LOOP || x.tag == N_FOR {
+        if state == LIVE_BROKE { return LIVE_FLOW; }
+        // Another turn: the loop's condition and body.
+        if names_view(n, name) { return LIVE_USED; }
+        return LIVE_FLOW;
+    }
+    return state;
+}
+// How a statement after the shrink ends, by its form: a return (or a call
+// of abort or exit) leaves the function, a break or a continue its loop;
+// anything else is taken to complete.
+fn statement_exit(n: NodeId) -> i64 {
+    var x = ctx.nodes[n];
+    if x.tag == N_EXPR_STMT && x.a.past > 0 { x = ctx.nodes[the_node(x.a)]; }
+    if x.tag == N_RETURN { return LIVE_RETURNED; }
+    if x.tag == N_BREAK { return LIVE_BROKE; }
+    if x.tag == N_CONTINUE { return LIVE_CONTINUED; }
+    if x.tag == N_CALL && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_NAME {
+        let callee = ctx.tokens[ctx.nodes[the_node(x.a)].token].text;
+        if callee == "abort" || callee == "exit" { return LIVE_RETURNED; }
+    }
+    return LIVE_FLOW;
+}
+// Whether a subtree names the view (by its name, wherever: a later name of
+// the same spelling is taken for it).
+recursive fn names_view(n: NodeId, name: TokenId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_NAME && x.flags & 1 == 0 && same_name(x.token, name) { return true; }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && names_view(the_node(sub), name) { return true; } }
+    var e = x.first.past;
+    while e > 0 { if names_view(ctx.edges[e - 1].value, name) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+// Whether a break or a continue in a statement may leave the loops and
+// blocks around it: one not inside a loop or a function of its own.
+recursive fn leaves_loop(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_BREAK || x.tag == N_CONTINUE { return true; }
+    if x.tag == N_WHILE || x.tag == N_FOR || x.tag == N_LOOP || x.tag == N_FUNCTION { return false; }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && leaves_loop(the_node(sub)) { return true; } }
+    var e = x.first.past;
+    while e > 0 { if leaves_loop(ctx.edges[e - 1].value) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+// Whether the shrink is in a statement's own expression, not in a block,
+// a loop or a branch of it, whose levels follow what comes after it.
+recursive fn site_in_expression(n: NodeId, site: NodeId) -> bool {
+    if n == site { return true; }
+    let x = ctx.nodes[n];
+    if x.tag == N_BLOCK || x.tag == N_WHILE || x.tag == N_LOOP || x.tag == N_FOR || x.tag == N_EARLY || x.tag == N_IF || x.tag == N_FUNCTION { return false; }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && site_in_expression(the_node(sub), site) { return true; } }
+    var e = x.first.past;
+    while e > 0 { if site_in_expression(ctx.edges[e - 1].value, site) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+// Whether a subtree names the view after a place in the source.
+recursive fn names_after(n: NodeId, name: TokenId, at: i64) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_NAME && x.flags & 1 == 0 && same_name(x.token, name) && ctx.tokens[x.token].offset > at { return true; }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && names_after(the_node(sub), name, at) { return true; } }
+    var e = x.first.past;
+    while e > 0 { if names_after(ctx.edges[e - 1].value, name, at) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+// Whether a nested function in a subtree names the view.
+recursive fn names_in_functions(n: NodeId, name: TokenId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNCTION { return names_view(n, name); }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && names_in_functions(the_node(sub), name) { return true; } }
+    var e = x.first.past;
+    while e > 0 { if names_in_functions(ctx.edges[e - 1].value, name) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+fn shrink_array(array: Value, scope: ScopeId, token: TokenId, balanced: bool, site: NodeId, op: const u8[:]) {
     if array.root.past == 0 { error_at(token, "not supported by goose-goose yet: shrink through an unknown root"); }
     if now.checking_function.past == 0 && ctx.types[array.ty].flags == 3 { error_at(token, "cannot shrink a grow-only array in a global initializer"); }
     let element = the_type(element_type(array.ty));
-    check_shrink(the_symbol(array.root), element, scope, token, balanced, false);
+    check_shrink(the_symbol(array.root), element, scope, token, balanced, false, site, op);
     if array.inexact {
         // A merged root is an outlives bound, not a unique storage identity.
         // Keep effects for every compatible owned array inside that bound.
@@ -293,7 +506,7 @@ fn shrink_array(array: Value, scope: ScopeId, token: TokenId, balanced: bool) {
         for i in limit {
             let id = i as SymbolId;
             if some_symbol(id) != array.root && ctx.symbols[id].kind == 2 && ctx.symbols[id].ty == some_type(array.ty) && root_depth(some_symbol(id)) <= root_depth(array.root) {
-                check_shrink(id, element, scope, token, balanced, false);
+                check_shrink(id, element, scope, token, balanced, false, site, op);
             }
         }
     }
@@ -304,7 +517,7 @@ fn check_shrinks(callee: SpecId, call: NodeId, scope: ScopeId) {
     while e > 0 {
         let shrink = ctx.shrinks[e - 1];
         if !shrink.balanced && !ctx.nodes[call].standalone { error_at(ctx.nodes[call].token, "not supported by goose-goose yet: call that shrinks within a larger expression"); }
-        check_shrink(shrink.root, shrink.element, scope, ctx.nodes[call].token, shrink.balanced, true);
+        check_shrink(shrink.root, shrink.element, scope, ctx.nodes[call].token, shrink.balanced, true, call, str("call ", ctx.tokens[ctx.symbols[ctx.specializations[callee].symbol].token].text, ", which shrinks"));
         e = ctx.shrinks[e - 1].next.past;
     }
 }
@@ -1377,7 +1590,7 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         let op = ctx.tokens[x.token].text;
         let shift = op == "<<=" || op == ">>=";
         let rhs = check_expression(source, scope, if shift { MaybeType {} } else { some_type(dest.ty) });
-        if whole { check_whole_assignment(source, rhs, dest, place, scope, x.token); }
+        if whole { check_whole_assignment(source, rhs, dest, place, scope, x.token, n); }
         if !direct { check_stored_view(received(rhs, dest.ty), x.token); }
         // A shift's count is any integer, whatever the shifted type.
         if shift { if ctx.types[decay(rhs).ty].kind != T_INTEGER || ctx.types[dest.ty].kind != T_INTEGER { error_at(x.token, "integer shift operands required"); } }
@@ -1438,10 +1651,10 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
 // in their place: a fresh value, a copy, a fixed-size value, or a result a
 // call of several gave (a results variable's, moved); it may not use the
 // array, and the assignment shrinks the array.
-fn check_whole_assignment(source: NodeId, rhs: Value, dest: Value, place: SymbolId, scope: ScopeId, token: TokenId) {
+fn check_whole_assignment(source: NodeId, rhs: Value, dest: Value, place: SymbolId, scope: ScopeId, token: TokenId, site: NodeId) {
     let moved = ctx.nodes[source].tag == N_MEMBER && ctx.nodes[source].a.past > 0 && is_results_name(the_node(ctx.nodes[source].a)) && ctx.types[rhs.ty].kind != T_REFERENCE;
     if !moved && ctx.types[decay(rhs).ty].size_class > 0 && (rhs.place.past > 0 || ctx.types[rhs.ty].kind == T_REFERENCE) { error_at(ctx.nodes[source].token, "nonfixed storage is not copied implicitly; use copy or bind by reference"); }
-    shrink_array(dest, scope, token, false);
+    shrink_array(dest, scope, token, false, site, "assign");
     now.visit++;
     whole_assignment_uses(source, place, now.visit, MaybeSpec {});
 }
@@ -1905,11 +2118,11 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
                 let mark = ctx.symbols[the_symbol(ctx.nodes[length].symbol)];
                 balanced = mark.length_root == array.root && mark.length_type == some_type(array.ty) && ctx.scopes[mark.scope].function == now.checking_function && stable_array_path(the_node(ctx.nodes[callee].a));
             }
-            if !bounded { shrink_array(array, scope, token, balanced); }
+            if !bounded { shrink_array(array, scope, token, balanced, n, "resize"); }
             if count == 2 { let fill = second_child(n); let v = check_expression(fill, scope, some_type(element)); require_fit(fill, v, element); store_in_array(received(v, element), array, scope, token); }
             ctx.nodes[n].builtin = 12;
         } else {
-            if !bounded { shrink_array(array, scope, token, false); }
+            if !bounded { shrink_array(array, scope, token, false, n, name); }
             if count != 0 { error_at(token, str(name, " takes no arguments")); }
             if name == "pop" { ctx.nodes[n].builtin = 14; return Value { ty: element }; }
             ctx.nodes[n].builtin = 13;
@@ -2102,7 +2315,7 @@ recursive fn prepare_rendering(ty: TypeId, visit: i64, token: TokenId, readonly:
         }
         if ctx.specializations[id].shrinks_out && ctx.nodes[call].builtin == 22 {
             let builder = decay(value_of(the_node(first_child(call))));
-            if builder.root.past > 0 { check_shrink(the_symbol(builder.root), byte_type(), scope, token, false, true); }
+            if builder.root.past > 0 { check_shrink(the_symbol(builder.root), byte_type(), scope, token, false, true, call, str("call ", ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text, ", which shrinks")); }
         }
         return;
     }
