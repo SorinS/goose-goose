@@ -472,7 +472,12 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_STRING { v.ty = slice_type(byte_type(), true); v.readonly = true; }
     else if tag == N_NAME {
         let found = lookup(n, scope, 2);
-        if found.past == 0 { error_at(x.token, str("unknown variable '", ctx.tokens[x.token].text, "'")); }
+        if found.past == 0 {
+            // An enum's name, whose variants are values (spec 3.5).
+            let ty = lookup(n, scope, 1).past;
+            if ty > 0 && ctx.symbols[ty - 1].decl.past > 0 && ctx.nodes[the_node(ctx.symbols[ty - 1].decl)].tag == N_ENUM { error_at(x.token, "not supported by goose-goose yet: enum type checking"); }
+            error_at(x.token, str("unknown variable '", ctx.tokens[x.token].text, "'"));
+        }
         let s = the_symbol(found);
         if ctx.symbols[s].state != 2 { error_at(x.token, "variable read before initialization"); }
         ctx.nodes[n].symbol = found;
@@ -523,7 +528,8 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         let a = operand_of(check_expression(the_node(x.a), scope, down));
         // An if of constants on the right is wanted at the left's type.
         let right = the_node(x.b);
-        let wanted = if (constant_choice(right) || (arithmetic && op != "<<" && op != ">>")) && numeric(a.ty) { some_type(a.ty) } else { MaybeType {} };
+        let comparison = op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=";
+        let wanted = if (constant_choice(right) || ((arithmetic || comparison) && op != "<<" && op != ">>")) && numeric(a.ty) { some_type(a.ty) } else { MaybeType {} };
         let b = operand_of(check_expression(right, scope, wanted));
         if op == "&&" || op == "||" { require_fit(the_node(x.a), a, boolean_type()); require_fit(the_node(x.b), b, boolean_type()); v.ty = boolean_type(); }
         else if op == "==" || op == "!=" {
@@ -643,6 +649,11 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             v.place = MaybeSymbol {};
             if ctx.types[a.ty].kind != T_BOTTOM && ctx.types[b.ty].kind != T_BOTTOM { v.known = false; }
         }
+    } else if tag == N_EARLY && x.a.past > 0 && ctx.nodes[the_node(x.a)].a.past > 0 && !leaves_block(the_node(x.a)) {
+        // A `block` with a value that no break leaves gives its value, as
+        // the plain block it then is (spec 6.4).
+        ctx.nodes[n] = ctx.nodes[the_node(x.a)];
+        return check_expression(n, scope, expected);
     } else if tag == N_WHILE || tag == N_FOR || tag == N_LOOP || tag == N_EARLY { v = check_loop(n, scope); }
     else if tag == N_RETURN {
         if now.checking_function.past == 0 { error_at(x.token, "return outside a function"); }
@@ -1570,6 +1581,17 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     now.break_seen = outer_break;
     if x.tag == N_LOOP && !broke { return Value { ty: bottom_type() }; }
     return Value {};
+}
+// Whether a break leaves the block around a body: one not inside a loop,
+// a block or a function of its own.
+recursive fn leaves_block(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_BREAK { return true; }
+    if x.tag == N_WHILE || x.tag == N_FOR || x.tag == N_LOOP || x.tag == N_EARLY || x.tag == N_FUNCTION { return false; }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && leaves_block(the_node(sub)) { return true; } }
+    var e = x.first.past;
+    while e > 0 { if leaves_block(ctx.edges[e - 1].value) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
 }
 // A bound of a typed for binder's range (spec 6.5): a value of its type,
 // or for the end, where the type is narrower than 64 bits, one past its
