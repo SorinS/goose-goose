@@ -1138,9 +1138,10 @@ reader (scripts/nasm-bytes-check.sh with GRAKEN, 430 calls through their
 relocations).
 
 **goose-goose's own bounds checks.** goose check --claims (goose
-v2026.7-109) proves 2,629 of goose-goose's 3,075 index checks, where it
-proved 2,453 of 2,901 on B2.4; the backend keeps 427 of 1,917, five fewer
-than the 432 of 1,754 it kept, with B2.5's code in it. The layout's
+v2026.7-109) proved 2,629 of goose-goose's 3,075 index checks on B2.5's
+own branch (with B2.4's front end), where it proved 2,453 of 2,901 on
+B2.4; the backend keeps 427 of 1,917, five fewer than the 432 of 1,754 it
+kept, with B2.5's code in it. The layout's
 blocks are `BlockId`s and the function's marks `upto` types, as the front
 end's tables are typed; flow_residency keeps its per-variable and
 per-block counts in the variables' and blocks' records, and a chosen
@@ -1280,8 +1281,9 @@ test took 47 s, and takes 1.1).
 
 The front end keeps the bounds checks goose proves at what they were:
 `goose check --claims src/main.goose` keeps 448 of the whole compiler's
-3,549 index checks, as many as before F2 (of 3,157), and in the checker,
-types, generics and render files none, in the parser F1's two.
+3,549 index checks with B2.4's backend, as many as before F2 (of 3,157),
+and 446 of 3,723 with B2.5's; in the checker, types, generics and render
+files none, in the parser F1's two.
 
 ## goose's test suite
 
