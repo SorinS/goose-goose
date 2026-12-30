@@ -485,7 +485,7 @@ func attForm(mnemonic string, ops []operand) (string, [][]string, error) {
 	switch {
 	case mnemonic == "xchg":
 		return "", nil, fmt.Errorf("nasm swaps xchg's register operands")
-	case mnemonic == "imul" && len(ops) == 2 && !ops[1].reg:
+	case mnemonic == "imul" && len(ops) == 2 && ops[1].imm != nil:
 		return "", nil, fmt.Errorf("nasm writes imul r, imm as imul r, r, imm: write the three operands")
 	case mnemonic == "mov" && len(ops) == 2 && ops[0].reg && ops[0].bits == 64 && ops[1].imm != nil && !ops[1].imm.neg && ops[1].imm.mag < 1<<32:
 		return "", nil, fmt.Errorf("nasm writes mov r64, n for 0 <= n < 2^32 as mov r32, n: write the 32-bit destination")

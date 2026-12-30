@@ -1138,11 +1138,13 @@ fn select_binary(i: i64) {
     let mnemonic = x86_mnemonic(x.op);
     let logic = x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
     // A load fused here: the instruction's memory operand (B2.3).
-    if ctx.ir_values[a].op == IR_MLOAD && ctx.ir_values[a].fused && commutes { let t = a; a = b; b = t; }
-    if ctx.ir_values[b].op == IR_MLOAD && ctx.ir_values[b].fused {
+    let fused_a = (ctx.ir_values[a].op == IR_MLOAD || ctx.ir_values[a].op == IR_LOAD) && ctx.ir_values[a].fused;
+    if fused_a && commutes { let t = a; a = b; b = t; }
+    if (ctx.ir_values[b].op == IR_MLOAD || ctx.ir_values[b].op == IR_LOAD) && ctx.ir_values[b].fused {
         let ra = operand_register(a, i, width);
         now.asm_scratch |= 1 << ra;
-        let addr = place_address_at(b, i);
+        // B2.6: a variable's slot (fuse_memory), or the place.
+        let addr = if ctx.ir_values[b].op == IR_LOAD { variable_address(ctx.ir_values[b].index) } else { place_address_at(b, i) };
         let d = in_place(a, ra, i, width);
         x86(mnemonic, str(x86_register(d, width), ", ", addr));
         wrote(d, width);
@@ -2294,27 +2296,44 @@ fn fuse_memory(first: i64, last: i64) {
         let x = ctx.ir_values[i];
         let logic = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR;
         if x.read && !x.fused && logic || (x.read && !x.fused && x.op == IR_MUL) {
-            for k in 2 {
-                if k == 0 && x.op == IR_SUB { continue; }
-                let operand = if k == 0 { x.a } else { x.b };
+            // B2.6: or a variable's load from its slot (IR_LOAD), as clang
+            // reads a spilled word (crowd's add ecx, [rbp-44]); an element's
+            // load first, which would otherwise take a register (ChaCha20's
+            // block: its last additions, x[i] + state[i]).
+            var done = false;
+            for k in 4 {
+                if done || ((k == 0 || k == 2) && x.op == IR_SUB) { continue; }
+                let operand = if k == 0 || k == 2 { x.a } else { x.b };
                 if operand.past == 0 { continue; }
                 let l = the_value(operand);
                 let z = ctx.ir_values[l];
-                if z.op == IR_MLOAD && z.readers == 1 && !z.fused && !z.boolean && (z.bits == 32 || z.bits == 64) && x86_width(x) == z.bits && no_store_between(l, i) && !load_between(l, i) {
+                let slot_load = k >= 2 && z.op == IR_LOAD && (ctx.ir_vars[now.flow_vars + z.index].slot >= 0 || ctx.ir_vars[now.flow_vars + z.index].stack_param >= 0) && no_keep_between(z.index, l, i);
+                if ((k < 2 && z.op == IR_MLOAD) || slot_load) && z.readers == 1 && !z.fused && !z.boolean && (z.bits == 32 || z.bits == 64) && x86_width(x) == z.bits && no_store_between(l, i) && !load_between(l, i) {
                     // The other operand in a register (not a constant), and,
                     // where the operation commutes, read no later in the
                     // block: else the load is the result's register and the
                     // operation reads the other (chacha_state's quarter: mov
                     // r9d, [rdi+rsi*4]; add r9d, eax, as clang writes it,
                     // not a copy of eax and an add of memory).
-                    let o = the_value(if k == 0 { x.b } else { x.a });
+                    let o = the_value(if k == 0 || k == 2 { x.b } else { x.a });
                     let other = ctx.ir_values[o];
-                    if other.op != IR_CONST && !other.fused && (x.op == IR_SUB || !read_after(o, i, last)) { ctx.ir_values[l].fused = true; break; }
+                    if other.op != IR_CONST && !other.fused && (x.op == IR_SUB || !read_after(o, i, last)) { ctx.ir_values[l].fused = true; done = true; }
                 }
             }
         }
         i++;
     }
+}
+// B2.6: whether no store of variable k (its block result, stored where it
+// is computed) lies between its load l and instruction i.
+fn no_keep_between(k: i64, l: ValueId, i: i64) -> bool {
+    var j = (l as i64) + 1;
+    while j < i {
+        let y = ctx.ir_values[j];
+        if y.op == IR_KEEP && y.index == k { return false; }
+        j++;
+    }
+    return true;
 }
 // Whether a load the selection emits lies between load l and instruction i:
 // a load fused into i would be issued after it (arrays' inner_get: words[i]
