@@ -103,6 +103,7 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
         let d = ctx.ir_blocks[now.cur_block].depth;
         now.flow_cost += if d <= 0 { 1 } else if d == 1 { 8 } else if d == 2 { 64 } else { 512 };
     }
+    if now.flow_counting && now.cur_block >= 0 { ctx.ir_blocks[now.cur_block].insns += 1; }
     if now.flow_counting && now.cur_block >= 0 && ctx.ir_blocks[now.cur_block].depth > 0 {
         now.loop_insns++;
         var k = 0;
@@ -3672,12 +3673,38 @@ fn flow_loops_why() -> const u8[:] {
     // range_u32 8.6). Loops of 24 or more (roomy's 32, mix's 43, ChaCha20's
     // 102) and loops of 2^16 constant trips or more (fnv's main, 8
     // instructions, 2^26 trips) timed even or faster.
+    // B2.6: a short loop unrolled (flow_unrolled) is one loop of its
+    // remainder's and its unrolled turns' blocks, which moves where its
+    // copies fold (its unrolled turns no more than twice its remainder's
+    // instructions: an affine step, h * K + 1 eight times one imul and one
+    // add), its trips unknown and its binding 32 or 64 bits wide: the gate
+    // timed those even with clang's code or faster (countdown's range_u32
+    // 0.95, regs' fib_pair 0.96, swap2 1.00), where those whose copies do
+    // not fold, or of few or known trips, or narrow, were slower (countdown's
+    // range_i64 1.07, big_const 2.6, loops' for_u16 1.12, for_i32 1.58).
+    // Else it counts as a loop of its unrolled turns' instructions over the
+    // factor.
     var loops = 0; var long_runs = true;
+    var rem_insns = 0; var main_insns = 0; var unrolled = false; var composed = true; var factor = 1;
     for k in fo..ctx.flow_order.len {
         let blk = ctx.ir_blocks[ctx.flow_order[k]];
-        if blk.header { loops++; if blk.trips < 65536 { long_runs = false; } }
+        if blk.unrolled == 1 { rem_insns += blk.insns; }
+        if blk.unrolled == 2 { main_insns += blk.insns; }
+        if blk.header && blk.unrolled == 2 {
+            unrolled = true;
+            if blk.factor > factor { factor = blk.factor; }
+            if blk.trips >= 0 || blk.narrow { composed = false; }
+        }
+        if blk.header && blk.unrolled == 0 { loops++; if blk.trips < 65536 { long_runs = false; } }
     }
-    if now.loop_insns < 24 * loops && !long_runs && now.asm_x & 2048 == 0 { return "eligibility: a loop of few instructions a turn and few turns, which the C compilers unroll or close"; }
+    var effective = now.loop_insns - rem_insns - main_insns;
+    if unrolled {
+        loops++;
+        long_runs = false;
+        if composed && rem_insns > 0 && main_insns <= 2 * rem_insns { effective += 24; }
+        else { effective += main_insns / factor; }
+    }
+    if effective < 24 * loops && !long_runs && now.asm_x & 2048 == 0 { return "eligibility: a loop of few instructions a turn and few turns, which the C compilers unroll or close"; }
     return "";
 }
 // Whether a variable kept by `keep` in a loop's block changes by a
@@ -3958,6 +3985,8 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     now.flow_setcc = 0; now.flow_branches = 0; now.flow_loop_tests = 0; now.flow_cmovs = 0; now.flow_panics = 0; now.flow_panic_kinds = 0;
     now.loop_insns = 0; now.loop_slot_insns = 0; now.flow_counting = true;
     now.flow_spills = 0; now.flow_cost = 0;
+    let fb = now.flow_blocks;
+    for q in fb..ctx.ir_blocks.len { ctx.ir_blocks[q].insns = 0; }
     let measured = flow_dry_run(entry);
     now.flow_counting = false;
     if !measured { now.flow_mode = false; return false; }

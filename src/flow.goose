@@ -159,6 +159,14 @@ struct IrBlock {
     trips: i64 = -1,
     // B2.5: how many of the layout's blocks go to it (flow_residency).
     preds: i64 = 0,
+    // B2.6: a block of a short loop unrolled (flow_unrolled): 1 of the
+    // remainder's loop, 2 of the unrolled turns'; the unrolled header's
+    // factor, and whether the loop's binding is narrower than 32 bits; and
+    // the block's instructions in the measuring run (flow_loops_why).
+    unrolled: i64 = 0,
+    factor: i64 = 0,
+    narrow: bool = false,
+    insns: i64 = 0,
 }
 // A set of the function's variables, variable now.flow_vars + k at bit k %
 // 64 of word k / 64: since B2.4 an inlined callee's parameters and locals
@@ -1840,9 +1848,52 @@ fn flow_unroll_factor(body: MaybeNode, lo: ValueId, hi: ValueId, signed: bool) -
     let l = ctx.ir_values[lo]; let h = ctx.ir_values[hi];
     if l.op == IR_CONST && h.op == IR_CONST && flow_trips(l.constant, h.constant, signed) >= 65536 { return 0; }
     let size = estimate_nodes(body);
-    if size <= 16 { return 8; }
-    if size <= 40 { return 4; }
-    return 0;
+    var u = 0;
+    if size <= 16 { u = 8; } else if size <= 40 { u = 4; }
+    // Not where its trips are known to be at most u (rcx_loop's b & 7, a
+    // remainder alone; for_i32's 4 - ((a & 7) - 4)), where clang unrolls it
+    // whole with an exit after each copy, which this lowering does not.
+    let most = trips_at_most(lo, hi, signed);
+    if most >= 0 && most <= u { return 0; }
+    return u;
+}
+// The most trips a loop from lo to hi can make, where the bounds' forms
+// tell it (a constant, a value masked with a constant, plus a constant, a
+// logical right shift), or -1.
+fn trips_at_most(lo: ValueId, hi: ValueId, signed: bool) -> i64 {
+    let a = value_range(lo, signed, 0); let b = value_range(hi, signed, 0);
+    if !a.known || !b.known { return -1; }
+    if b.most <= a.least { return 0; }
+    let d = b.most - a.least;
+    return if d < 0 { -1 } else { d };
+}
+struct ValueRange { known: bool = false, least: i64 = 0, most: i64 = 0 }
+recursive fn value_range(v: ValueId, signed: bool, depth: i64) -> ValueRange {
+    let x = ctx.ir_values[v];
+    if depth > 6 || x.bits > 32 && x.op != IR_CONST { return ValueRange {}; }
+    if x.op == IR_CONST {
+        let c = if signed { wrapped(x.constant, x.bits, true) as! i64 } else { (x.constant & width_mask(x.bits)) as! i64 };
+        if c < -2147483648 || c > 4294967295 { return ValueRange {}; }
+        return ValueRange { known: true, least: c, most: c };
+    }
+    if x.op == IR_CONVERT && x.a.past > 0 && ctx.ir_values[the_value(x.a)].bits <= x.bits { return value_range(the_value(x.a), signed, depth + 1); }
+    if x.op == IR_AND && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+        let m = ctx.ir_values[the_value(x.b)].constant & width_mask(x.bits);
+        if m <= 65535 { return ValueRange { known: true, least: 0, most: m as! i64 }; }
+    }
+    if (x.op == IR_ADD || x.op == IR_SUB) && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+        let r = value_range(the_value(x.a), signed, depth + 1);
+        let c = wrapped(ctx.ir_values[the_value(x.b)].constant, x.bits, true) as! i64;
+        if !r.known || c < -65536 || c > 65536 { return ValueRange {}; }
+        let k = if x.op == IR_ADD { c } else { 0 - c };
+        // Within the type, so that nothing wraps.
+        let lo = r.least + k; let hi = r.most + k;
+        let min = if signed { 0 - ((1 as i64) << (x.bits - 1)) } else { 0 };
+        let max = if signed { ((1 as i64) << (x.bits - 1)) - 1 } else { ((1 as i64) << x.bits) - 1 };
+        if lo < min || hi > max { return ValueRange {}; }
+        return ValueRange { known: true, least: lo, most: hi };
+    }
+    return ValueRange {};
 }
 // Whether part holds no call the lowering would not inline straight (a
 // call ends a block), no element or field (memory: the loop rule keeps
@@ -1872,6 +1923,7 @@ recursive fn flow_unroll_shape(part: MaybeNode) -> bool {
 // is none.
 fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId, signed: bool, u: i64) {
     now.flow_new = true;
+    let narrow = ctx.ir_values[lo].bits < 32 || ctx.ir_values[hi].bits < 32;
     let lc = ctx.ir_values[lo]; let hc = ctx.ir_values[hi];
     let known = lc.op == IR_CONST && hc.op == IR_CONST;
     let trips = if known { flow_trips(lc.constant, hc.constant, signed) } else { -1 };
@@ -1912,6 +1964,7 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
         ctx.ir_blocks[rbody].depth = now.flow_depth + 1; ctx.ir_blocks[rlatch].depth = now.flow_depth + 1;
         flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, flow_read(rem), mem_constant64(0))), rbody, mguard);
         now.flow_depth++;
+        let rmark = ctx.ir_blocks.len;
         flow_enter(rbody);
         flow_into(body, FLOW_DISCARD);
         if index >= 0 && flow_open() { flow_unroll_step(index); }
@@ -1922,6 +1975,8 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
             flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, left, mem_constant64(0))), rbody, mguard);
         }
         now.flow_depth--;
+        ctx.ir_blocks[rbody].unrolled = 1; ctx.ir_blocks[rlatch].unrolled = 1;
+        for q in rmark..ctx.ir_blocks.len { ctx.ir_blocks[q].unrolled = 1; }
     }
     // u turns at a time.
     flow_enter(mguard);
@@ -1932,7 +1987,9 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
     ctx.ir_blocks[mbody].depth = now.flow_depth + 1; ctx.ir_blocks[mlatch].depth = now.flow_depth + 1;
     if known { ctx.ir_blocks[mbody].trips = trips / u; flow_jump(mbody); }
     else { flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, flow_read(big), mem_constant64(0))), mbody, exit); }
+    ctx.ir_blocks[mbody].factor = u; ctx.ir_blocks[mbody].narrow = narrow;
     now.flow_depth++;
+    let mmark = ctx.ir_blocks.len;
     flow_enter(mbody);
     for k in u {
         if !flow_open() || now.flow_failed { break; }
@@ -1946,6 +2003,8 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
         flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, left, mem_constant64(0))), mbody, exit);
     }
     now.flow_depth--;
+    ctx.ir_blocks[mbody].unrolled = 2; ctx.ir_blocks[mlatch].unrolled = 2;
+    for q in mmark..ctx.ir_blocks.len { ctx.ir_blocks[q].unrolled = 2; }
     flow_wide_close(exit);
     flow_enter(exit);
 }
