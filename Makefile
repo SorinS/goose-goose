@@ -16,14 +16,16 @@
 # fails if one is slower beyond the noise; it also times the whole programs
 # both ways (tests/bench.go; BENCH_FLAGS, e.g. -cpu 3 or -report-only).
 #
-# The backend writes NASM text, which ASM assembles: goose-asm (the default
-# on Linux; GOOSE_ASM, its binary, by default build/goose-asm, which make
+# The backend writes NASM text, which ASM assembles: goose-asm, the default
+# everywhere (GOOSE_ASM, its binary, by default build/goose-asm, which make
 # builds from goose-asm's GOOSE_ASM_VERSION, v0.4.0, cloned from
-# GOOSE_ASM_GIT) or nasm (NASM, its binary; the default on macOS, since
-# goose-asm writes no Mach-O), as ELF on Linux, with DWARF line tables
-# (-g -F dwarf) and, from goose-asm, unwind information (--cfi), and as
-# Mach-O on macOS, where the C links it for x86-64 to run under Rosetta and
-# global symbols take a leading underscore. ASM_FLAGS overrides the flags.
+# GOOSE_ASM_GIT), as ELF, with DWARF line tables (-g -F dwarf) and unwind
+# information (--cfi). goose-asm writes no Mach-O, so on macOS difftest and
+# goosetests take the C path alone (-asm none) and bench times nothing.
+# ASM=nasm (NASM, its binary) is the opt-in way to the x86-64 Mach-O path,
+# on an Intel Mac or under Rosetta, where the C links it for x86-64 and
+# global symbols take a leading underscore; on Linux nasm writes ELF,
+# without unwind information. ASM_FLAGS overrides the flags.
 # The tests' and the bench's builds pass goose-goose GG_LINES (default
 # --lines: nasm's %line before each Goose line's instructions, the source
 # named as make names it, relative to this directory), so that the line
@@ -60,28 +62,31 @@ LDLIBS        := -lm
 RUN           := ulimit -S -s 65536 2>/dev/null;
 endif
 
-ifeq ($(shell uname -s),Darwin)
-ASM ?= nasm
-else
 ASM ?= goose-asm
-endif
-ifeq ($(ASM),nasm)
-ASSEMBLER := $(NASM)
-ASM_DEP   :=
-else ifeq ($(ASM),goose-asm)
+ifeq ($(ASM),goose-asm)
 ASSEMBLER := $(GOOSE_ASM)
 ASM_DEP   := $(filter $(BUILD)/goose-asm,$(GOOSE_ASM))
-else
-$(error ASM=$(ASM): use nasm or goose-asm)
-endif
+ASM_FLAGS ?= -f elf64 -g -F dwarf --cfi
+else ifeq ($(ASM),nasm)
+ASSEMBLER := $(NASM)
+ASM_DEP   :=
 ifeq ($(shell uname -s),Darwin)
 ASM_FLAGS ?= -f macho64 --gprefix _ -g -F dwarf
-else ifeq ($(ASM),goose-asm)
-ASM_FLAGS ?= -f elf64 -g -F dwarf --cfi
 else
 ASM_FLAGS ?= -f elf64 -g -F dwarf
 endif
+else
+$(error ASM=$(ASM): use goose-asm or nasm)
+endif
 ASM_ARGS := -as "$(ASSEMBLER)" -asflags "$(ASM_FLAGS)"
+# goose-asm writes no Mach-O: on macOS the tests take the C path alone, and
+# nothing is assembled, or built to assemble.
+ifeq ($(shell uname -s),Darwin)
+ifeq ($(ASM),goose-asm)
+ASM_DEP   :=
+ASM_ARGS  := -asm none
+endif
+endif
 
 .PHONY: all stage1 goose-asm bootstrap difftest frontend goosetests cryptotests bench clean
 
@@ -93,7 +98,7 @@ $(BUILD)/stage1: $(SRCS)
 	@mkdir -p $(BUILD)
 	$(GOOSE) build -O2 -o $@ $(MAIN)
 
-# goose-asm, from its release tag (the default ASM on Linux).
+# goose-asm, from its release tag (the default ASM).
 goose-asm: $(BUILD)/goose-asm
 
 $(BUILD)/goose-asm:

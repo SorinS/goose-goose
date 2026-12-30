@@ -28,17 +28,20 @@ make clean
 
 The host compiler is `GOOSE` (default `goose` on the PATH), the C compiler
 `CC` (default `cc`), and `GO` runs the tools in tests/. The assembler is
-`ASM`: since B2.5 `goose-asm` on Linux (`GOOSE_ASM` names its binary; by
+`ASM`, `goose-asm` on every platform (`GOOSE_ASM` names its binary; by
 default `make` builds build/goose-asm from goose-asm's v0.4.0 tag,
 `GOOSE_ASM_VERSION` and `GOOSE_ASM_GIT`), with `-f elf64 -g -F dwarf
 --cfi`: DWARF line tables and unwind information, so that debuggers,
-profilers and C++ exceptions walk through the assembly; or `nasm` (`NASM`
-names its binary), the default on macOS, where goose-asm writes no Mach-O,
-with `-f macho64 --gprefix _ -g -F dwarf` (and `-f elf64 -g -F dwarf` on
-Linux, where nasm writes no unwind information); `ASM_FLAGS` overrides
-them. difftest, goosetests and bench build with `--lines` (`GG_LINES`),
-the sources named relative to the tree, so that the line tables point at
-the Goose source. The compiler itself:
+profilers and C++ exceptions walk through the assembly. goose-asm writes
+ELF and no Mach-O, so the assembly is linked and run on x86-64 Linux; on
+macOS difftest and goosetests take the C path alone (`-asm none`), and
+bench has nothing to time. Nothing needs nasm: `ASM=nasm` (`NASM` names
+its binary) is the opt-in way to the x86-64 Mach-O path, on an Intel Mac
+or under Rosetta, with `-f macho64 --gprefix _ -g -F dwarf` (on Linux it
+writes ELF, `-f elf64 -g -F dwarf`, without unwind information);
+`ASM_FLAGS` overrides the flags. difftest, goosetests and bench build with
+`--lines` (`GG_LINES`), the sources named relative to the tree, so that
+the line tables point at the Goose source. The compiler itself:
 
 ```bash
 build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose
@@ -229,9 +232,10 @@ a rotate's operand is its destination anyway (rot_u8 and rot_u16 time 5%
 faster than GCC's code with it).
 
 difftest assembles those files with `ASM` and links them, as ELF on Linux
-x86-64 and as Mach-O, run under Rosetta, on macOS. It checks each file's
-form (local labels and jumps to them, `extern` lines naming the goose
-functions and runtime helpers it calls, the callee-saved registers only
+x86-64 (on macOS only with `ASM=nasm`, as Mach-O, natively on an Intel Mac
+or under Rosetta; by default it compares goose run and goose-goose's C
+alone there). It checks each file's form (local labels and jumps to
+them, `extern` lines naming the goose functions and runtime helpers it calls, the callee-saved registers only
 where the function pushes them and pops them before each ret, stack slots
 only as `[rsp+n]` of mov, the frame by `sub` and `add` of rsp), then (d)
 calls each function from C with random arguments as the convention allows
@@ -1341,7 +1345,9 @@ checker, types, generics and render files none, in the parser F1's two.
 goose-goose accepts is built through its C and run, and its output and exit
 status are compared with goose's in `test/expected`; where the backend takes
 some of its functions, it is built again with their `.asm` files and compared
-the same way. Each of goose's rejection tests (`errors/`, `errors_tc/`) must
+the same way, on x86-64 Linux (on macOS only with `ASM=nasm`: by default
+the C path alone runs there, and the baseline's `asm` lines are not
+checked). Each of goose's rejection tests (`errors/`, `errors_tc/`) must
 fail `--check`. tests/goosetests.go prints the outcomes by folder and why
 programs are rejected, writes build/goosetests/results.tsv, and fails if
 anything in tests/goosetests.baseline is lost; `-update` rewrites it.
