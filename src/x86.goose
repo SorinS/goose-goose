@@ -3256,6 +3256,21 @@ fn flow_loops_why() -> const u8[:] {
     }
     if tests > 1 { return "eligibility: a loop that branches but to go round again"; }
     if !recurrence { return "eligibility: a loop of sums or reductions the C compilers close or vectorize"; }
+    // And a loop of few instructions a turn moves only where it runs many
+    // turns: the C compilers unroll a short loop, close an affine recurrence
+    // of constant trips (countdown's big_const, h * 33 + 5 forty times: clang
+    // folds it to one product, 20 times faster) and strength-reduce it, and
+    // of the 27 loops of 5 to 14 instructions the first B2.5 gate timed, 19
+    // were slower than clang's code (regs' fib_pair 3.5 times, countdown's
+    // range_u32 8.6). Loops of 24 or more (roomy's 32, mix's 43, ChaCha20's
+    // 102) and loops of 2^16 constant trips or more (fnv's main, 8
+    // instructions, 2^26 trips) timed even or faster.
+    var loops = 0; var long_runs = true;
+    for k in now.flow_order..ctx.flow_order.len {
+        let blk = ctx.ir_blocks[ctx.flow_order[k]];
+        if blk.header { loops++; if blk.trips < 65536 { long_runs = false; } }
+    }
+    if now.loop_insns < 24 * loops && !long_runs { return "eligibility: a loop of few instructions a turn and few turns, which the C compilers unroll or close"; }
     return "";
 }
 // Whether a variable kept by `keep` in a loop's block changes by a

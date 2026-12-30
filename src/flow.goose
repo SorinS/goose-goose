@@ -153,8 +153,10 @@ struct IrBlock {
     slast: i64 = -1,
     depth: i64 = 0,
     // B2.5: a loop's header that counts its trips over an integer range
-    // (up to its bound, or down to 0).
+    // (up to its bound, or down to 0), and how many trips where its bounds
+    // are constants (-1 where they are not).
     counted: bool = false,
+    trips: i64 = -1,
 }
 // A set of the function's variables, variable now.flow_vars + k at bit k %
 // 64 of word k / 64: since B2.4 an inlined callee's parameters and locals
@@ -890,6 +892,15 @@ recursive fn flow_operand(n: NodeId) -> MaybeValue {
     if v.past == 0 || flow_bits(ty) == 0 { return MaybeValue {}; }
     if flow_boolean(ty) { return if ctx.ir_values[the_value(v)].boolean { v } else { MaybeValue {} }; }
     return some_value(ir_convert(the_value(v), ty));
+}
+
+// B2.5: the trips of a loop from constant lo to constant hi (0 where hi is
+// not above lo), at most 2^62.
+fn flow_trips(lo: u64, hi: u64, signed: bool) -> i64 {
+    let up = if signed { (hi as! i64) > (lo as! i64) } else { hi > lo };
+    if !up { return 0; }
+    let n = hi - lo;
+    return if n > (1 as u64) << 62 { 1 << 62 } else { n as! i64 };
 }
 
 // ---- Islands (B2.5) ------------------------------------------------------------
@@ -1668,6 +1679,7 @@ recursive fn flow_for(n: NodeId) {
         let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
         ctx.ir_blocks[body].header = true; ctx.ir_blocks[body].counted = true;
         ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
+        if ctx.ir_values[l0].op == IR_CONST && ctx.ir_values[h0].op == IR_CONST { ctx.ir_blocks[body].trips = flow_trips(ctx.ir_values[l0].constant, ctx.ir_values[h0].constant, signed); }
         let runs = flow_compare(IR_LT, l0, h0);
         if ctx.ir_values[runs].op == IR_CONST { flow_jump(if ctx.ir_values[runs].constant != 0 { body } else { exit }); }
         else { flow_end(IR_BRANCH, some_value(runs), body, exit); }
@@ -1736,6 +1748,7 @@ recursive fn flow_for(n: NodeId) {
     let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
     ctx.ir_blocks[body].header = true; ctx.ir_blocks[body].counted = true;
     ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
+    if lc.op == IR_CONST && bound_is_constant { ctx.ir_blocks[body].trips = flow_trips(lc.constant, bound_constant, signed); }
     flow_range_test(index, bound_variable, bound_is_constant, bound_constant, body, exit);
     let cmark = ctx.flow_controls.len;
     ctx.flow_controls.push(FlowControl { again: latch, done: exit });
