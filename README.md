@@ -110,7 +110,11 @@ compilers can neither close nor vectorize, of 24 instructions a turn or
 more or 2^16 constant trips or more, and touching stack slots in at most a
 sixteenth of its instructions (and then neither the stack-slot rule nor
 the unrolled-loop rule keeps its function in C); and main moves, its
-prints islands of C (B2.5's section). Such a function is
+prints islands of C (B2.5's section). Since B2.6 a short loop that
+goose-goose unrolls moves too where its unrolled copies fold into a
+step (an affine recurrence), its trips unknown and its binding 32 or 64
+bits wide, and a block that does not fit spills inside itself (B2.6's
+section). Such a function is
 lowered to basic blocks of the same IR, in which every local is a variable
 with one register for the whole function: a parameter in its argument's
 register where it can be, a returned one in rax, then the registers the
@@ -1194,6 +1198,167 @@ instructions to 180 and 189); crowded's roomy 0.99 of clang's and 1.03 of
 GCC's (66 to 66 and 73), which interleaves its three chains where ours
 and clang's follow the source's order.
 
+### B2.6: spills inside a block, constants, short loops, a scheduler
+
+B2.6 deepens the backend where B2.5's report found it short of the C
+compilers: crowded loops that spilled too much, loops that loaded their
+64-bit constants each turn, short loops that clang unrolls and folds, and
+an instruction order GCC finds. Each change was timed on the Linux box
+(the B2.6 report has the runs).
+
+**A loop's 64-bit constants in registers.** A constant no immediate holds
+that an outermost loop's optimized blocks load as an operand each turn
+(`mov r, imm64` before an imul, an add or a mask), its own or in the body
+of a callee it inlines, is hoisted before the loop into a variable of its
+own: the function is lowered again with it written there (flow.goose's
+FlowWide, at most six a loop, the most loaded first), and the blocks
+that load it read the variable instead. Such a variable takes a register
+after every other variable, so no other register changes, or none, and
+then the constant stays where it was. fnv's main loops in 7 instructions
+(8 before), mix's in 40 (45), their constants held in registers as
+clang's loops hold them; both stay at parity (their loops wait on one
+chain each), and range_u32's unrolled loop keeps its two composed
+constants in registers too.
+
+**Spills inside a block.** A block that needs more registers than are
+free no longer only sends its function to be lowered again with fewer
+registers for its variables. In spill mode, where every register holds a
+value read later, the register whose values are read furthest ahead is
+stored to a spill slot after the variables' slots and the frame's areas,
+and loaded back just before its next reader (x86.goose's spill_victim:
+Belady's rule); a block's result or a call's argument still in a slot
+moves from it after the registers' moves, and a cycle of moves with no
+free register goes through a slot. Where a block did not fit, the
+function is lowered with 14, 13 and 12 registers for its variables and
+these spills, and the cheapest (its instructions weighted by their loops'
+depth, 8 a level) is kept where it costs less than the old ways. Two
+changes do most for crowd: a variable's load from its slot that one
++ - & | ^ * reads alone is that instruction's memory operand, as clang
+reads a spilled word (`add edi, [rsp+32]`), and a shift count the
+optimizer folds to a constant no longer keeps rcx for cl (an inlined
+rotr's 32 - n). tests/b5/crowded's crowd loops in 54 instructions, 11 of
+them touching slots (65 and 21 before; clang 52 and 8), 1.06 of clang's
+time (1.15) and 0.87 of GCC's; tests/b4/chacha_state's chacha_block and
+tests/b5/foreach's main now fit, with `--all`. The loop rule keeps crowd
+in C still (its slot traffic is over a sixteenth of the loop), and counts
+in-block spills as slots, as the stack-slot rule does.
+
+**Short loops unrolled, affine steps folded.** A counted loop whose body
+is short and straight (no break, continue or return, no loop, no element
+or field, no call but one inlined straight) is unrolled 8 or 4 times, as clang lays it out: the remainder of
+the count by the factor first, a turn at a time, then the factor's turns
+at a time, each a counted loop counting down; a known remainder is
+copies; not where the trips are known to be at most the factor (where
+clang unrolls the loop whole with an exit after each copy, which this
+lowering does not), few and known (unrolled whole) or 2^16 and more and
+known. The optimizer composes the copies: a product by a constant of a
+product by a constant is one product, a chain's term z + c counted k
+times is z counted k times and k * c where z, or the w of z = w * m, is
+another term or a product by a constant, and a product by a constant of
+a sum read only there that holds a product by a constant gathers into
+the sum's terms. So countdown's range_u32 turns eight steps of
+`h * K + 1` into one imul and one add (8.6 times clang's time before,
+0.97 now), and kernels' const_trip, sixteen turns of `s * 31 + i`
+unrolled whole, is an imul and an add (45 instructions before), as clang
+writes both.
+
+The loop rule takes an unrolled loop as one loop of its two: it moves
+where its copies fold (the unrolled turns no more than twice the
+remainder's instructions), its trips unknown and its binding 32 or 64
+bits wide. Timed with the rule's size condition lifted (`--x=2048`), 16
+of the 25 of B2.5's 27 short loops that ran are even with clang's code or
+faster now, where 19 of 27 were slower; those the new condition takes
+are range_u32 (0.97 of clang's time, 0.11 of GCC's), regs' fib_pair
+(0.95, 0.30) and swap2 (0.99, 0.76). Those it leaves in C were slower
+than clang's: those whose
+copies do not fold (countdown's range_i64 1.07), of known trips
+(big_const 2.6, five composed turns where clang folds all forty;
+kernels' reverse_bits 1.25) or narrow (loops' for_u16 1.12); and loops'
+for_i32 and regs' rcx_loop, which timed 1.58 and 1.14 unrolled, are not
+unrolled any more, their trips known to be at most 8 (clang unrolls them
+whole). And across_call folds `p + 9t` of p = a + 1 and t = 5a into
+`46a + 1`, as clang does: 23 instructions where it took 25, 0.97 and 0.99
+of clang's time in the gate's two runs (1.04 at the baseline).
+
+**A list scheduler and a machine model.** Order 6 (optimize.goose's
+list_schedule) places a block's values cycle by cycle, four a cycle,
+each once its operands are done, the one with the longest path of
+latencies to the block's end first, a branch's condition last; so
+independent chains interleave. Its 48 variants compete in a loop's
+blocks of no memory operation and no division, and win a tie with the
+variant chosen so far (as long, as cache-friendly) where a model of the
+i7-8700's core has them done sooner: four µops allocated a cycle, each to
+its least loaded port as uiCA models Skylake (0, 1, 5 and 6 for integer
+operations; 0 and 6 for shifts and rotates; 1 for imul), each port
+starting its oldest ready µop, uiCA's latencies (x86.goose's
+model_estimate). crowded's roomy interleaves its three chains as GCC
+does, 32 instructions as before: 0.96 of clang's time and 1.00 of GCC's,
+where it was 0.98 and 1.03.
+
+**keep_params** stays 1.03 to 1.09 of GCC's time in throughput and 1.10
+to 1.11 in latency, as on B2.5 (1.09 and 1.11): GCC folds its sum's constant into a lea of three
+parts and adds c * 7 as c * 8 - c into the sum, two instructions fewer;
+the backend avoids three-part leas and computes 7c beside the products it
+waits on (B2.2's timing of mul's sum_i16).
+
+**Forms.** B2.6 adds two forms, `imull m32,r32` and `imulq m64,r64` (a
+slot's load in a product, tests/b5/crowded's flat and memcalls' by_wide
+with `--all`), both `allowed`, stepped by X86WP's wpS_imul2 as the
+register forms are; difftest's form check took `imul r, m` for
+`imul r, imm` and refused it. Spill slots are loads and stores of
+`[rsp+n]` (wpS_mov), and memory operands of add, sub, and, or and xor
+from `[rsp+n]` are B2.3's forms at a new address. Graken's reader
+(572d501) reads all 1,535 files of the 49 programs with `--all --lines`,
+and its decoder every instruction line of them as the reader does, at
+nasm's default and at -O0 (30,142 lines, 436 calls and tail jumps
+through their relocations).
+
+**goose-goose's own bounds checks.** goose check --claims (goose
+v2026.7-109) keeps 444 of the whole compiler's 4,316 index checks on
+B2.6 (on F3's front end, which keeps 446 of 4,124; 446 of 3,723 on B2.5
+with F2's): the backend keeps 425 of 2,138 where it kept 427 of 1,946.
+B2.6's code indexes its tables so that goose proves its checks (the list
+scheduler's state one array of records, values named by their ValueId;
+blocks, variables, spill slots and model entries guarded where the
+analysis cannot see the bound), and two checks B2.5's code kept are
+proven now. Its divisions, index conversions and resizes keep no more
+than F3's (13, 44 and 33).
+
+**The gate on B2.6.** Two consecutive full runs with each compiler on the
+Linux box (`scripts/goose-goose-bench-remote.sh 2 '-wholeruns 15'`, CPU 5,
+goose-asm 0.4.0), on B2.6's code before it was rebased onto F3's front
+end and onto goose-asm's default. The rebased code writes the same
+assembly: 0 of 1,534 functions differ with `--all`. Of the 1,311 functions
+the backend takes alone (`--leaves`):
+
+| | clang 17.0.6 -O2 | GCC 14.1 -O2 |
+|---|---|---|
+| functions slower than their C by more than 5% | 0, 0 (0 at the baseline, fe-on-b25, the same morning) | 1, 1 (1) |
+| faster by more than 5% | 15, 15 (16) | 75, 75 (69) |
+| whole-program gate (chacha20, fnv, mix; 3%) | all within | all within |
+
+The one slower is keep_params against GCC (1.087/1.099 and 1.030/1.107,
+1.090/1.111 at the baseline). Only seven functions' code differs from the
+baseline's with `--leaves`: fnv's and mix's main (in the whole programs
+below) and these five, against their C (throughput/latency; the
+baseline's in parentheses):
+
+| function | clang 17 | GCC 14.1 |
+|---|---|---|
+| crowded's roomy | 0.960/0.955, 0.958/0.969 (0.982/0.995) | 1.003/1.007, 1.006/1.004 (1.025/1.028) |
+| spills' across_call | 0.965/0.825, 0.989/0.826 (1.035/0.880) | 0.912/0.842, 0.920/0.862 (0.916/0.885) |
+| countdown's range_u32 (new) | 0.966/0.939, 0.964/0.934 | 0.112/0.125, 0.115/0.124 |
+| regs' fib_pair (new) | 0.947/0.995, 0.954/1.013 | 0.303/0.339, 0.300/0.332 |
+| regs' swap2 (new) | 0.984/0.987, 0.993/0.985 | 0.757/0.749, 0.754/0.756 |
+
+Whole programs as shipped, the median of 15 runs each, in the two runs:
+
+| program | in assembly | clang: C | C and assembly | GCC: C | C and assembly |
+|---|---|---|---|---|---|
+| chacha20 | chacha_block, its six leaves | 19.73, 19.72 ms | 0.9974x, 1.0000x | 23.76, 23.02 ms | 0.890x, 0.893x |
+| fnv | main, its two leaves | 61.52, 62.02 ms | 1.0014x, 0.9958x | 65.47, 63.51 ms | 0.9861x, 1.0042x |
+| mix | main, its three leaves | 60.69, 60.69 ms | 0.9943x, 0.9976x | 63.91, 62.62 ms | 0.9972x, 0.9915x |
+
 ## The front end
 
 goose-goose reads a program as goose does: the root file and every module it
@@ -1335,8 +1500,9 @@ test took 47 s, and takes 1.1).
 The front end keeps the bounds checks goose proves at what they were:
 `goose check --claims src/main.goose` keeps 448 of the whole compiler's
 3,549 index checks with B2.4's backend, as many as before F2 (of 3,157),
-and 446 of 3,723 with B2.5's, and with F3's front end 446 of 4,124; in the
-checker, types, generics and render files none, in the parser F1's two.
+and 446 of 3,723 with B2.5's, and with F3's front end 446 of 4,124 (444 of
+4,316 with B2.6's backend); in the checker, types, generics and render
+files none, in the parser F1's two.
 
 ## goose's test suite
 
@@ -1495,16 +1661,23 @@ expression (1) and a recursion that broadens provenance (1).
      line tables and unwind information. chacha20, fnv and mix ship their
      hot code in assembly and run as fast as their C or faster, with clang
      and with GCC: the condition B3 waited for.
+   - **B2.6 depth** (done): spills inside a block and a slot read as a
+     memory operand; loops' 64-bit constants in registers; short counted
+     loops unrolled and affine steps folded, those whose copies fold
+     moving; a list scheduler with a model of the core for loop blocks;
+     across_call folded as clang folds it. Open from it: crowd's choice of
+     slot variables (clang keeps three words in slots, it keeps five),
+     closed forms of known trips and loops of few trips unrolled whole,
+     keep_params against GCC, and the scheduler outside loop blocks.
 3. **B3:** goose-goose compiles its own tests, then itself, through the
-   assembly backend. With `--all` B2.5 takes 1,533 functions of the
-   tests, main in 13 programs among them; what stays in C is main in 36
+   assembly backend. With `--all` B2.6 takes 1,535 functions of the
+   tests, main in 14 programs among them; what stays in C is main in 35
    (global variables in 22, constructs the lowering does not take in 8,
-   prints of strings or memory in 4, a local's type in one, blocks that do
-   not fit in one), 28 other functions of global variables (most of them
-   the tests' next_random), three of a local's type it does not take, a
-   nested function, and tests/b4/chacha_state's chacha_block (eight
-   quarter rounds over memory in one block that does not fit the
-   registers).
+   prints of strings or memory in 4, a local's type in one), 28 other
+   functions of global variables (most of them the tests' next_random),
+   three of a local's type it does not take, and a nested function;
+   tests/b4/chacha_state's chacha_block (eight quarter rounds over memory
+   in one block), which did not fit the registers, does since B2.6.
 4. **B4:** a real register allocator and IR optimizations, and AArch64.
 
 ## License

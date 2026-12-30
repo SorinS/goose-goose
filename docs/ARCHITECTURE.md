@@ -57,7 +57,7 @@ whether it is right, and the same speed gate decides whether it ships.
 | Repository | What it is | State |
 |---|---|---|
 | goose (upstream) | Goose's compiler: Goose to C, `goose check`, `goose run` (in-process), `goose build` | v2026.7; `-g` debug info and `goose run -g` backtraces merged |
-| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.5 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B3 next |
+| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; B3 next |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
 | goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM reader; the byte decoder; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
@@ -126,7 +126,18 @@ assembly, is `gg_<name>_<id>`: its Goose name and its specialization
 - loops whose variables live in registers, or in a crowded loop in stack
   slots placed as clang places its spills (B2.5);
 - `main`, its prints islands of C: each print a call of a C function that
-  runs it on the values of the locals it reads (B2.5).
+  runs it on the values of the locals it reads (B2.5);
+- values spilled inside a block where every register holds one read
+  later, the one read furthest ahead stored and loaded back before its
+  next reader, and a variable's load from its slot read as an operation's
+  memory operand, as clang reads a spilled word (B2.6);
+- a loop's 64-bit constants in registers across it, hoisted before it
+  from the bodies of the callees it inlines too (B2.6);
+- short counted loops unrolled 8 or 4 times as clang lays them out, the
+  remainder's turns first, and an affine step's copies folded into one
+  product and one sum (B2.6);
+- a loop block's values ordered by a list scheduler, independent chains
+  interleaved, where a model of the core has them done sooner (B2.6).
 
 For example, ChaCha20's quarter round over a `u32[16]` state compiles to 29
 instructions, against clang's 30, and its whole block function, quarter
@@ -150,14 +161,15 @@ compilers win:
   recurrence the C compilers cannot close or vectorize, touch no memory,
   call nothing, spill little, and are long (24 instructions a turn or more)
   or run many turns (2^16 constant trips or more): fnv's and mix's main,
-  ChaCha20's rounds; short loops unrolled;
+  ChaCha20's rounds; and since B2.6 short loops goose-goose unrolls whose
+  copies fold, of unknown trips and a binding of 32 or 64 bits;
 - calls the C would inline, recursion the C turns into a loop among them;
 - inlined callees of 8- or 16-bit types;
 - constant local tables (the C reads them from `.rodata`);
 - global variables (no form Graken reads reaches the C's globals);
 - division by a constant;
 - several comparisons kept as values;
-- stack slots;
+- stack slots, and spills inside a block;
 - and a few more, each backed by timings in goose-goose's README.
 
 `--all` lifts them, so difftest still checks that code.
@@ -418,6 +430,37 @@ optimize it as today, so the program can't get slower.
   reads it, the register of a variable none of them reads, and the loop's
   exit frees a register by storing one. ChaCha20's rounds store and load
   four times a turn, as clang's do, where they did eight.
+- **Spills inside a block (B2.6):** where every register holds a value
+  read later, the register whose values are read furthest ahead is stored
+  to a spill slot and loaded back before its next reader (Belady's rule);
+  a block's result still in a slot moves from it at the block's end, and a
+  cycle of moves with no free register goes through one. A function whose
+  block did not fit is lowered with 14, 13 and 12 registers for its
+  variables and these spills, and the cheapest of those (instructions
+  weighted by their loops' depth) is kept where it costs less than the old
+  ways (blocks split, fewer registers). A variable's load from its slot is
+  an operation's memory operand, as clang reads a spilled word, and a
+  count the optimizer folds keeps cl for nothing: tests/b5/crowded's crowd
+  loops in 54 instructions, 11 of them touching slots, where it took 65
+  and 21 (clang 52 and 8).
+- **Loops' 64-bit constants (B2.6):** the constants an outermost loop's
+  optimized blocks load each turn (an imul's factor), from the bodies of
+  the callees it inlines too, are hoisted before it into variables that
+  take registers after every other variable, or none.
+- **Short loops (B2.6):** a counted loop of a short straight body is
+  unrolled 8 or 4 times as clang lays it out (the remainder's turns one at
+  a time first, then the unrolled turns), unless its trips are known to be
+  at most the factor; the optimizer folds products of products by
+  constants and gathers a product of an affine sum into its terms, so an
+  affine step's copies become one product and one sum (countdown's
+  range_u32, h * K + 1 eight times, one imul and one add, as clang's).
+- **A list scheduler (B2.6):** order 6 places a loop block's values cycle
+  by cycle, four a cycle, the one on the longest path of latencies first,
+  so that independent chains interleave; it wins a tie with the other
+  orders where a model of the i7-8700's core (four µops allocated a cycle,
+  each to its least loaded port as uiCA models Skylake, uiCA's latencies)
+  has it done sooner. tests/b5/crowded's roomy now interleaves its three
+  chains as GCC does.
 - **Result:** across the 257 straight-line functions, 915 instructions
   against clang's 930 and GCC's 984; ChaCha20's block 175 against clang's
   180 and GCC's 189.
@@ -432,19 +475,25 @@ optimize it as today, so the program can't get slower.
    its quarter rounds) compile together; tail calls too. The callers rule
    closed the 7× whole-program gap; B2.5's allocator (item 7) let the
    trees' loops move.
-3. **A scheduler with a machine model per target.** A list scheduler over
-   the dependency graph with per-microarchitecture latencies and ports.
-   uiCA-style tables are accurate on Intel up to Rocket Lake, and serve as
-   a pruner, with real timing as the arbiter. This fixes the cases where
-   GCC's instruction order wins with the same instructions: roomy's loop,
-   clang's 30 instructions in the source's order, times even with clang's
-   code and 2% to 4% slower than GCC's, which interleaves its three
-   chains.
+3. **A scheduler with a machine model per target (B2.6, started).** A
+   list scheduler over the dependency graph with per-microarchitecture
+   latencies and ports. uiCA-style tables are accurate on Intel up to
+   Rocket Lake, and serve as a pruner, with real timing as the arbiter.
+   B2.6's list scheduler and Skylake model order loop blocks of no memory
+   operation: roomy's loop, clang's 30 instructions in the source's order,
+   timed even with clang's code and 2% to 4% slower than GCC's, which
+   interleaves its three chains; interleaved, it is as fast as GCC's code
+   and faster than clang's. Next: blocks with memory, straight-line code,
+   a model per target, and tables in place of the simplified model.
 4. **Loops.** Induction-variable analysis (closed forms like clang's for
    summation loops, strength reduction: clang turns fnv's `i * K` into an
    addition and unrolls the loop by four), unrolling, and vectorization to
    SSE/AVX2. Graken already has the step rules for the integer SIMD forms,
-   so vectorized loops stay provable through X86WP's cut points. Since B2.5
+   so vectorized loops stay provable through X86WP's cut points. B2.6
+   unrolls short counted loops and folds affine steps; what clang still
+   does better there: closed forms of known trips (countdown's big_const),
+   loops of few known trips unrolled whole with exits (loops' for_i32), and
+   strength reduction. Since B2.5
    loops of recurrences move; sums, reductions and loops over memory stay
    in C.
 5. **Bounds-check elimination with proofs.** goose's optimizer already
@@ -453,13 +502,14 @@ optimize it as today, so the program can't get slower.
    only with a proof.
 6. **Division by constants** through multiply-high. Clang wins these
    2–4.6× today, and they stay in C.
-7. **Register allocation** beyond B2.5's: per-block places for every
-   function (B2.5 gives them to crowded loops), live ranges split inside a
-   block (a variable spilled between two of its readers), SSA-based
-   allocation with coalescing and rematerialization; and an allocator
-   that spills instead of failing, so that the eligibility rules need not
-   keep crowded code in C (tests/b5/crowded's crowd: 15% slower than
-   clang's code, its eight words in slots where clang keeps three).
+7. **Register allocation** beyond B2.6's: per-block places for every
+   function (B2.5 gives them to crowded loops), SSA-based allocation with
+   coalescing and rematerialization, and the choice of the variables in
+   slots by how often a loop's block reads them, as clang chooses its
+   spills. B2.6 spills inside a block instead of failing, and reads a
+   slot as an operation's memory operand (tests/b5/crowded's crowd: 1.06
+   of clang's time, where it was 1.15; clang keeps three words in slots,
+   crowd five, so the loop rule still keeps it in C).
 8. **Profile-guided choices.** goose-pprof's profiles decide which
    functions to move and tune first, and the gate decides between
    variants per function.
@@ -568,6 +618,11 @@ proved through hiss.
   with line tables and unwind information. chacha20, fnv and mix ship
   their hot code in assembly and run as fast as their C or faster, with
   clang and with GCC.
+- **B2.6 (done):** spills inside a block and a slot read as a memory
+  operand; loops' 64-bit constants in registers; short counted loops
+  unrolled and affine steps folded, those whose copies fold moving; a
+  list scheduler with a model of the core for loop blocks (roomy as fast
+  as GCC's code).
 - **B3:** goose-goose compiles its own tests, then itself, through the
   assembly backend.
 - **B4:** a real register allocator and scheduler; AArch64.
