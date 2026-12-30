@@ -1544,20 +1544,22 @@ longer stop at a shrink. A temporary array (print's, str's, a call's
 value) is opened empty each time it is made: a loop of many turns grew
 its stack until the function returned.
 
-A call looks for its specialization among its function's own, comparing
-what its arguments give, computed once; the global scope's symbols are
-bucketed by name; Tarjan's components walk each function's calls; and
-specializations whose C is the same (those of a function for arguments
-of other provenance, whose calls are alike) share one C function
-(share_specializations). goose-crypto's hash_vectors checks in 1.2 s,
-where it took 12, and its C is 1.7 MB, where it was 157 MB.
+A call finds its specialization by a hash of its function and of what its
+arguments give (a function nested in another walks its own); the global
+scope's symbols are bucketed by name; Tarjan's components walk each
+function's calls; and specializations whose C is the same (those of a
+function for arguments of other provenance, whose calls are alike) share
+one C function (share_specializations). goose-crypto's hash_vectors
+compiles in 0.4 s, where checking it took 12 and writing its 157 MB of C
+45 more, and its C is 1.7 MB; slhdsa_vectors, of 67,692
+specializations, compiles in 2.6 s.
 
 The front end keeps the bounds checks goose proves at what they were:
 `goose check --claims src/main.goose` keeps 448 of the whole compiler's
 3,549 index checks with B2.4's backend, as many as before F2 (of 3,157),
 and 446 of 3,723 with B2.5's, with F3's front end 446 of 4,124 (444 of
 4,316 with B2.6's backend), and with F4's front end on B2.6's backend 444
-of 4,653; in the checker, types, generics and render files none, in the
+of 4,879; in the checker, types, generics and render files none, in the
 parser F1's two.
 
 ## goose's test suite
