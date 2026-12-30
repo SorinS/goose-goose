@@ -135,9 +135,21 @@ const CALL_TYPED_DEFAULT = 1024;
 // A call whose several results all go where it is (a `let` or assignment
 // of several names, a return, a statement), not only its first (spec 7.1).
 const CALL_RESULTS = 4096;
+// A call whose value not fixed in size is built where it goes, a named
+// destination (a binding, a whole assignment, a return, a body's value),
+// not in a temporary of its statement (spec 7.8).
+const CALL_RECEIVED = 16384;
 // A binding of one of several results that is not fixed-size, which the
 // call builds in the name's storage (check_binding): it stores nothing.
 const BIND_RECEIVED = 65536;
+// An env symbol: a specialization's hidden parameter that holds the frame a
+// function value bound to it reaches its variables through (spec 7.6).
+const SYMBOL_FUNVAL = 1048576;
+// The builtin codes of a call of a function value (its callee the block's
+// instance or the named function's specialization) and of a call that binds
+// function values (its callee the specialization, its c the values).
+const BUILTIN_FUNVAL_CALL = 30;
+const BUILTIN_FUNVAL_BINDING = 31;
 // Flags of a field besides 1 (let) and 2 (const): its declared default is
 // being checked in a construction.
 const FIELD_EXPANDING = 4;

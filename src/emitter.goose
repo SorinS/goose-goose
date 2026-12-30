@@ -13,6 +13,8 @@ fn c_type(ty: TypeId) -> const u8[:] {
     }
     if t.kind == T_FLOAT { if t.bytes == 4 { return "float"; } return "double"; }
     if t.kind == T_SLICE { return "gg_slice"; }
+    // A function value's frame, which its env symbol holds (spec 7.6).
+    if t.kind == T_FUNCTION { return "void *"; }
     if stacked(ty) { return "gg_header"; }
     if t.kind == T_REFERENCE && stacked(the_type(t.element)) { return "gg_reference"; }
     return save_text(str("gg_type_", ty));
@@ -540,9 +542,20 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         emit(arguments[i]);
     }
     arguments.resize(argument_mark);
+    // The frames of the function values it binds (spec 7.6).
+    if x.c.past > 0 {
+        var f = ctx.nodes[the_node(x.c)].first.past;
+        while f > 0 {
+            if comma { emit(", "); } comma = true;
+            emit(c_funval_frame(ctx.edges[f - 1].value));
+            f = ctx.edges[f - 1].next.past;
+        }
+    }
     if decl.flags & 2 == 0 {
         let parent = symbol_function(spec.symbol);
-        if parent.past > 0 { if comma { emit(", "); } emit(c_frame(parent)); comma = true; }
+        // A function value's call: its frame is the one its env symbol holds.
+        if parent.past > 0 && builtin == BUILTIN_FUNVAL_CALL { if comma { emit(", "); } emit(str("(struct gg_frame_", parent.past - 1, " *)(", c_symbol(the_symbol(x.symbol)), ")")); comma = true; }
+        else if parent.past > 0 { if comma { emit(", "); } emit(c_frame(parent)); comma = true; }
         if size_class > 0 { if comma { emit(", "); } emit(c_reference(dest)); comma = true; }
         if tuple_nonfixed(result) {
             var f = ctx.types[result].first.past;
@@ -554,8 +567,46 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         if comma { emit(", "); } emit(str("frame.base + ", now.c_slots));
     }
     emit(");\n");
+    c_unwinding(id);
     if size_class > 0 { return dest; }
     return c_stored(ret, result);
+}
+// The frame a function value passed reaches its variables through: the
+// frame it is written in, for a block; the one an env symbol holds, for a
+// function value passed on; for a nested function, the frame it is
+// declared in; none for another.
+fn c_funval_frame(v: NodeId) -> const u8[:] {
+    let x = ctx.nodes[v];
+    if x.tag == N_FUNVAL { return if now.c_function.past > 0 { "(void *)(&frame)" } else { "(void *)0" }; }
+    let s = the_symbol(x.symbol);
+    if ctx.symbols[s].kind == 2 { return c_symbol(s); }
+    let parent = symbol_function(s);
+    if parent.past > 0 { return save_text(str("(void *)", c_frame(parent))); }
+    return "(void *)0";
+}
+// After a call that a return in a block may unwind through: return at once,
+// or where the return leaves this function, take its result.
+fn c_unwinding(callee: SpecId) {
+    let own = now.c_function;
+    if own.past == 0 || ctx.specializations[callee].unwinds == 0 { return; }
+    emit("  if (gg_unwind) {");
+    var u = ctx.specializations[callee].unwinds; var caught = false;
+    while u > 0 { if some_spec(ctx.unwinds[u - 1].target) == own { caught = true; } u = ctx.unwinds[u - 1].next; }
+    if caught {
+        emit(" if (gg_unwind == (void *)&frame) { gg_unwind = 0;");
+        let r = the_type(ctx.specializations[the_spec(own)].result);
+        if r != 0 && ctx.types[r].size_class == 0 { emit(str(" ", temporary_name(now.c_result), " = frame.ret;")); }
+        emit(" }");
+    }
+    emit(" goto gg_done; }\n");
+}
+// Where a return in a block puts the result of the function it leaves,
+// whose frame is `frame`: the caller's storage, or the frame's own.
+fn c_target_result(target: SpecId, frame: const u8[:]) -> CValue {
+    let ty = the_type(ctx.specializations[target].result);
+    if ctx.types[ty].size_class > 0 { return CValue { code: save_text(str("(*", frame, "->result.header)")), ty: ty, address: save_text(str(frame, "->result.header")), stack: save_text(str(frame, "->result.stack")) }; }
+    if ty != 0 { return CValue { code: save_text(str(frame, "->ret")), ty: ty, address: save_text(str("&", frame, "->ret")) }; }
+    return no_c_value();
 }
 
 // push, append, resize, clear and pop of a limited array of a static
@@ -610,6 +661,16 @@ recursive fn c_statement(n: NodeId) {
         return;
     }
     if x.tag == N_RETURN {
+        // A return in a block (spec 7.6): its value goes to the result of
+        // the function it leaves, whose frame it names; every call in
+        // between returns at once (c_call's unwinding).
+        if x.callee.past > 0 {
+            let target = the_spec(x.callee);
+            let frame = c_frame(x.callee);
+            let value = first_child(n);
+            if value.past > 0 { c_into(the_node(value), c_target_result(target, frame)); }
+            emit(str("  gg_unwind = (void *)", frame, ";\n  goto gg_done;\n")); return;
+        }
         let first = first_child(n); if first.past > 0 { c_into(the_node(first), c_result()); }
         emit("  goto gg_done;\n"); return;
     }
@@ -697,7 +758,7 @@ fn returned_both(a: Returned, b: Returned) -> Returned {
 recursive fn returned_local(part: MaybeNode, spec: SpecId) -> Returned {
     if part.past == 0 { return Returned {}; }
     let n = the_node(part); let x = ctx.nodes[n];
-    if x.tag == N_FUNCTION { return Returned {}; }
+    if x.tag == N_FUNCTION || x.tag == N_FUNVAL { return Returned {}; }
     if x.tag == N_RETURN {
         let arg = first_child(n);
         if arg.past == 0 || ctx.nodes[the_node(arg)].tag != N_NAME { return Returned { clash: true }; }
@@ -724,6 +785,15 @@ fn c_signature(id: SpecId) {
         let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol);
         if comma { emit(", "); } comma = true;
         emit(str(c_type(symbol_type(symbol)), " p", symbol)); e = ctx.edges[e - 1].next.past;
+    }
+    // The frame of each function value it is bound to (spec 7.6).
+    if spec.funvals.past > 0 {
+        var f = ctx.nodes[the_node(spec.funvals)].first.past;
+        while f > 0 {
+            if comma { emit(", "); } comma = true;
+            emit(str("void *p", the_symbol(ctx.nodes[ctx.edges[f - 1].value].symbol)));
+            f = ctx.edges[f - 1].next.past;
+        }
     }
     let parent = symbol_function(spec.symbol).past;
     if parent > 0 { if comma { emit(", "); } emit(str("struct gg_frame_", parent - 1, " *parent")); comma = true; }
@@ -788,6 +858,10 @@ fn c_frames() {
         emit(str("struct gg_frame_", id, " {\n  int64_t base;\n"));
         if parent > 0 { emit(str("  struct gg_frame_", parent - 1, " *parent;\n")); }
         if ctx.types[the_type(spec.result)].size_class > 0 { emit("  gg_reference result;\n"); }
+        // A return in a block leaves it: the result it gives, which a call
+        // it unwinds to takes (c_call).
+        let r = the_type(spec.result);
+        if spec.unwind_target && r != 0 && ctx.types[r].size_class == 0 { emit(str("  ", c_type(r), " ret;\n")); }
         let own = some_spec(id);
         for s, j in ctx.symbols {
             if s.kind != 2 || s.scope == 0 || ctx.scopes[s.scope].function != own { continue; }
@@ -802,7 +876,9 @@ fn prepare_emission() {
     // the helper prototypes rather than discovering it in their bodies.
     byte_type();
     for spec, i in ctx.specializations {
-        if ctx.types[the_type(spec.result)].size_class > 0 { ctx.specializations[i].returned = returned_local(spec.body, i as SpecId).symbol; }
+        // A block's instance gives its value, and a return in a block may
+        // give another value to the function it leaves.
+        if ctx.types[the_type(spec.result)].size_class > 0 && !spec.instance && !spec.unwind_target { ctx.specializations[i].returned = returned_local(spec.body, i as SpecId).symbol; }
     }
     for s, i in ctx.symbols {
         if s.kind != 2 || s.ty.past == 0 { continue; }
@@ -854,6 +930,10 @@ fn emit_function(id: SpecId) {
     }
     var e = ctx.nodes[spec.parameters].first.past;
     while e > 0 { let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol); emit(str("  ", c_symbol(symbol), " = p", symbol, ";\n")); e = ctx.edges[e - 1].next.past; }
+    if spec.funvals.past > 0 {
+        e = ctx.nodes[the_node(spec.funvals)].first.past;
+        while e > 0 { let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol); emit(str("  ", c_symbol(symbol), " = p", symbol, ";\n")); e = ctx.edges[e - 1].next.past; }
+    }
     c_into(the_node(spec.body), c_result());
     emit("gg_done:;\n");
     if now.c_slots > 0 {
@@ -932,6 +1012,9 @@ fn c_extern_prototypes() {
 fn generate_c() {
     prepare_emission();
     ctx.c_final.append(runtime_source()); ctx.c_final.push('\n');
+    // The frame a return in a block leaves to, while the calls in between
+    // return (spec 7.6).
+    if ctx.unwinds.len > 0 { ctx.c_final.append("static void *gg_unwind;\n"); }
     // The runtime's helpers the assembly calls, with external linkage: the
     // same functions the C calls, and the panic of a zero divisor.
     if now.asm_helpers & (1 << HELPER_DIV) != 0 { ctx.c_final.append("int64_t gg_asm_div(int64_t a, int64_t b) { return gg_div(a, b); }\n"); }

@@ -10,6 +10,11 @@ const T_SLICE = 6;
 const T_REFERENCE = 7;
 const T_VARINT = 8;
 const T_BOTTOM = 9;
+// A function value (spec 7.6): a block literal, written in a scope, or a
+// named function, bound to a generic parameter. It is no runtime data: a
+// specialization it is bound to holds, as a hidden parameter, the frame its
+// function reaches the variables it names through.
+const T_FUNCTION = 10;
 
 // The flags of an integer type. An index or bound type is one that names an
 // array, a global or a field of one, by the global's symbol and the token

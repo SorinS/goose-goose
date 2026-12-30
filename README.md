@@ -19,7 +19,7 @@ test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
 make difftest           # tests/b1 to tests/b5 and tests/bench through goose run, goose-goose's C, and its C with assembly
-make frontend           # tests/f1 to tests/f3, the front end's tests, through goose run and goose-goose's C
+make frontend           # tests/f1 to tests/f4, the front end's tests, through goose run and goose-goose's C
 make goosetests         # goose's own test suite through stage 1 (with --all), against tests/goosetests.baseline
 make cryptotests        # goose-crypto (GOOSE_CRYPTO) through stage 1, layer by layer, against tests/cryptotests.baseline
 make bench              # each function in assembly timed against its C version: the speed gate

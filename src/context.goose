@@ -18,6 +18,9 @@ root struct Compiler {
     function_instances: FunctionInstance[>..] = [],
     specializations: Specialization[>..] = [],
     checked_calls: CheckedCall[>..] = [],
+    unwinds: Unwind[>..] = [],
+    // The specializations whose bodies are being checked, innermost last.
+    check_stack: SpecId[>..] = [],
     shrinks: Shrink[>..] = [],
     held_edges: HeldEdge[>..] = [],
     carried: Carried[>..] = [],
@@ -132,6 +135,7 @@ type SymbolEnd = u32 upto ctx.symbols;
 type SpecEnd = u32 upto ctx.specializations;
 type ShrinkEnd = u32 upto ctx.shrinks;
 type ValueEnd = u32 upto ctx.ir_values;
+type UnwindEnd = u32 upto ctx.unwinds;
 struct MaybeToken { past: TokenEnd = 0 as TokenEnd }
 struct MaybeNode { past: NodeEnd = 0 as NodeEnd }
 struct MaybeEdge { past: EdgeEnd = 0 as EdgeEnd }
@@ -198,6 +202,8 @@ struct Progress {
     // The for loops being checked, the first of ctx.live_views: a stack that
     // never shrinks, so that no table of ctx does while the checker runs.
     live_count: i64 = 0,
+    // The bodies being checked, the first of ctx.check_stack.
+    check_depth: i64 = 0,
     // The nodes the const for expansion being checked has made, its nested
     // ones' included, and how deep they nest (expand_const_for).
     const_for_nodes: i64 = 0,

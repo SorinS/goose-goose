@@ -60,8 +60,10 @@ recursive fn specialize_signature(symbol: SymbolId, call: NodeId, caller_scope: 
     while p > 0 { if ctx.nodes[ctx.edges[p - 1].value].a.past == 0 { generic = true; } p = ctx.edges[p - 1].next.past; }
     let written = ctx.nodes[the_node(ctx.nodes[call].a)].first;
     if generic && decl.flags & 2 != 0 { error_at(decl.token, "extern functions must be fully typed and non-generic"); }
+    let values = funval_count(call);
     if !generic {
         if written.past > 0 { if probing { return MaybeSymbol {}; } error_at(call_token, "non-generic function takes no type arguments"); }
+        if values > 0 { if probing { return MaybeSymbol {}; } error_at(call_token, str(values, " function value(s) for 0 unbound generic parameter(s)")); }
         return some_symbol(symbol);
     }
     if !arity_fits(the_node(decl.a), call) { if probing { return MaybeSymbol {}; } error_at(call_token, "argument count mismatch"); }
@@ -76,6 +78,7 @@ recursive fn specialize_signature(symbol: SymbolId, call: NodeId, caller_scope: 
         if supplied > 0 { ctx.symbols[s].ty = some_type(resolve_type(ctx.edges[supplied - 1].value, caller_scope)); supplied = ctx.edges[supplied - 1].next.past; }
         g = ctx.edges[g - 1].next.past;
     }
+    let generics_end = ctx.symbols.len;
     if supplied > 0 { if probing { return MaybeSymbol {}; } error_at(call_token, "too many type arguments"); }
     let specialized = clone_tree(the_node(original.decl));
     ctx.nodes[specialized].first = MaybeEdge {}; ctx.nodes[specialized].last = MaybeEdge {};
@@ -109,6 +112,19 @@ recursive fn specialize_signature(symbol: SymbolId, call: NodeId, caller_scope: 
             let value = value_of(ctx.edges[a - 1].value);
             if (pass == 1) == value.known { infer_type_pattern(the_node(ctx.nodes[ctx.edges[p - 1].value].a), natural_argument_type(value), bindings); }
             p = ctx.edges[p - 1].next.past; a = ctx.edges[a - 1].next.past;
+        }
+    }
+    // The generic parameters the arguments leave unbound take the call's
+    // function values, in order (spec 7.6).
+    var unbound = 0;
+    for i in first_binding..generics_end { if ctx.symbols[i].scope == bindings && ctx.symbols[i].kind == 1 && ctx.symbols[i].ty.past == 0 { unbound++; } }
+    if values > 0 {
+        if unbound != values { if probing { return MaybeSymbol {}; } error_at(call_token, str(values, " function value(s) for ", unbound, " unbound generic parameter(s)")); }
+        var f = ctx.nodes[the_node(ctx.nodes[call].c)].first.past;
+        for i in first_binding..generics_end {
+            if ctx.symbols[i].scope != bindings || ctx.symbols[i].kind != 1 || ctx.symbols[i].ty.past > 0 || f == 0 { continue; }
+            ctx.symbols[i].ty = ctx.nodes[ctx.edges[f - 1].value].ty;
+            f = ctx.edges[f - 1].next.past;
         }
     }
     // The types found are the instance's key, in the bindings' order.
@@ -176,6 +192,8 @@ recursive fn add_default_arguments(concrete: SymbolId, call: NodeId, caller_scop
             child(call, value);
             ctx.nodes[declared].flags |= PARAM_EXPANDING;
             check_expression(value, scope, some_type(expected));
+            // Checked where it is declared, never again in the caller's scope.
+            ctx.nodes[value].checked = true;
             ctx.nodes[declared].flags &= ~PARAM_EXPANDING;
         }
         index++; p = ctx.edges[p - 1].next.past;
@@ -190,6 +208,15 @@ recursive fn add_default_arguments(concrete: SymbolId, call: NodeId, caller_scop
 recursive fn default_names(n: NodeId, function: TokenId, param: TokenId, params: NodeId, scope: ScopeId) {
     let x = ctx.nodes[n];
     if x.tag == N_FUNVAL { return; }
+    // A member call looks for a function, which a function value of the
+    // name is, hiding a global function of it (spec 7.1, 7.6).
+    if x.tag == N_CALL && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_MEMBER {
+        let named = node(N_NAME, ctx.nodes[the_node(x.a)].token);
+        let ty = lookup(named, scope, 1).past;
+        if ty > 0 && ctx.symbols[ty - 1].decl.past == 0 && ctx.symbols[ty - 1].scope != 0 && ctx.symbols[ty - 1].ty.past > 0 && ctx.types[the_type(ctx.symbols[ty - 1].ty)].kind == T_FUNCTION {
+            error_at(ctx.nodes[named].token, str("the default of parameter ", ctx.tokens[param].text, " of ", ctx.tokens[function].text, " names function value ", ctx.tokens[ctx.nodes[named].token].text));
+        }
+    }
     if x.tag == N_NAME && x.flags & 1 == 0 {
         let what = str("the default of parameter ", ctx.tokens[param].text, " of ", ctx.tokens[function].text, " names ");
         var e = ctx.nodes[params].first.past;

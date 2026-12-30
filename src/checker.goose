@@ -49,7 +49,21 @@ struct Specialization {
     scc_low: i64 = 0,
     scc_on: bool = false,
     scc: i64 = -1,
+    // A specialization of function values (spec 7.6): the env symbol of
+    // each, a list of names (check_function); one of a block literal's body
+    // at a call of its value (check_funval_call), and the function its
+    // returns leave (the named function the literal is written in).
+    funvals: MaybeNode = MaybeNode {},
+    instance: bool = false,
+    funval_target: MaybeSpec = MaybeSpec {},
+    // The functions a return in a block may leave whose activations a call
+    // of this one may unwind to (ctx.unwinds, a list), and whether a return
+    // in a block leaves this one (its frame then holds the result).
+    unwinds: UnwindEnd = 0 as UnwindEnd,
+    unwind_target: bool = false,
 }
+// The functions a call may unwind to, a list per specialization.
+struct Unwind { target: SpecId, next: UnwindEnd = 0 as UnwindEnd }
 struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId, caller: MaybeSpec = MaybeSpec {}, statement: i64 = 0 }
 // What a for loop walks, live for its whole body (spec 5.2, 6.5): its type,
 // what it may view, and the loop's scope.
@@ -61,7 +75,7 @@ recursive fn may_view(n: NodeId, root: MaybeSymbol) -> bool {
     if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { return may_view(the_node(x.a), root); }
     if x.tag == N_IF && x.c.past > 0 { return may_view(the_node(x.b), root) || may_view(the_node(x.c), root); }
     if x.tag == N_BLOCK && x.a.past > 0 { return may_view(the_node(x.a), root); }
-    if x.tag == N_CALL && x.builtin == 0 {
+    if x.tag == N_CALL && (x.builtin == 0 || x.builtin == BUILTIN_FUNVAL_CALL || x.builtin == BUILTIN_FUNVAL_BINDING) {
         var e = x.first.past;
         while e > 0 {
             let a = ctx.edges[e - 1].value;
@@ -580,6 +594,27 @@ fn parameter_root(ty: TypeId, argument: Value) -> MaybeSymbol {
     if place.ty.past > 0 && ctx.types[the_type(place.ty)].kind == T_REFERENCE { return place.root; }
     return argument.place;
 }
+// Whether a parameter of a type takes an argument read-only: a read-only
+// value, or for a reference, a slot in read-only storage, a field or an
+// element of a value reached through a read-only place, whatever the view
+// the slot holds (spec 9.5).
+fn argument_readonly(ty: TypeId, arg: NodeId) -> bool {
+    return value_of(arg).readonly || (ctx.types[ty].kind == T_REFERENCE && ctx.types[ty].flags & 1 == 0 && slot_readonly(arg));
+}
+recursive fn slot_readonly(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { return slot_readonly(the_node(x.a)); }
+    if x.tag == N_MEMBER && x.a.past > 0 && x.field.past > 0 {
+        if ctx.fielddefs[the_field(x.field)].flags & (1 | 2 | FIELD_CONST_TYPE) != 0 { return true; }
+        return decay(value_of(the_node(x.a))).readonly || slot_readonly(the_node(x.a));
+    }
+    if x.tag == N_INDEX && x.a.past > 0 {
+        let a = decay(value_of(the_node(x.a)));
+        if ctx.types[a.ty].kind == T_SLICE { return a.readonly; }
+        return a.readonly || slot_readonly(the_node(x.a));
+    }
+    return false;
+}
 // The type a parameter takes an argument at: a slice or reference
 // parameter not declared const takes a read-only argument too, its
 // specialization then read-only (spec 9.5: parameters are generic over
@@ -685,6 +720,9 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_STRING { v.ty = slice_type(byte_type(), true); v.readonly = true; }
     else if tag == N_NAME {
         let found = lookup(n, scope, 2);
+        // A function value is called, or passed to a call that takes one
+        // (spec 7.6): naming it otherwise does nothing.
+        if found.past > 0 && is_funval_symbol(the_symbol(found)) { error_at(x.token, str(ctx.tokens[x.token].text, " is a function value: it is only called, or passed as a call's function value argument (§7.6)")); }
         if found.past == 0 {
             // An enum's name, whose variants are values (spec 3.5).
             let ty = lookup(n, scope, 1).past;
@@ -818,7 +856,10 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_CONSTRUCT { v = check_construct(n, scope); }
     else if tag == N_CALL && x.flags & CALL_TYPED_DEFAULT != 0 { v.ty = the_type(x.ty); }
     else if tag == N_CALL {
-        v = check_call(n, scope);
+        // Checked again (a loop's body): its arguments are, in the state
+        // the earlier pass left (spec 9.2).
+        ctx.nodes[n].flags &= ~(256 | 512);
+        v = check_call(n, scope, expected);
         // Of several results a value takes the first (spec 7.1): the call,
         // checked, moves under a member access of its first field.
         if is_tuple(v.ty) && ctx.nodes[n].flags & CALL_RESULTS == 0 {
@@ -871,7 +912,15 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_RETURN {
         if now.checking_function.past == 0 { error_at(x.token, "return outside a function"); }
         if x.a.past > 0 { error_at(x.token, "not supported by goose-goose yet: long-distance returns"); }
-        let spec = the_spec(now.checking_function);
+        var spec = the_spec(now.checking_function);
+        // A return in a block leaves the named function it is written in
+        // (spec 7.6): its value is that function's result.
+        let from_block = ctx.specializations[spec].instance;
+        if from_block {
+            let target = ctx.specializations[spec].funval_target;
+            if target.past == 0 { error_at(x.token, "return outside a function: a block in a global's initializer"); }
+            spec = the_spec(target);
+        }
         // Several values are the results' struct, built from them in order;
         // one call gives all of its results (spec 7.1).
         if child_count(n) > 1 { several_results(n, spec, scope); }
@@ -886,11 +935,13 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         var result = Value {};
         if e.past > 0 {
             result = check_expression(the_node(e), scope, expected_result);
+            mark_received(the_node(e));
             if expected_result.past > 0 && is_tuple(decay(result).ty) && is_tuple(the_type(expected_result)) && decay(result).ty != the_type(expected_result) && tuple_count(decay(result).ty) == tuple_count(the_type(expected_result)) {
                 result = forwarded_results(the_node(e), the_type(expected_result), scope);
             }
         }
         check_return(e, result, spec, x.token);
+        if from_block { funval_return(n, result, spec, x.token); }
         v.ty = bottom_type();
     } else if tag == N_BREAK || tag == N_CONTINUE {
         if now.loop_depth == 0 { error_at(x.token, "loop exit outside a loop or block"); }
@@ -919,6 +970,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_CONST_ASSERT { error_at(x.token, "not supported by goose-goose yet: const assert"); }
     else if tag == N_MULTI_ASSIGN { error_at(x.token, "not supported by goose-goose yet: an assignment of several results"); }
     else if tag == N_MATCH { error_at(x.token, "not supported by goose-goose yet: match"); }
+    else if tag == N_FUNVAL { error_at(x.token, "a block here is a function value, which is only passed as a call's last argument (§7.6)"); }
     else if tag == N_FUNCTION {
         let s = the_symbol(ctx.nodes[n].symbol);
         ctx.symbols[s].state = 2; ctx.symbols[s].capture_limit = ctx.symbols.len;
@@ -1545,6 +1597,7 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     }
     if ctx.nodes[n].flags & 1 == 0 && v.known { ctx.symbols[s].known = true; ctx.symbols[s].bits = v.bits; }
     store_lifetime(Value { ty: declared, root: v.root, held: v.held }, some_symbol(s), ctx.nodes[n].token);
+    if stacked(declared) { mark_received(init); }
 }
 recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     let x = ctx.nodes[n];
@@ -1595,7 +1648,7 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         let op = ctx.tokens[x.token].text;
         let shift = op == "<<=" || op == ">>=";
         let rhs = check_expression(source, scope, if shift { MaybeType {} } else { some_type(dest.ty) });
-        if whole { check_whole_assignment(source, rhs, dest, place, scope, x.token, n); }
+        if whole { check_whole_assignment(source, rhs, dest, place, scope, x.token, n); mark_received(source); }
         if !direct { check_stored_view(received(rhs, dest.ty), x.token); }
         // A shift's count is any integer, whatever the shifted type.
         if shift { if ctx.types[decay(rhs).ty].kind != T_INTEGER || ctx.types[dest.ty].kind != T_INTEGER { error_at(x.token, "integer shift operands required"); } }
@@ -2084,7 +2137,7 @@ recursive fn contains_index(ty: TypeId) -> bool {
     return is_index(ty);
 }
 
-recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
+recursive fn check_call(n: NodeId, scope: ScopeId, expected: MaybeType) -> Value {
     let callee = the_node(ctx.nodes[n].a);
     let token = ctx.nodes[n].token;
     let member = ctx.nodes[callee].tag == N_MEMBER;
@@ -2201,8 +2254,6 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         user_copy = ctx.types[given].kind == T_SLICE;
         if user_copy { ctx.nodes[n].flags |= 512; }
     }
-    // A block given after a call's arguments is a function value.
-    if ctx.nodes[n].flags & 128 != 0 { error_at(token, "not supported by goose-goose yet: block arguments (function values)"); }
     if !member && !user_copy && (name == "assert" || name == "abort" || name == "exit" || name == "copy" || name == "default") {
         if name == "default" {
             let t = first_child(callee); if t.past == 0 { error_at(token, "default requires a type argument"); }
@@ -2232,13 +2283,25 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         // type checking and generated evaluation keep source argument order.
         let function = node(N_NAME, ctx.nodes[callee].token);
         ctx.nodes[function].ns = ctx.nodes[callee].ns;
+        // A member call names a function value as a call by name does, and
+        // is an error (spec 7.6).
+        let named = lookup(function, scope, 0).past;
+        if named > 0 && is_funval_symbol((named - 1) as SymbolId) { error_at(ctx.nodes[callee].token, str("type parameter ", name, " is bound to a function value, which is called as ", name, "(...), not as a member")); }
         ctx.nodes[function].first = ctx.nodes[callee].first; ctx.nodes[function].last = ctx.nodes[callee].last;
         ctx.edges.push(Edge { value: the_node(ctx.nodes[callee].a), next: ctx.nodes[n].first });
         let edge = MaybeEdge { ctx.edges.len as EdgeEnd };
         ctx.nodes[n].first = edge; if ctx.nodes[n].last.past == 0 { ctx.nodes[n].last = edge; }
         ctx.nodes[n].a = some_node(function);
         if array_method { ctx.nodes[n].flags |= 256; }
-        return check_call(n, scope);
+        return check_call(n, scope, expected);
+    }
+    // A call of a function value bound where it is written (spec 7.6),
+    // unless an inner type parameter of its name hides it (spec 11.1).
+    let bound = lookup(callee, scope, 0).past;
+    if bound > 0 && is_funval_symbol((bound - 1) as SymbolId) { return check_funval_call(n, scope, (bound - 1) as SymbolId, expected); }
+    if bound > 0 && ctx.symbols[bound - 1].kind == 1 && ctx.symbols[bound - 1].decl.past == 0 && ctx.symbols[bound - 1].scope != 0 && lookup(callee, scope, 2).past > 0 && is_funval_symbol(the_symbol(lookup(callee, scope, 2))) {
+        let t = ctx.symbols[bound - 1].ty;
+        error_at(ctx.nodes[callee].token, str("type parameter ", name, " is bound to ", if t.past > 0 { "a type" } else { "no type" }, ", not a function"));
     }
     let found = lookup(callee, scope, 3);
     if found.past == 0 && !member && name == "embed_file" { return check_embed(n, scope); }
@@ -2251,14 +2314,347 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     }
     let s = the_symbol(found);
     if ctx.symbols[s].scope != 0 && ctx.symbols[s].state != 2 { error_at(ctx.nodes[callee].token, "nested function called before its declaration is reached"); }
+    detach_funvals(n, scope);
+    return checked_call(n, scope, s);
+}
+// A call of a function, or of the overloads a name has, resolved and
+// checked: its value.
+recursive fn checked_call(n: NodeId, scope: ScopeId, s: SymbolId) -> Value {
     let concrete = resolve_overload(s, n, scope);
+    if ctx.nodes[the_node(ctx.symbols[concrete].decl)].flags & 4 != 0 { error_at(ctx.nodes[n].token, str("thread_fn ", ctx.tokens[ctx.symbols[concrete].token].text, " is spawned with thread_spawn, not called")); }
     add_default_arguments(concrete, n, scope);
     let id = check_function(concrete, some_node(n), scope);
     ctx.checked_calls.push(CheckedCall { node: n, scope: scope, callee: id, caller: now.checking_function, statement: now.statement });
     check_shrinks(id, n, scope);
     ctx.nodes[n].callee = some_spec(id);
+    // It binds function values: its C passes their frames (c_call).
+    if ctx.nodes[n].c.past > 0 { ctx.nodes[n].builtin = BUILTIN_FUNVAL_BINDING; }
     let spec = ctx.specializations[id];
     return Value { ty: the_type(spec.result), root: spec.result_root, readonly: spec.result_readonly, growshrink: spec.result_growshrink, inexact: spec.result_inexact, held: spec.result_root, fields: spec.result_fields };
+}
+// Function values (spec 7.6). A block literal's type is the literal's where
+// it is written: a block checked again writes it again, as its nested
+// functions are declared again. A named function's is its symbol's, whose
+// overloads each call of the value resolves among.
+fn literal_type(n: NodeId, scope: ScopeId) -> TypeId {
+    return intern_type(Type { kind: T_FUNCTION, count: scope, flags: 1, decl: some_node(n), bytes: 8, scope: scope });
+}
+fn named_function_type(s: SymbolId) -> TypeId {
+    return intern_type(Type { kind: T_FUNCTION, flags: 2, decl: ctx.symbols[s].decl, owner: some_symbol(s), bytes: 8, scope: ctx.symbols[s].scope });
+}
+fn is_funval_symbol(s: SymbolId) -> bool {
+    let ty = ctx.symbols[s].ty;
+    return ctx.symbols[s].kind == 2 && ty.past > 0 && ctx.types[the_type(ty)].kind == T_FUNCTION;
+}
+// The function value an argument is by its form: a block literal, the name
+// of a function value bound where it is written, or a function's name that
+// no variable hides; none for any other argument.
+fn funval_argument(n: NodeId, scope: ScopeId) -> MaybeType {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNVAL { return some_type(literal_type(n, scope)); }
+    if x.tag != N_NAME || x.first.past > 0 { return MaybeType {}; }
+    let v = lookup(n, scope, 2).past;
+    if v > 0 { return if is_funval_symbol((v - 1) as SymbolId) { ctx.symbols[v - 1].ty } else { MaybeType {} }; }
+    let f = lookup(n, scope, 3).past;
+    if f > 0 { return some_type(named_function_type((f - 1) as SymbolId)); }
+    return MaybeType {};
+}
+// A call's last arguments that are function values move to its c, apart
+// from the arguments, which the parameters and their defaults then take in
+// order; they bind the generic parameters the arguments leave unbound
+// (specialize_signature). Each is annotated with its type, and a name of a
+// bound one with its env symbol, which the call passes on.
+fn detach_funvals(n: NodeId, scope: ScopeId) {
+    if ctx.nodes[n].c.past == 0 {
+        var keep = 0; var k = 0;
+        var e = ctx.nodes[n].first.past;
+        while e > 0 {
+            k++;
+            if funval_argument(ctx.edges[e - 1].value, scope).past == 0 { keep = k; }
+            e = ctx.edges[e - 1].next.past;
+        }
+        if keep == k { return; }
+        let values = node(N_BLOCK, ctx.nodes[n].token);
+        var last_kept = 0 as EdgeEnd;
+        e = ctx.nodes[n].first.past;
+        var kept = 0;
+        while kept < keep && e > 0 { last_kept = e; e = ctx.edges[e - 1].next.past; kept++; }
+        ctx.nodes[values].first = MaybeEdge { e }; ctx.nodes[values].last = ctx.nodes[n].last;
+        if last_kept > 0 { ctx.edges[last_kept - 1].next = MaybeEdge {}; ctx.nodes[n].last = MaybeEdge { last_kept }; }
+        else { ctx.nodes[n].first = MaybeEdge {}; ctx.nodes[n].last = MaybeEdge {}; }
+        ctx.nodes[n].c = some_node(values);
+    }
+    var e = ctx.nodes[the_node(ctx.nodes[n].c)].first.past;
+    while e > 0 {
+        let v = ctx.edges[e - 1].value;
+        let ty = funval_argument(v, scope);
+        if ty.past == 0 { error_at(ctx.nodes[v].token, "a function value must be a function name or block literal"); }
+        ctx.nodes[v].symbol = MaybeSymbol {};
+        if ctx.nodes[v].tag == N_NAME {
+            let bound = lookup(v, scope, 2).past;
+            if bound > 0 { ctx.nodes[v].symbol = MaybeSymbol { bound }; }
+            else {
+                let f = the_symbol(ctx.types[the_type(ty)].owner);
+                if ctx.symbols[f].scope != 0 && ctx.symbols[f].state != 2 { error_at(ctx.nodes[v].token, "nested function passed before its declaration is reached"); }
+                ctx.nodes[v].symbol = some_symbol(f);
+            }
+        }
+        annotate(v, Value { ty: the_type(ty) });
+        e = ctx.edges[e - 1].next.past;
+    }
+}
+fn funval_count(call: NodeId) -> i64 {
+    let values = ctx.nodes[call].c;
+    return if ctx.nodes[call].tag == N_CALL && values.past > 0 { child_count(the_node(values)) } else { 0 };
+}
+// The env symbols of a specialization's function values, in its generic
+// parameters' order: each a hidden parameter, the frame its value's
+// function reaches its variables through, named as the parameter (spec
+// 7.6: wherever F is in scope it names the function value).
+fn register_funvals(id: SpecId, bindings: ScopeId, scope: ScopeId) {
+    var found: SymbolId[>..<] = [];
+    var s = ctx.scopes[bindings].last;
+    while s > 0 {
+        let b = ctx.symbols[s - 1];
+        if b.kind == 1 && b.ty.past > 0 && ctx.types[the_type(b.ty)].kind == T_FUNCTION { found.push((s - 1) as SymbolId); }
+        s = b.earlier;
+    }
+    if found.len == 0 { return; }
+    let list = node(N_BLOCK, ctx.symbols[ctx.specializations[id].symbol].token);
+    var k = found.len;
+    while k > 0 {
+        k--;
+        let b = ctx.symbols[found[k]];
+        let env = add_symbol(Symbol { token: b.token, ns: MaybeToken {}, kind: 2, decl: MaybeNode {}, scope: scope, ty: b.ty, state: 2, flags: SYMBOL_FUNVAL });
+        let name = node(N_NAME, b.token);
+        ctx.nodes[name].symbol = some_symbol(env);
+        child(list, name);
+    }
+    ctx.specializations[id].funvals = some_node(list);
+}
+// A call of a function value (spec 7.6). A named function's is a call of
+// that name, its frame the env symbol's. A block's body runs as a function
+// of its own, an instance: its parameters (the block's, or `it` for one
+// argument) bound to the arguments, a fresh copy of its body checked here,
+// its names resolving where the block is written, whose function's frame
+// is its parent; its value is the call's, checked without the type the
+// call's value goes to, but a constant, or a choice of constants, adapts
+// there as one written there would.
+recursive fn check_funval_call(n: NodeId, scope: ScopeId, env: SymbolId, expected: MaybeType) -> Value {
+    let token = ctx.nodes[n].token;
+    let bound = ctx.types[symbol_type(env)];
+    if ctx.nodes[n].flags & 128 != 0 { error_at(token, "a function value call cannot itself take a trailing block"); }
+    if bound.flags == 2 {
+        detach_funvals(n, scope);
+        if ctx.nodes[n].c.past > 0 { error_at(token, "not supported by goose-goose yet: function values passed to a function value"); }
+        let v = checked_call(n, scope, the_symbol(bound.owner));
+        ctx.nodes[n].builtin = BUILTIN_FUNVAL_CALL; ctx.nodes[n].symbol = some_symbol(env);
+        return v;
+    }
+    let literal = the_node(bound.decl);
+    let written_in = bound.scope;
+    let params = the_node(ctx.nodes[literal].a);
+    let explicit = child_count(params) > 0;
+    let count = child_count(n);
+    if first_child(the_node(ctx.nodes[n].a)).past > 0 { error_at(token, "a block takes no type arguments"); }
+    if explicit && child_count(params) != count { error_at(token, str("this function value takes ", child_count(params), " argument(s), ", count, " given")); }
+    if !explicit && count > 1 { error_at(token, "a block with multiple arguments needs named parameters (x, y => ...)"); }
+    // The instance's parameters, each typed where the block writes a type
+    // (resolved where it is written), or by its argument's natural type.
+    let parameters = node(N_BLOCK, ctx.nodes[params].token);
+    if explicit {
+        var p = ctx.nodes[params].first.past;
+        while p > 0 {
+            let param = ctx.edges[p - 1].value;
+            var q = ctx.nodes[params].first.past;
+            while q > 0 && q != p { if same_name(ctx.nodes[ctx.edges[q - 1].value].token, ctx.nodes[param].token) { error_at(ctx.nodes[param].token, str("duplicate parameter ", ctx.tokens[ctx.nodes[param].token].text, " of a block")); } q = ctx.edges[q - 1].next.past; }
+            child(parameters, clone_tree(param));
+            p = ctx.edges[p - 1].next.past;
+        }
+    } else if count == 1 { child(parameters, node(N_PARAM, synthetic_token(TK_NAME, "it", ctx.nodes[literal].token, 0))); }
+    var p = ctx.nodes[parameters].first.past; var a = ctx.nodes[n].first.past;
+    while p > 0 && a > 0 {
+        let param = ctx.edges[p - 1].value; let arg = ctx.edges[a - 1].value;
+        var ty = MaybeType {};
+        if ctx.nodes[param].a.past > 0 {
+            block_parameter_sizes(the_node(ctx.nodes[param].a), parameters);
+            ty = some_type(resolve_type(the_node(ctx.nodes[param].a), written_in));
+        }
+        let v = check_expression(arg, scope, ty);
+        if ty.past == 0 {
+            let k = ctx.types[decay(v).ty].kind;
+            if v.ty == 0 || k == T_VOID || k == T_BOTTOM || k == T_FUNCTION { error_at(ctx.nodes[arg].token, "cannot infer a type for this argument"); }
+            ty = some_type(natural_argument_type(v));
+        }
+        let t = the_type(ty);
+        require_fit(arg, v, parameter_type(v, t));
+        if ctx.types[t].size_class > 0 && v.place.past > 0 { error_at(ctx.nodes[arg].token, "nonfixed value parameter needs a fresh value or explicit copy"); }
+        if ctx.types[t].size_class > 0 { ctx.carried.push(Carried { function: now.checking_function, statement: now.statement, token: ctx.nodes[arg].token }); }
+        ctx.nodes[param].ty = ty;
+        p = ctx.edges[p - 1].next.past; a = ctx.edges[a - 1].next.past;
+    }
+    // The instance: a function of its own, its symbol private, in the scope
+    // the block is written in, whose function's frame is its parent.
+    let at = ctx.nodes[literal].token;
+    let decl = node(N_FUNCTION, synthetic_token(TK_NAME, "block", at, 0));
+    let body = clone_tree(the_node(ctx.nodes[literal].b));
+    ctx.nodes[decl].a = some_node(parameters); ctx.nodes[decl].c = some_node(body);
+    let symbol = add_symbol(Symbol { token: ctx.nodes[decl].token, ns: MaybeToken {}, kind: 5, decl: some_node(decl), scope: written_in, state: 2 });
+    let fscope = scope_new(some_scope(written_in), MaybeSpec {});
+    if ctx.scopes[fscope].depth <= ctx.scopes[scope].depth { ctx.scopes[fscope].depth = ctx.scopes[scope].depth + 1; }
+    ctx.specializations.push(Specialization { symbol: symbol, body: some_node(body), scope: fscope, result: MaybeType {}, state: 1, parameters: parameters, caller: now.checking_function, instance: true });
+    let id = (ctx.specializations.len - 1) as SpecId;
+    ctx.scopes[fscope].function = some_spec(id);
+    // Its returns leave the named function the block is written in.
+    let writer = ctx.scopes[written_in].function;
+    if writer.past > 0 { ctx.specializations[id].funval_target = if ctx.specializations[the_spec(writer)].instance { ctx.specializations[the_spec(writer)].funval_target } else { writer }; }
+    p = ctx.nodes[parameters].first.past; a = ctx.nodes[n].first.past;
+    while p > 0 && a > 0 {
+        let param = ctx.edges[p - 1].value;
+        let s = register_symbol(ctx.nodes[param].token, MaybeToken {}, 2, some_node(param), fscope, ctx.nodes[param].flags);
+        let ty = the_type(ctx.nodes[param].ty);
+        ctx.symbols[s].ty = some_type(ty); ctx.symbols[s].state = 2;
+        ctx.symbols[s].readonly = syntax_readonly(ctx.nodes[param].a, written_in);
+        let argument = ctx.nodes[ctx.edges[a - 1].value];
+        ctx.symbols[s].held = argument.held; ctx.symbols[s].fields = argument.fields;
+        ctx.symbols[s].root = parameter_root(ty, value_of(ctx.edges[a - 1].value));
+        if ctx.types[ty].kind != T_REFERENCE && ctx.types[ty].kind != T_SLICE && contains_view(ty) { ctx.symbols[s].fields = MaybeEdge {}; }
+        ctx.symbols[s].growshrink = argument.growshrink;
+        ctx.symbols[s].inexact = argument.inexact;
+        if ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].kind == T_SLICE { ctx.symbols[s].readonly = ctx.symbols[s].readonly || argument_readonly(ty, ctx.edges[a - 1].value); }
+        ctx.nodes[param].symbol = some_symbol(s);
+        p = ctx.edges[p - 1].next.past; a = ctx.edges[a - 1].next.past;
+    }
+    let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement; let previous_break = now.break_seen;
+    now.checking_function = some_spec(id); now.loop_depth = 0; enter_check(id);
+    let tail_node = ctx.nodes[body].a;
+    let adapts = tail_node.past > 0 && adapting_value(the_node(tail_node), fscope);
+    let tail = check_expression(body, fscope, if adapts { expected } else { MaybeType {} });
+    if tail_node.past > 0 { mark_received(the_node(tail_node)); }
+    now.check_depth--; now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement; now.break_seen = previous_break;
+    var result = decay(tail);
+    if result.ty == 0 || ctx.types[result.ty].kind == T_BOTTOM { result = Value { ty: void_type() }; }
+    let view = ctx.types[result.ty].kind == T_SLICE || ctx.types[result.ty].kind == T_REFERENCE;
+    // The block's parameters and locals end with it (spec 7.6), as a bare
+    // block's do.
+    let root = content_root(result).past;
+    if contains_view(result.ty) && root > 0 && ctx.scopes[ctx.symbols[root - 1].scope].function == some_spec(id) { error_at(ctx.nodes[if tail_node.past > 0 { the_node(tail_node) } else { body }].token, "block result refers to a local or temporary that has ended"); }
+    ctx.specializations[id].result = some_type(result.ty);
+    ctx.specializations[id].result_root = content_root(result);
+    ctx.specializations[id].result_readonly = view && result.readonly;
+    ctx.specializations[id].result_growshrink = result.growshrink;
+    ctx.specializations[id].result_inexact = result.inexact;
+    ctx.specializations[id].result_fields = result.fields;
+    ctx.specializations[id].return_seen = true;
+    ctx.specializations[id].state = 2;
+    ctx.specializations[id].revision = now.view_revision;
+    ctx.checked_calls.push(CheckedCall { node: n, scope: scope, callee: id, caller: now.checking_function, statement: now.statement });
+    check_shrinks(id, n, scope);
+    ctx.nodes[n].callee = some_spec(id); ctx.nodes[n].builtin = BUILTIN_FUNVAL_CALL; ctx.nodes[n].symbol = some_symbol(env);
+    let spec = ctx.specializations[id];
+    var v = Value { ty: result.ty, root: spec.result_root, readonly: spec.result_readonly, growshrink: spec.result_growshrink, inexact: spec.result_inexact, held: spec.result_root, fields: spec.result_fields };
+    // A constant adapts where the call's value goes, as written there.
+    if adapts && tail.known { v.known = true; v.bits = tail.bits; v.complemented = tail.complemented; }
+    return v;
+}
+// In a block's own parameter types its parameters' names mean the
+// parameters, as in a function's (spec 3.3): no array size names one.
+recursive fn block_parameter_sizes(t: NodeId, parameters: NodeId) {
+    let x = ctx.nodes[t];
+    if x.tag == N_TYPE_ARRAY && x.b.past > 0 && ctx.nodes[the_node(x.b)].tag != N_TYPE { block_size_names(the_node(x.b), parameters); }
+    if x.a.past > 0 && x.tag != N_NAME { block_parameter_sizes(the_node(x.a), parameters); }
+    var e = x.first.past;
+    while e > 0 { block_parameter_sizes(ctx.edges[e - 1].value, parameters); e = ctx.edges[e - 1].next.past; }
+}
+recursive fn block_size_names(n: NodeId, parameters: NodeId) {
+    let x = ctx.nodes[n];
+    if x.tag == N_NAME && x.flags & 1 == 0 {
+        var p = ctx.nodes[parameters].first.past;
+        while p > 0 { if same_name(ctx.nodes[ctx.edges[p - 1].value].token, x.token) { error_at(x.token, str("array size ", ctx.tokens[x.token].text, " names a parameter, not a constant")); } p = ctx.edges[p - 1].next.past; }
+    }
+    if x.a.past > 0 { block_size_names(the_node(x.a), parameters); }
+    if x.b.past > 0 { block_size_names(the_node(x.b), parameters); }
+}
+// A call whose value is built where an expression's goes, through
+// parentheses, an if's branches and a block's value (CALL_RECEIVED).
+recursive fn mark_received(n: NodeId) {
+    let x = ctx.nodes[n];
+    if x.tag == N_CALL { ctx.nodes[n].flags |= CALL_RECEIVED; return; }
+    if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { mark_received(the_node(x.a)); }
+    if x.tag == N_IF && x.c.past > 0 { mark_received(the_node(x.b)); mark_received(the_node(x.c)); }
+    if x.tag == N_BLOCK && x.a.past > 0 { mark_received(the_node(x.a)); }
+}
+// A value that adapts to where it goes: a constant, an expression of
+// literals, a choice of constants, null, or a function value's call, whose
+// block's constant adapts as written there.
+recursive fn adapting_value(n: NodeId, scope: ScopeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_FLOAT || x.tag == N_NULL || literals_alone(n) || constant_choice(n) { return true; }
+    if x.tag == N_UNARY && x.a.past > 0 { return adapting_value(the_node(x.a), scope); }
+    if x.tag == N_CALL && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_NAME {
+        let named = lookup(the_node(x.a), scope, 0).past;
+        return named > 0 && is_funval_symbol((named - 1) as SymbolId);
+    }
+    return x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 && adapting_value(the_node(x.a), scope) && adapting_value(the_node(x.b), scope);
+}
+// A return in a block (spec 7.6, 7.9) leaves the named function the block
+// is written in, target, and every call in between: its value is that
+// function's result, and a reference it gives may not be rooted in any of
+// those calls, the block's own among them.
+fn funval_return(n: NodeId, v: Value, target: SpecId, token: TokenId) {
+    let spec = the_spec(now.checking_function);
+    ctx.nodes[n].callee = some_spec(target);
+    ctx.specializations[target].unwind_target = true;
+    add_unwind(spec, target);
+    let result = the_type(ctx.specializations[target].result);
+    if tuple_nonfixed(result) { error_at(token, "not supported by goose-goose yet: a block's return of several results, one not fixed-size"); }
+    // The calls the return leaves are those being checked above target.
+    let root = content_root(received(v, result)).past;
+    if contains_view(result) && root > 0 && ctx.symbols[root - 1].scope != 0 {
+        let owner = ctx.scopes[ctx.symbols[root - 1].scope].function;
+        var k = now.check_depth;
+        if k > ctx.check_stack.len { k = ctx.check_stack.len; }
+        while k > 0 {
+            k--;
+            let leaves = ctx.check_stack[k];
+            if leaves == target { break; }
+            if some_spec(leaves) == owner { error_at(token, str("returning a reference rooted in ", ctx.tokens[ctx.symbols[root - 1].token].text, ", which dies with the call of ", ctx.tokens[ctx.symbols[ctx.specializations[leaves].symbol].token].text, " that this return leaves")); }
+        }
+    }
+}
+// The body of id is being checked, within those being checked: a stack
+// that never shrinks, as no table of ctx does while the checker runs.
+fn enter_check(id: SpecId) {
+    let depth = now.check_depth;
+    if depth >= 0 && depth < ctx.check_stack.len { ctx.check_stack[depth] = id; } else { ctx.check_stack.push(id); }
+    now.check_depth++;
+}
+// Adds target to what a call of spec may unwind to; whether it was new.
+fn add_unwind(spec: SpecId, target: SpecId) -> bool {
+    var u = ctx.specializations[spec].unwinds;
+    while u > 0 { if ctx.unwinds[u - 1].target == target { return false; } u = ctx.unwinds[u - 1].next; }
+    ctx.unwinds.push(Unwind { target: target, next: ctx.specializations[spec].unwinds });
+    ctx.specializations[spec].unwinds = ctx.unwinds.len as UnwindEnd;
+    return true;
+}
+// What each call may unwind to: what its callee's calls may, but the
+// function that catches it, through the calls in between.
+fn settle_unwinds() {
+    if ctx.unwinds.len == 0 { return; }
+    var changed = true;
+    while changed {
+        changed = false;
+        for call in ctx.checked_calls {
+            let caller = ctx.scopes[call.scope].function;
+            if caller.past == 0 { continue; }
+            var u = ctx.specializations[call.callee].unwinds;
+            while u > 0 {
+                let t = ctx.unwinds[u - 1].target;
+                if some_spec(t) != caller && add_unwind(the_spec(caller), t) { changed = true; }
+                u = ctx.unwinds[u - 1].next;
+            }
+        }
+    }
 }
 // `embed_file(path)` (spec 12): the bytes of a file, read now, relative to
 // the file of the call, a view of static data. The path is a string
@@ -2482,7 +2878,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
                 if ps.growshrink != av.growshrink && !(existing.state == 1 && !av.growshrink) { same = false; }
                 if ctx.types[pt].kind == T_REFERENCE || ctx.types[pt].kind == T_SLICE {
                     if ps.root != parameter_root(pt, av) { same = false; }
-                    if ctx.types[pt].flags & 1 == 0 && ps.readonly != av.readonly { same = false; }
+                    if ctx.types[pt].flags & 1 == 0 && ps.readonly != argument_readonly(pt, ctx.edges[ae - 1].value) { same = false; }
                 } else if contains_view(pt) && ps.held != av.held {
                     // A holder passed by value can contain longer-lived views
                     // than the body's conservative bound, including literals.
@@ -2556,18 +2952,21 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
             if ctx.types[ty].kind != T_REFERENCE && ctx.types[ty].kind != T_SLICE && contains_view(ty) { ctx.symbols[s].fields = MaybeEdge {}; }
             ctx.symbols[s].growshrink = argument.growshrink;
             ctx.symbols[s].inexact = argument.inexact;
-            if ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].kind == T_SLICE { ctx.symbols[s].readonly = ctx.symbols[s].readonly || argument.readonly; }
+            if ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].kind == T_SLICE { ctx.symbols[s].readonly = ctx.symbols[s].readonly || argument_readonly(ty, ctx.edges[actual - 1].value); }
             actual = ctx.edges[actual - 1].next.past;
         }
         ctx.nodes[param].symbol = some_symbol(s); p = ctx.edges[p - 1].next.past;
     }
+    // The function values its generic parameters are bound to (spec 7.6).
+    if ctx.symbols[symbol].kind == 5 && ctx.symbols[symbol].scope != 0 { register_funvals(id, ctx.symbols[symbol].scope, scope); }
     if ctx.nodes[decl].flags & 2 == 0 {
         let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement;
-        now.checking_function = some_spec(id); now.loop_depth = 0;
+        now.checking_function = some_spec(id); now.loop_depth = 0; enter_check(id);
         let content = the_node(body);
         let tail = check_expression(content, scope, result);
+        if ctx.nodes[content].a.past > 0 { mark_received(the_node(ctx.nodes[content].a)); }
         if ctx.types[tail.ty].kind != T_BOTTOM { check_return(ctx.nodes[content].a, tail, id, ctx.nodes[decl].token); }
-        now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement;
+        now.check_depth--; now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement;
         if has_distinct(decl) { now.visit++; distinct_stores(content, now.visit); }
     }
     if ctx.specializations[id].result.past == 0 { ctx.specializations[id].result = some_type(void_type()); }
@@ -2670,11 +3069,11 @@ recursive fn recheck_nested(id: SpecId) {
     if ctx.nodes[decl].flags & 2 != 0 { return; }
     ctx.specializations[id].revision = now.view_revision;
     let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement; let previous_mark = now.loop_mark;
-    now.checking_function = some_spec(id); now.loop_depth = 0; now.loop_mark = 0;
+    now.checking_function = some_spec(id); now.loop_depth = 0; enter_check(id); now.loop_mark = 0;
     let content = the_node(spec.body);
     let tail = check_expression(content, spec.scope, spec.result);
     if ctx.types[tail.ty].kind != T_BOTTOM { check_return(ctx.nodes[content].a, tail, id, ctx.nodes[decl].token); }
-    now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement; now.loop_mark = previous_mark;
+    now.check_depth--; now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement; now.loop_mark = previous_mark;
 }
 fn check_program() {
     for n in ctx.declarations {
@@ -2735,6 +3134,7 @@ fn check_program() {
     for s in ctx.symbols {
         if s.adapted && s.written.past > 0 { error_at(the_token(s.written), str(ctx.tokens[s.token].text, " is bound to a writable reference here, through which it may change, while a use as a literal relies on it keeping its initializer's value")); }
     }
+    settle_unwinds();
     // Replay after bodies have closed, including recursive back edges whose
     // eventual shrink effects were not known on the first traversal.
     var changed = true;
@@ -2759,6 +3159,15 @@ fn check_program() {
         var into_cycle = false;
         if call.caller.past > 0 && call.caller == caller { into_cycle = ctx.specializations[call.callee].scc == ctx.specializations[the_spec(caller)].scc; }
         else if call.caller.past > 0 { now.visit++; into_cycle = reaches_function(call.callee, the_spec(call.caller), now.visit); }
+        // A result not fixed in size that lands in a temporary of the
+        // statement, held across the call (spec 7.8).
+        let result = ctx.specializations[call.callee].result;
+        if into_cycle && result.past > 0 && ctx.types[the_type(result)].size_class > 0 && ctx.nodes[call.node].flags & CALL_RECEIVED == 0 && caller.past > 0 {
+            let who = ctx.tokens[ctx.symbols[ctx.specializations[the_spec(caller)].symbol].token].text;
+            let through = ctx.specializations[call.callee];
+            if through.instance { error_at(ctx.nodes[call.node].token, str(who, " calls into its recursive cycle inside the block it calls here, whose non-fixed-size value would land in a temporary")); }
+            error_at(ctx.nodes[call.node].token, str(who, " calls into its recursive cycle through ", ctx.tokens[ctx.symbols[through.symbol].token].text, ", whose non-fixed-size result would land in a temporary here"));
+        }
         if into_cycle {
             for t in ctx.carried {
                 if t.function == call.caller && t.statement == call.statement { error_at(ctx.nodes[call.node].token, "call into a recursive cycle while a nonfixed temporary of the same statement is live"); }
@@ -2798,7 +3207,7 @@ fn index_part(t: Type) -> MaybeField {
 // this also rejects shrinking a field beside the named one of its type.
 fn check_index_types() {
     for t in ctx.types {
-        if t.owner.past == 0 { continue; }
+        if t.owner.past == 0 || t.kind != T_INTEGER { continue; }
         let token = ctx.symbols[the_symbol(t.owner)].token;
         let part = index_part(t);
         let array = ctx.types[if part.past > 0 { ctx.fielddefs[the_field(part)].ty } else { symbol_type(the_symbol(t.owner)) }];
