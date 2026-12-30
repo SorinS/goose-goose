@@ -918,6 +918,9 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         else if op == "==" || op == "!=" {
             if numeric(a.ty) && numeric(b.ty) { let common = merge_numeric(a, b, x.token); require_fit(the_node(x.a), a, common); require_fit(the_node(x.b), b, common); }
             else if a.ty != b.ty && !(element_type(a.ty).past > 0 && element_type(a.ty) == element_type(b.ty)) { error_at(x.token, "equality operands have different types"); }
+            // goose's C compares no struct with a resizable tail (its codegen:
+            // "comparing resizable structs is unsupported").
+            if framed(a.ty) || holds_framed(a.ty) { error_at(x.token, "not supported by goose-goose yet: comparing structs with a resizable tail, which goose's C does not compare either"); }
             v.ty = boolean_type();
         } else {
             var common = a.ty;
@@ -1866,6 +1869,15 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     store_lifetime(Value { ty: declared, root: v.root, held: v.held }, some_symbol(s), ctx.nodes[n].token);
     ctx.symbols[s].bound_held = ctx.symbols[s].held;
     if stacked(declared) { mark_received(init); }
+}
+// Whether a value of a type holds a framed struct by value (a frame object
+// inside a fixed array cannot be; a struct's tail can).
+recursive fn holds_framed(ty: TypeId) -> bool {
+    let t = ctx.types[ty];
+    if t.kind != T_STRUCT || t.size_class == SIZE_ROOT { return false; }
+    var f = t.first.past;
+    while f > 0 { let ft = ctx.fielddefs[f - 1].ty; if framed(ft) || holds_framed(ft) { return true; } f = ctx.fielddefs[f - 1].next.past; }
+    return false;
 }
 // A node without the parentheses around it.
 recursive fn unparenthesized(n: NodeId) -> Node {
