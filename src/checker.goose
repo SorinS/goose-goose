@@ -914,6 +914,8 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
                 if a.known && !b.known && fits(a, b.ty) { v.ty = b.ty; require_fit(the_node(x.b), a, b.ty); }
                 else if fits(b, a.ty) { require_fit(the_node(x.c), b, a.ty); }
                 else if fits(a, b.ty) { v.ty = b.ty; require_fit(the_node(x.b), a, b.ty); }
+                // Arrays of other lengths, each fitting where the value goes.
+                else if expected.past > 0 && element_type(a.ty).past > 0 && fits(a, the_type(expected)) && fits(b, the_type(expected)) { v.ty = the_type(expected); require_fit(the_node(x.b), a, v.ty); require_fit(the_node(x.c), b, v.ty); }
                 else { error_at(x.token, "branches have incompatible types"); }
             }
             if root_depth(b.root) > root_depth(v.root) { v.root = b.root; }
@@ -1671,11 +1673,23 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     let whole = ctx.types[dest.ty].size_class == 2;
     if ctx.types[dest.ty].size_class == SIZE_ROOT { error_at(x.token, "not supported by goose-goose yet: a whole assignment of a root struct"); }
     if whole && ctx.tokens[x.token].text != "=" { error_at(x.token, "not supported by goose-goose yet: elementwise compound assignment"); }
-    if whole && (!direct || ctx.symbols[place].scope == 0 || ctx.scopes[ctx.symbols[place].scope].function != now.checking_function) {
-        if ctx.symbols[place].scope == 0 {
-            for t in ctx.types { if t.kind == T_INTEGER && t.owner == dest.place && t.part.past == 0 { error_at(x.token, str("cannot assign ", ctx.tokens[ctx.symbols[place].token].text, ": an index type names ", ctx.tokens[ctx.symbols[place].token].text, ", so its length never goes down")); } }
+    // What a whole assignment builds over (spec 4.4): a variable's array, a
+    // local's or a global's, the one a reference refers to, or a field of a
+    // root struct.
+    var over = WholeTarget { kind: 0, place: place, root: dest.root, ty: dest.ty, field: MaybeField {} };
+    if whole {
+        let reference = ctx.types[raw.ty].kind == T_REFERENCE;
+        if tag == N_NAME && !reference { over.kind = if ctx.symbols[place].scope == 0 { WHOLE_GLOBAL } else { WHOLE_LOCAL }; }
+        else if tag == N_NAME { over.kind = WHOLE_REFERENCE; over.root = raw.root; }
+        else if tag == N_MEMBER && ctx.symbols[place].scope == 0 && ctx.types[symbol_type(place)].size_class == SIZE_ROOT && ctx.nodes[the_node(ctx.nodes[target].a)].tag == N_NAME { over.kind = WHOLE_FIELD; over.field = ctx.nodes[target].field; }
+        else { error_at(x.token, "not supported by goose-goose yet: a whole assignment of a resizable array other than a variable's, a reference's or a root struct's field"); }
+        // An index type names the array: its length never goes down.
+        let named = if over.kind == WHOLE_REFERENCE { over.root } else { some_symbol(place) };
+        for t in ctx.types {
+            if t.kind != T_INTEGER || named.past == 0 || t.owner != named { continue; }
+            let part_named = if over.kind == WHOLE_FIELD { t.part.past > 0 && index_part(t) == over.field } else { t.part.past == 0 };
+            if part_named { let name = ctx.tokens[ctx.symbols[the_symbol(named)].token].text; error_at(x.token, str("cannot assign ", name, ": an index type names ", name, ", so its length never goes down")); }
         }
-        error_at(x.token, "not supported by goose-goose yet: a whole assignment of a resizable array other than a local variable's");
     }
     if is_index(dest.ty) && ctx.tokens[x.token].text != "=" { error_at(x.token, "an index cannot be computed in place; make one with `as`"); }
     if ctx.symbols[place].flags & 32 != 0 { error_at(x.token, "cannot write a by-value iteration binding"); }
@@ -1686,7 +1700,7 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         let op = ctx.tokens[x.token].text;
         let shift = op == "<<=" || op == ">>=";
         let rhs = check_expression(source, scope, if shift { MaybeType {} } else { some_type(dest.ty) });
-        if whole { check_whole_assignment(source, rhs, dest, place, scope, x.token, n); mark_received(source); }
+        if whole { check_whole_assignment(source, rhs, dest, over, scope, x.token, n); mark_received(source); }
         if !direct { check_stored_view(received(rhs, dest.ty), x.token); }
         // A shift's count is any integer, whatever the shifted type.
         if shift { if ctx.types[decay(rhs).ty].kind != T_INTEGER || ctx.types[dest.ty].kind != T_INTEGER { error_at(x.token, "integer shift operands required"); } }
@@ -1761,41 +1775,107 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
 // in their place: a fresh value, a copy, a fixed-size value, or a result a
 // call of several gave (a results variable's, moved); it may not use the
 // array, and the assignment shrinks the array.
-fn check_whole_assignment(source: NodeId, rhs: Value, dest: Value, place: SymbolId, scope: ScopeId, token: TokenId, site: NodeId) {
+fn check_whole_assignment(source: NodeId, rhs: Value, dest: Value, over: WholeTarget, scope: ScopeId, token: TokenId, site: NodeId) {
     let moved = ctx.nodes[source].tag == N_MEMBER && ctx.nodes[source].a.past > 0 && is_results_name(the_node(ctx.nodes[source].a)) && ctx.types[rhs.ty].kind != T_REFERENCE;
     if !moved && ctx.types[decay(rhs).ty].size_class > 0 && (rhs.place.past > 0 || ctx.types[rhs.ty].kind == T_REFERENCE) { error_at(ctx.nodes[source].token, "nonfixed storage is not copied implicitly; use copy or bind by reference"); }
     shrink_array(dest, scope, token, false, site, "assign");
     now.visit++;
-    whole_assignment_uses(source, place, now.visit, MaybeSpec {});
+    whole_assignment_uses(source, over, now.visit, MaybeSpec {});
 }
-// What uses the array a whole assignment builds over, in its value: its
-// name, a reference or a holder that may refer to it, a nested function
-// that names either (through, the call of the value that reaches it), or a
-// call into a recursive cycle still being checked, which counts as using
-// every variable in scope.
-recursive fn whole_assignment_uses(n: NodeId, place: SymbolId, visit: i64, through: MaybeSpec) {
+// The array a whole assignment builds over (spec 4.4): a local's, a
+// global's, the one a reference (place) refers to (root), or a root
+// struct's (place) field; of type ty.
+const WHOLE_LOCAL = 1;
+const WHOLE_GLOBAL = 2;
+const WHOLE_REFERENCE = 3;
+const WHOLE_FIELD = 4;
+struct WholeTarget { kind: i64, place: SymbolId, root: MaybeSymbol, ty: TypeId, field: MaybeField }
+// Whether the array may be any of its type a function can name: a global's,
+// a root struct's field, or one a reference refers to that this checker's
+// roots do not tell (a parameter's own, a global's).
+fn whole_wide(over: WholeTarget) -> bool {
+    if over.kind == WHOLE_GLOBAL || over.kind == WHOLE_FIELD { return true; }
+    if over.kind != WHOLE_REFERENCE || over.root.past == 0 { return over.kind == WHOLE_REFERENCE; }
+    let r = ctx.symbols[the_symbol(over.root)];
+    return r.scope == 0 || the_symbol(over.root) == over.place || (r.decl.past > 0 && ctx.nodes[the_node(r.decl)].tag == N_PARAM && ctx.types[the_type(r.ty)].kind == T_REFERENCE);
+}
+// Whether a variable may be the array, or refer to it: the variable
+// assigned, the array a reference refers to, a reference rooted there, a
+// holder of what refers there; where the array may be any of its type, a
+// reference of that type to what a parameter of the function assigning it
+// refers to, which a caller may bind to it (a global reference points where
+// its initializer bound it, since goose-goose rebinds none; a callee's
+// parameter where its call bound it), or, for a reference's, a global of
+// its type.
+fn whole_names(s: SymbolId, over: WholeTarget) -> bool {
+    if s == over.place || some_symbol(s) == over.root { return true; }
+    let sym = ctx.symbols[s];
+    if sym.kind != 2 || sym.ty.past == 0 { return false; }
+    let t = the_type(sym.ty);
+    let reference = ctx.types[t].kind == T_REFERENCE;
+    if reference && ctx.types[t].element == some_type(over.ty) && (sym.root == over.root || sym.root == some_symbol(over.place)) { return true; }
+    if sym.held.past > 0 && (sym.held == over.root || sym.held == some_symbol(over.place)) && contains_view(t) { return true; }
+    if !whole_wide(over) || over.kind == WHOLE_FIELD { return false; }
+    if reference && ctx.types[t].element == some_type(over.ty) && (own_parameter(s) || (sym.root.past > 0 && own_parameter(the_symbol(sym.root)))) { return true; }
+    return over.kind == WHOLE_REFERENCE && sym.scope == 0 && t == over.ty;
+}
+// A parameter of the function being checked.
+fn own_parameter(s: SymbolId) -> bool {
+    let sym = ctx.symbols[s];
+    return sym.scope != 0 && sym.decl.past > 0 && ctx.nodes[the_node(sym.decl)].tag == N_PARAM && ctx.scopes[sym.scope].function == now.checking_function;
+}
+// What uses the array a whole assignment builds over, in its value: a
+// variable that may be it or refer to it (whole_names), a function that
+// names one (through, the call of the value that reaches it: a nested one,
+// or any where the array may be any of its type), or a call into a
+// recursive cycle still being checked, which counts as using every
+// variable in scope. A root struct's other fields are other arrays.
+recursive fn whole_assignment_uses(n: NodeId, over: WholeTarget, visit: i64, through: MaybeSpec) {
     let x = ctx.nodes[n];
     if x.tag == N_FUNCTION { return; }
+    if over.kind == WHOLE_FIELD && x.tag == N_MEMBER && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_NAME && ctx.nodes[the_node(x.a)].symbol == some_symbol(over.place) {
+        if x.field == over.field { whole_use_error(x.token, over.place, over.place, through, false); }
+        // Another field holds no view of the assigned one's elements.
+        if x.field.past > 0 && holds_view_of(ctx.fielddefs[the_field(x.field)].ty, element_type(over.ty)) { error_at(x.token, "not supported by goose-goose yet: a field that may refer into the root struct's field assigned whole, in its value"); }
+        return;
+    }
     if x.tag == N_NAME && x.symbol.past > 0 {
         let s = the_symbol(x.symbol);
-        let k = if ctx.symbols[s].ty.past > 0 { ctx.types[symbol_type(s)].kind } else { T_VOID };
-        let holds = ctx.symbols[s].held == some_symbol(place) && ctx.symbols[s].ty.past > 0 && contains_view(symbol_type(s));
-        if s == place || (k == T_REFERENCE && ctx.symbols[s].root == some_symbol(place)) || holds { whole_use_error(x.token, place, s, through, false); }
+        if whole_names(s, over) { whole_use_error(x.token, over.place, s, through, false); }
+    }
+    // print, str and format call the user's format of what they render.
+    if x.tag == N_CALL && (x.builtin == 20 || x.builtin == 21 || x.builtin == 22) {
+        var e = x.first.past;
+        while e > 0 {
+            let user = ctx.types[decay(value_of(ctx.edges[e - 1].value)).ty].formatter;
+            if user.past > 0 { whole_callee_uses(the_spec(user), over, visit, if through.past > 0 { through } else { user }, x.token); }
+            e = ctx.edges[e - 1].next.past;
+        }
     }
     if x.tag == N_CALL && x.callee.past > 0 {
         let callee = the_spec(x.callee);
         let by = if through.past > 0 { through } else { x.callee };
-        if ctx.specializations[callee].state == 1 { whole_use_error(x.token, place, place, by, true); }
-        // Only a nested function names another function's locals.
+        if ctx.specializations[callee].state == 1 { whole_use_error(x.token, over.place, over.place, by, true); }
+        // Only a nested function names another function's locals; any may
+        // name a global, and the array a global or a parameter refers to.
         let body = ctx.specializations[callee].body;
-        if ctx.symbols[ctx.specializations[callee].symbol].scope != 0 && ctx.specializations[callee].visit != visit && body.past > 0 {
+        if (whole_wide(over) || ctx.symbols[ctx.specializations[callee].symbol].scope != 0) && ctx.specializations[callee].visit != visit && body.past > 0 {
             ctx.specializations[callee].visit = visit;
-            whole_assignment_uses(the_node(body), place, visit, by);
+            whole_assignment_uses(the_node(body), over, visit, by);
         }
     }
-    for sub in [x.a, x.b, x.c] { if sub.past > 0 { whole_assignment_uses(the_node(sub), place, visit, through); } }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 { whole_assignment_uses(the_node(sub), over, visit, through); } }
     var e = x.first.past;
-    while e > 0 { whole_assignment_uses(ctx.edges[e - 1].value, place, visit, through); e = ctx.edges[e - 1].next.past; }
+    while e > 0 { whole_assignment_uses(ctx.edges[e - 1].value, over, visit, through); e = ctx.edges[e - 1].next.past; }
+}
+// A function the value calls (through): its body's uses of the array.
+fn whole_callee_uses(callee: SpecId, over: WholeTarget, visit: i64, through: MaybeSpec, at: TokenId) {
+    if ctx.specializations[callee].state == 1 { whole_use_error(at, over.place, over.place, through, true); }
+    let body = ctx.specializations[callee].body;
+    if (whole_wide(over) || ctx.symbols[ctx.specializations[callee].symbol].scope != 0) && ctx.specializations[callee].visit != visit && body.past > 0 {
+        ctx.specializations[callee].visit = visit;
+        whole_assignment_uses(the_node(body), over, visit, through);
+    }
 }
 // goose's words for a use of the array a whole assignment builds over: of
 // `used` (the array, or what may refer to it), or of a function still
@@ -1821,12 +1901,17 @@ fn whole_use_error(at: TokenId, place: SymbolId, used: SymbolId, through: MaybeS
 // besides the value; or a global's, or one a reference reaches, which may
 // be any array of its type that a function can name (wide).
 fn check_appended_construction(receiver: NodeId, array: Value, value: NodeId) {
-    if ctx.nodes[receiver].tag != N_NAME || array.root.past == 0 { error_at(ctx.nodes[value].token, "not supported by goose-goose yet: a constructed array appended to an array other than a variable's"); }
+    // Or a root struct's field, its other fields other arrays.
+    let field = ctx.nodes[receiver].tag == N_MEMBER && ctx.nodes[receiver].field.past > 0 && ctx.nodes[receiver].a.past > 0 && ctx.nodes[the_node(ctx.nodes[receiver].a)].tag == N_NAME && array.root.past > 0 && ctx.symbols[the_symbol(array.root)].scope == 0 && ctx.types[symbol_type(the_symbol(array.root))].size_class == SIZE_ROOT;
+    if (ctx.nodes[receiver].tag != N_NAME && !field) || array.root.past == 0 { error_at(ctx.nodes[value].token, "not supported by goose-goose yet: a constructed array appended to an array other than a variable's or a root struct's field"); }
     let place = the_symbol(array.root);
     let decl = ctx.symbols[place].decl;
     let wide = ctx.symbols[place].scope == 0 || array.inexact || (decl.past > 0 && ctx.nodes[the_node(decl)].tag == N_PARAM && ctx.types[symbol_type(place)].kind == T_REFERENCE);
+    let previous = now.construct_field;
+    now.construct_field = if field { ctx.nodes[receiver].field } else { MaybeField {} };
     now.visit++;
     construction_uses(value, place, array.ty, wide, now.visit, MaybeSpec {}, receiver);
+    now.construct_field = previous;
 }
 // What in a value appended to an array may change it (check_appended_
 // construction): a growth or a shrink of it by a builtin, in goose's words;
@@ -1837,6 +1922,10 @@ fn check_appended_construction(receiver: NodeId, array: Value, value: NodeId) {
 recursive fn construction_uses(n: NodeId, place: SymbolId, ty: TypeId, wide: bool, visit: i64, through: MaybeSpec, receiver: NodeId) {
     let x = ctx.nodes[n];
     if x.tag == N_FUNCTION { return; }
+    // A root struct's other field than the one built in, which holds no
+    // view of its elements, is another array.
+    let field = now.construct_field;
+    if field.past > 0 && x.tag == N_MEMBER && x.field.past > 0 && x.field != field && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_NAME && ctx.nodes[the_node(x.a)].symbol == some_symbol(place) && !holds_view_of(ctx.fielddefs[the_field(x.field)].ty, element_type(ty)) { return; }
     if x.tag == N_CALL && through.past == 0 && ((x.builtin >= 10 && x.builtin <= 14) || x.builtin == 22) {
         let target = if x.builtin == 22 { first_child(n) } else { ctx.nodes[the_node(x.a)].a };
         if target.past > 0 && names_array(the_node(target), place, ty, false) { construction_error(x.token, x.builtin, the_node(target), receiver); }

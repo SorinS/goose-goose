@@ -235,6 +235,9 @@ struct Progress {
     da_assigning: bool = false,
     // A count of the changes to a tracked local's state.
     da_revision: i64 = 0,
+    // The root struct's field a constructed array is appended to
+    // (check_appended_construction).
+    construct_field: MaybeField = MaybeField {},
     // The nodes the const for expansion being checked has made, its nested
     // ones' included, and how deep they nest (expand_const_for).
     const_for_nodes: i64 = 0,
