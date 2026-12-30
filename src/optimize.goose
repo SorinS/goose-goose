@@ -198,8 +198,12 @@ recursive fn operation(op: i64, bits: i64, signed: bool, first: ValueId, second:
                 return converted_to(narrow, 64, signed);
             }
         }
-        // (z op c1) op c2 is z op (c1 op c2), for + ^ & |.
-        if (op == IR_ADD || op == IR_XOR || op == IR_AND || op == IR_OR) && p.op == op && p.bits == bits && p.signed == signed && ctx.ir_values[the_value(p.b)].op == IR_CONST {
+        // (z op c1) op c2 is z op (c1 op c2), for + ^ & |, and (B2.6) for *:
+        // a product of products by constants is one product, which `placed`
+        // decomposes where clang would (x * 3 * 5 two leas still), and an
+        // affine step unrolled, (h * a + b) * a + b, is h * a^2 + (a * b + b):
+        // countdown's range_u32 and big_const, which clang folds so.
+        if (op == IR_ADD || op == IR_XOR || op == IR_AND || op == IR_OR || op == IR_MUL) && p.op == op && p.bits == bits && p.signed == signed && ctx.ir_values[the_value(p.b)].op == IR_CONST {
             return operation(op, bits, signed, the_value(p.a), some_value(constant(bits, signed, folded(op, bits, signed, ctx.ir_values[the_value(p.b)].constant, c))));
         }
         if c == 0 && (op == IR_MUL || op == IR_AND) { return b; }
@@ -326,12 +330,16 @@ recursive fn gather(v: ValueId, count: u64, fam: i64, root: bool, mark: i64) {
         else { break; }
         n = the_value(y.a);
     }
+    gather_term(n, k, x.uses == 1, mark);
+}
+// Term n counted k times more among the terms after `mark`.
+fn gather_term(n: ValueId, k: u64, alone: bool, mark: i64) {
     var i = mark;
     while i < ctx.ir_terms.len {
         if ctx.ir_terms[i].value == n { ctx.ir_terms[i].count = ctx.ir_terms[i].count + k; ctx.ir_terms[i].alone = false; return; }
         i++;
     }
-    ctx.ir_terms.push(IrTerm { value: n, count: k, alone: x.uses == 1 });
+    ctx.ir_terms.push(IrTerm { value: n, count: k, alone: alone });
 }
 // x * y + c * x as x * (y + c), and -(x * y) + c * x as x * (c - y), among
 // the terms after `mark`, where y + c is a value already there, or c - y
@@ -625,19 +633,35 @@ recursive fn chain(v: ValueId) -> ValueId {
     if fam == IR_OR || fam == IR_ADD { combined_loads(bits, signed, mark, fam == IR_ADD); }
     if fam == IR_ADD {
         factored(bits, signed, mark);
-        // A term z + c counted k times is z counted k times and k * c.
+        // A term z + c counted k times is z counted k times and k * c: where
+        // nothing else reads it; and (B2.6) where z, or the w of z = w * m,
+        // is another term too, which it adds to (spills' across_call, p + 9t
+        // of p = a + 1 and t = 5a: 46a + 1, as clang folds it), or where z
+        // is a product by a constant that k multiplies (an affine step
+        // unrolled, a * (h * a + b): h * a^2 + a * b).
         added = 0;
         i = mark;
         while i < ctx.ir_terms.len {
             let k = ctx.ir_terms[i].count;
             let y = ctx.ir_values[ctx.ir_terms[i].value];
-            if k != 0 && ctx.ir_terms[i].alone && y.op == IR_ADD && y.bits == bits && y.signed == signed && ctx.ir_values[the_value(y.b)].op == IR_CONST {
-                total = wrapped(total + k * ctx.ir_values[the_value(y.b)].constant, bits, signed);
-                ctx.ir_terms[i].value = the_value(y.a);
+            if k != 0 && y.op == IR_ADD && y.bits == bits && y.signed == signed && ctx.ir_values[the_value(y.b)].op == IR_CONST {
+                var z = the_value(y.a);
+                var m = 1 as u64;
+                let w = ctx.ir_values[z];
+                let scaled = w.op == IR_MUL && w.bits == bits && w.signed == signed && ctx.ir_values[the_value(w.b)].op == IR_CONST;
+                let base = if scaled { the_value(w.a) } else { z };
+                var other = -1;
                 var j = mark;
-                while j < i {
-                    if ctx.ir_terms[j].count != 0 && ctx.ir_terms[j].value == ctx.ir_terms[i].value { ctx.ir_terms[j].count = wrapped(ctx.ir_terms[j].count + k, bits, false); ctx.ir_terms[i].count = 0; break; }
+                while j < ctx.ir_terms.len {
+                    if j != i && ctx.ir_terms[j].count != 0 && (ctx.ir_terms[j].value == z || ctx.ir_terms[j].value == base) && other < 0 { other = j; }
                     j++;
+                }
+                if ctx.ir_terms[i].alone || other >= 0 || (k != 1 && scaled) {
+                    total = wrapped(total + k * ctx.ir_values[the_value(y.b)].constant, bits, signed);
+                    if other >= 0 && ctx.ir_terms[other].value == base && scaled { z = base; m = ctx.ir_values[the_value(w.b)].constant; }
+                    ctx.ir_terms[i].value = z;
+                    ctx.ir_terms[i].count = wrapped(k * m, bits, false);
+                    if other >= 0 { ctx.ir_terms[other].count = wrapped(ctx.ir_terms[other].count + k * m, bits, false); ctx.ir_terms[i].count = 0; }
                 }
             }
             i++;
