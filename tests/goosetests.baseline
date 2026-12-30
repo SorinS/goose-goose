@@ -6,16 +6,18 @@
 # that has no accepts line. go run tests/goosetests.go -update rewrites it.
 commit 7c8d016b6624bdb9ba64dd2606ae519a20866625
 
-# 119 programs whose C path matches
+# 129 programs whose C path matches
 match codegen/array_length_overflow_runtime.goose
 match codegen/byte_run_equality.goose
 match codegen/call_array_capacity.goose
 match codegen/codegen_implicit_callees.goose
 match codegen/conditional_argument_assignment.goose
 match codegen/const_global_folding.goose
+match codegen/discarded_resizable_bounds.goose
 match codegen/extern_libm.goose
 match codegen/fixed_array_bulk_fill.goose
 match codegen/format_hook_provenance.goose
+match codegen/global_tail_alias.goose
 match codegen/growth_seen_through_function_value.goose
 match codegen/growth_seen_through_holder.goose
 match codegen/growth_through_two_parameters.goose
@@ -23,6 +25,7 @@ match codegen/index_call_cached_counts.goose
 match codegen/index_cast_generic_cached_counts.goose
 match codegen/index_cast_ref_cached_counts.goose
 match codegen/large_fixed_fills.goose
+match codegen/large_struct_args.goose
 match codegen/local_name_suffixes.goose
 match codegen/local_type_name_collision.goose
 match codegen/named_fn_value_scope.goose
@@ -40,6 +43,7 @@ match codegen/result_grown_by_later_result.goose
 match codegen/return_local_before_later_call.goose
 match codegen/return_local_before_later_write.goose
 match codegen/root_component_index_abort.goose
+match codegen/stack_alias_params.goose
 match codegen/string_trigraphs.goose
 match codegen/view_aliases.goose
 match codegen/zero_length_values.goose
@@ -55,6 +59,7 @@ match lifetimes/cycle_threaded_results.goose
 match lifetimes/cycle_threaded_slices.goose
 match lifetimes/for_sequence_shrinks.goose
 match lifetimes/format_slice_ref_slots.goose
+match lifetimes/growshrink_elems_stores.goose
 match lifetimes/growshrink_literal_views.goose
 match lifetimes/growshrink_reach_stores.goose
 match lifetimes/holder_param_bounds.goose
@@ -65,15 +70,18 @@ match lifetimes/shrink_before_exit.goose
 match lifetimes/shrink_callee_value_region.goose
 match lifetimes/shrink_global_let_views.goose
 match lifetimes/shrink_local_cycle_unused.goose
+match lifetimes/shrink_local_dot_only.goose
 match lifetimes/shrink_pending_own_local.goose
 match lifetimes/slice_ref_loads.goose
 match lifetimes/slice_ref_stores.goose
+match optimizer/basecase_argument_lifetime.goose
 match optimizer/basecase_copied_shrink.goose
 match optimizer/bce_callback_steps.goose
 match optimizer/bce_element_refs.goose
 match optimizer/bce_inlined_class_arg.goose
 match optimizer/bce_inlined_early_return.goose
 match optimizer/bce_place_flood.goose
+match optimizer/bce_shrinking_condition.goose
 match optimizer/bce_slice_always_aborts.goose
 match optimizer/bce_slice_empty_range.goose
 match optimizer/bce_slice_index_step.goose
@@ -89,6 +97,7 @@ match optimizer/loop_shapes_strip_abort.goose
 match optimizer/loop_shapes_sum_abort.goose
 match optimizer/negate_minimum_expression.goose
 match optimizer/reassoc_discarded_value.goose
+match optimizer/struct_ref_lengths.goose
 match optimizer/tre_trailing_abort.goose
 match runtime/abort_msg.goose
 match runtime/assert_ufcs_fails.goose
@@ -102,6 +111,7 @@ match storage/relative_loop_sequence.goose
 match storage/resizable_assign_break_empties.goose
 match storage/resizable_assign_continue_empties.goose
 match storage/resizable_assign_global_empties.goose
+match storage/resizable_assign_holder_tail_empties.goose
 match storage/resizable_assign_named_break_empties.goose
 match storage/resizable_assign_named_return_other.goose
 match storage/resizable_assign_return_empties.goose
@@ -127,8 +137,9 @@ match typing/redundant_casts.goose
 match typing/return_locals_after_calls.goose
 match typing/typed_loop_binders.goose
 
-# 44 programs whose C-and-assembly path matches, and their functions in assembly
+# 45 programs whose C-and-assembly path matches, and their functions in assembly
 asm codegen/byte_run_equality.goose 1
+asm codegen/large_struct_args.goose 1
 asm codegen/local_name_suffixes.goose 3
 asm codegen/local_type_name_collision.goose 1
 asm codegen/narrow_shift_sign.goose 3
