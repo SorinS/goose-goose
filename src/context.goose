@@ -24,6 +24,15 @@ root struct Compiler {
     check_stack: SpecId[>..] = [],
     // What a call's arguments give the parameters (check_function's given_by).
     given: Given[>..] = [],
+    // Definite assignment's flow (spec 4.4): the tracked locals, the first
+    // now.da_tracked of them live; saved states, a stack to now.da_top; the
+    // loops and blocks being checked, to now.da_loop_depth; and for each
+    // body being checked (ctx.check_stack's depth), where its returns'
+    // states join.
+    da_tracked: SymbolId[>..] = [],
+    da_saved: DaState[>..] = [],
+    da_loops: DaLoop[>..] = [],
+    da_returns: i64[>..] = [],
     // share_specializations's: the calls of each body, where each body's
     // begin, the classes, a table of them, and the specialization whose C
     // stands for each.
@@ -217,6 +226,15 @@ struct Progress {
     live_count: i64 = 0,
     // The bodies being checked, the first of ctx.check_stack.
     check_depth: i64 = 0,
+    // Definite assignment's (ctx.da_tracked): no path reaches where the
+    // checker is; a whole local is being assigned, not read.
+    da_tracked: i64 = 0,
+    da_top: i64 = 0,
+    da_loop_depth: i64 = 0,
+    da_unreached: bool = false,
+    da_assigning: bool = false,
+    // A count of the changes to a tracked local's state.
+    da_revision: i64 = 0,
     // The nodes the const for expansion being checked has made, its nested
     // ones' included, and how deep they nest (expand_const_for).
     const_for_nodes: i64 = 0,

@@ -96,6 +96,14 @@ struct Symbol {
     // A global's, the global of its name's bucket added before it
     // (ctx.global_names), so that a lookup walks the globals of its name's.
     same_bucket: SymbolEnd = 0 as SymbolEnd,
+    // A local declared without a value (spec 4.4): tracked by the flow of
+    // definite assignment, whether it is assigned on every path to where
+    // the checker is, and whether on some; and the function whose body
+    // last assigned it.
+    uninit: bool = false,
+    assigned: bool = false,
+    maybe: bool = false,
+    assigner: MaybeSpec = MaybeSpec {},
 }
 
 // The first scope and the first type, which register_declarations makes.

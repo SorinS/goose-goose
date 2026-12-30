@@ -66,6 +66,13 @@ struct Specialization {
     // The checked calls its body makes, chained by their next_from
     // (link_calls), once all bodies are checked.
     calls_from: CallEnd = 0 as CallEnd,
+    // No way out of its body returns, its last check found (spec 4.4): a
+    // call of it does not complete.
+    returns_never: bool = false,
+    // now.da_revision where its body's last check began: a nested
+    // function called where a tracked local it may name is otherwise
+    // assigned is checked again (recheck_nested).
+    da_revision: i64 = 0,
 }
 // The functions a call may unwind to, a list per specialization.
 struct Unwind { target: SpecId, next: UnwindEnd = 0 as UnwindEnd }
@@ -736,6 +743,8 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         }
         let s = the_symbol(found);
         if ctx.symbols[s].state != 2 { error_at(x.token, "variable read before initialization"); }
+        if ctx.symbols[s].uninit && !ctx.symbols[s].assigned && !now.da_assigning { error_at(x.token, str("variable ", ctx.tokens[x.token].text, " may be used before it is assigned")); }
+        now.da_assigning = false;
         ctx.nodes[n].symbol = found;
         v.ty = symbol_type(s); v.place = found; v.root = found;
         v.held = ctx.symbols[s].held;
@@ -786,7 +795,11 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         let right = the_node(x.b);
         let comparison = op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=";
         let wanted = if (constant_choice(right) || ((arithmetic || comparison) && op != "<<" && op != ">>")) && numeric(a.ty) { some_type(a.ty) } else { MaybeType {} };
+        // The right of && and || may not run (spec 4.4).
+        let short = op == "&&" || op == "||";
+        let before_right = if short { da_save() } else { -1 };
         let b = operand_of(check_expression(right, scope, wanted));
+        if short { da_join(before_right); da_pop(before_right); }
         if op == "&&" || op == "||" { require_fit(the_node(x.a), a, boolean_type()); require_fit(the_node(x.b), b, boolean_type()); v.ty = boolean_type(); }
         else if op == "==" || op == "!=" {
             if numeric(a.ty) && numeric(b.ty) { let common = merge_numeric(a, b, x.token); require_fit(the_node(x.a), a, common); require_fit(the_node(x.b), b, common); }
@@ -880,9 +893,15 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_BLOCK { v = check_block(n, scope, expected); }
     else if tag == N_IF {
         let c = decay(check_expression(the_node(x.a), scope, MaybeType {})); require_fit(the_node(x.a), c, boolean_type());
+        // Either branch, from the state the condition leaves (spec 4.4).
+        let before = da_save();
         let a = check_expression(the_node(x.b), scope, expected);
-        if x.c.past > 0 {
+        if x.c.past == 0 { da_join(before); }
+        else {
+            let then_state = da_save();
+            da_restore(before);
             let b = check_expression(the_node(x.c), scope, expected);
+            da_join(then_state);
             v = a;
             if ctx.types[a.ty].kind == T_BOTTOM { v = b; }
             else if a.known && b.known && expected.past > 0 && numeric(the_type(expected)) && fits(a, the_type(expected)) && fits(b, the_type(expected)) {
@@ -908,6 +927,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             v.place = MaybeSymbol {};
             if ctx.types[a.ty].kind != T_BOTTOM && ctx.types[b.ty].kind != T_BOTTOM { v.known = false; }
         }
+        da_pop(before);
     } else if tag == N_EARLY && x.a.past > 0 && ctx.nodes[the_node(x.a)].a.past > 0 && !leaves_block(the_node(x.a)) {
         // A `block` with a value that no break leaves gives its value, as
         // the plain block it then is (spec 6.4).
@@ -947,11 +967,13 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         }
         check_return(e, result, spec, x.token);
         if from_block { funval_return(n, result, spec, x.token); }
+        da_return(spec);
         v.ty = bottom_type();
     } else if tag == N_BREAK || tag == N_CONTINUE {
         if now.loop_depth == 0 { error_at(x.token, "loop exit outside a loop or block"); }
         if x.first.past > 0 { error_at(x.token, "not supported by goose-goose yet: value-producing break"); }
         if x.tag == N_BREAK { now.break_seen = true; }
+        da_exit(x.tag == N_BREAK);
         v.ty = bottom_type();
     } else if tag == N_EXPR_STMT {
         // A call statement discards all of its results.
@@ -1550,7 +1572,11 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     if ctx.nodes[n].b.past == 0 {
         if written.past == 0 { error_at(ctx.nodes[n].token, "uninitialized variable needs a type"); }
         if scope != 0 { ctx.nodes[name].symbol = some_symbol(register_symbol(ctx.nodes[name].token, ctx.nodes[name].ns, 2, some_node(n), scope, ctx.nodes[n].flags)); }
-        ctx.symbols[the_symbol(ctx.nodes[name].symbol)].ty = written; return;
+        let declared = the_symbol(ctx.nodes[name].symbol);
+        ctx.symbols[declared].ty = written;
+        // Assigned on its paths before its use (spec 4.4).
+        if scope != 0 { ctx.symbols[declared].state = 2; da_track(declared); }
+        return;
     }
     let init = the_node(first_child(the_node(ctx.nodes[n].b)));
     let raw = check_expression(init, scope, written);
@@ -1612,27 +1638,34 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     // are the elements and fields of one written.
     var root = target;
     while (ctx.nodes[root].tag == N_INDEX || ctx.nodes[root].tag == N_MEMBER) && ctx.nodes[root].a.past > 0 { root = the_node(ctx.nodes[root].a); }
+    var tracked = MaybeSymbol {};
     if ctx.nodes[root].tag == N_NAME {
         let found = lookup(root, scope, 2).past;
-        if found > 0 && ctx.symbols[found - 1].state != 2 && ctx.symbols[found - 1].scope != 0 {
-            let decl = ctx.symbols[found - 1].decl;
-            if decl.past > 0 && ctx.nodes[the_node(decl)].tag == N_BIND && ctx.nodes[the_node(decl)].b.past == 0 { error_at(x.token, "not supported by goose-goose yet: an assignment to a local declared without a value (definite assignment)"); }
+        if found > 0 && ctx.symbols[found - 1].uninit {
+            if root != target && !ctx.symbols[found - 1].assigned { error_at(x.token, "not supported by goose-goose yet: filling a variable declared without a value part by part"); }
+            if root == target && ctx.tokens[x.token].text == "=" && ctx.types[symbol_type((found - 1) as SymbolId)].kind != T_REFERENCE { tracked = MaybeSymbol { found }; }
         }
     }
+    now.da_assigning = tracked.past > 0;
     let raw = check_expression(target, scope, MaybeType {}); let dest = decay(raw);
+    now.da_assigning = false;
     if dest.place.past == 0 { error_at(x.token, "assignment requires a stored value"); }
     let place = the_symbol(dest.place);
     let tag = ctx.nodes[target].tag;
     let direct = tag == N_NAME && ctx.types[raw.ty].kind != T_REFERENCE;
     var slice_slot = direct && ctx.types[raw.ty].kind == T_SLICE;
     if ctx.types[raw.ty].kind == T_SLICE && (tag == N_MEMBER || tag == N_INDEX) { slice_slot = !ctx.nodes[the_node(ctx.nodes[target].a)].readonly; }
-    if dest.readonly && !direct && !slice_slot { error_at(x.token, "cannot write through read-only storage"); }
-    if direct && ctx.symbols[place].flags & 1 == 0 { error_at(x.token, "cannot reassign a let binding"); }
-    if ctx.types[dest.ty].size_class == 1 { error_at(x.token, "cannot replace a variable-size value"); }
+    // A field of a const type is assigned as a whole along a writable path
+    // (spec 9.5): only its contents are read-only.
+    if tag == N_MEMBER && ctx.nodes[target].field.past > 0 && ctx.fielddefs[the_field(ctx.nodes[target].field)].flags & (1 | 2) == 0 && ctx.fielddefs[the_field(ctx.nodes[target].field)].flags & FIELD_CONST_TYPE != 0 && !decay(value_of(the_node(ctx.nodes[target].a))).readonly { slice_slot = true; }
+    // .= rebinds the reference, whatever it may write (spec 3.8).
     if ctx.tokens[x.token].text == ".=" {
         if ctx.types[raw.ty].kind != T_REFERENCE { error_at(x.token, ".= rebinds references only"); }
         error_at(x.token, "not supported by goose-goose yet: reference rebinding analysis");
     }
+    if dest.readonly && !direct && !slice_slot { error_at(x.token, "cannot write through read-only storage"); }
+    if direct && ctx.symbols[place].flags & 1 == 0 && tracked.past == 0 { error_at(x.token, "cannot reassign a let binding"); }
+    if ctx.types[dest.ty].size_class == 1 { error_at(x.token, "cannot replace a variable-size value"); }
     // A whole resizable array is emptied, then its new contents are built
     // in its place (spec 4.4): a local variable of the function's own.
     let whole = ctx.types[dest.ty].size_class == 2;
@@ -1708,6 +1741,20 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     // Updating an aggregate, or a field or element of one, invalidates a
     // remembered constructor mapping.
     if ctx.types[dest.ty].kind == T_STRUCT || tag == N_MEMBER || tag == N_INDEX { ctx.symbols[place].fields = MaybeEdge {}; }
+    // A local declared without a value is assigned once its value, which
+    // may assign it too, is computed; a `let` only where no path may have
+    // assigned it (spec 4.4).
+    if tracked.past > 0 {
+        let t = the_symbol(tracked);
+        let owner = ctx.scopes[ctx.symbols[t].scope].function;
+        let current = now.checking_function;
+        if ctx.symbols[t].flags & 1 == 0 {
+            if ctx.symbols[t].maybe { error_at(x.token, str("cannot assign to let ", ctx.tokens[ctx.symbols[t].token].text, ", which may be assigned already")); }
+            if current.past > 0 && current != owner && ctx.specializations[the_spec(current)].in_cycle && (owner.past == 0 || !ctx.specializations[the_spec(owner)].in_cycle) { error_at(x.token, str("cannot assign to let ", ctx.tokens[ctx.symbols[t].token].text, ", which may be assigned already: a recursive cycle assigns it, and its activations share it")); }
+        }
+        da_set(t, true, true);
+        ctx.symbols[t].assigner = current;
+    }
 }
 // The value of a whole assignment of a local resizable array (spec 4.4),
 // which runs after the old contents are gone, while the new ones are built
@@ -1884,13 +1931,32 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     let outer_mark = now.loop_mark;
     let revision = now.held_revision;
     if x.tag != N_EARLY { now.loop_mark = ctx.symbols.len; }
+    // Definite assignment (spec 4.4): the state at the loop's head, where
+    // its breaks and continues join, and where it exits when its condition
+    // is found false or a for's last turn ends.
+    let entry = da_save();
+    let breaks = da_enter_loop(x.tag == N_EARLY);
+    let exit = da_nowhere();
     if x.tag == N_WHILE {
-        require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type()); check_expression(the_node(x.b), scope, some_type(void_type()));
-        if now.held_revision != revision { require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type()); check_expression(the_node(x.b), scope, some_type(void_type())); }
+        require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type());
+        da_store(exit);
+        check_expression(the_node(x.b), scope, some_type(void_type()));
+        if da_turn(entry) || now.held_revision != revision {
+            da_restore(entry); da_clear(breaks); da_clear(da_loop().continues);
+            require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type());
+            da_store(exit);
+            check_expression(the_node(x.b), scope, some_type(void_type()));
+        }
+        da_restore(exit); da_join(breaks);
     }
     else if x.tag == N_LOOP || x.tag == N_EARLY {
         check_expression(the_node(x.a), scope, some_type(void_type()));
-        if x.tag == N_LOOP && now.held_revision != revision { check_expression(the_node(x.a), scope, some_type(void_type())); }
+        if x.tag == N_LOOP && (da_turn(entry) || now.held_revision != revision) {
+            da_restore(entry); da_clear(breaks); da_clear(da_loop().continues);
+            check_expression(the_node(x.a), scope, some_type(void_type()));
+        }
+        // A loop exits at its breaks alone; a block at its end and its breaks.
+        if x.tag == N_LOOP { da_restore(breaks); } else { da_join(breaks); }
     }
     else {
         let inner = scope_new(some_scope(scope), now.checking_function);
@@ -1968,10 +2034,17 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
             }
             ctx.symbols[i].ty = some_type(index_type); ctx.symbols[i].state = 2; ctx.nodes[index].symbol = some_symbol(i);
         }
+        da_store(entry); da_store(exit);
         check_expression(the_node(x.c), inner, some_type(void_type()));
-        if now.held_revision != revision { check_expression(the_node(x.c), inner, some_type(void_type())); }
+        if da_turn(entry) || now.held_revision != revision {
+            da_restore(entry); da_clear(breaks); da_clear(da_loop().continues); da_store(exit);
+            check_expression(the_node(x.c), inner, some_type(void_type()));
+        }
+        da_restore(exit); da_join(breaks);
         now.live_count = view_mark;
     }
+    da_leave_loop();
+    da_pop(entry);
     now.loop_mark = outer_mark;
     now.loop_depth--;
     // A loop no break leaves never completes (spec 7.3).
@@ -2281,6 +2354,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId, expected: MaybeType) -> Value
         if name == "copy" { if (v.place.past == 0 && ctx.types[raw.ty].kind != T_REFERENCE) || ctx.types[v.ty].kind == T_SLICE { error_at(ctx.nodes[arg].token, "copy requires an owned stored value or its reference"); } ctx.nodes[n].builtin = 26; var result = v; result.place = MaybeSymbol {}; result.readonly = false; return result; }
         if name == "exit" { require_fit(arg, v, default_integer()); ctx.nodes[n].builtin = 25; }
         else { if element_type(v.ty) != some_type(byte_type()) { error_at(token, "abort requires text"); } ctx.nodes[n].builtin = 24; }
+        now.da_unreached = true;
         return Value { ty: bottom_type() };
     }
     if member {
@@ -2329,6 +2403,7 @@ recursive fn checked_call(n: NodeId, scope: ScopeId, s: SymbolId) -> Value {
     if ctx.nodes[the_node(ctx.symbols[concrete].decl)].flags & 4 != 0 { error_at(ctx.nodes[n].token, str("thread_fn ", ctx.tokens[ctx.symbols[concrete].token].text, " is spawned with thread_spawn, not called")); }
     add_default_arguments(concrete, n, scope);
     let id = check_function(concrete, some_node(n), scope);
+    if ctx.specializations[id].returns_never { now.da_unreached = true; }
     ctx.checked_calls.push(CheckedCall { node: n, scope: scope, callee: id, caller: now.checking_function, statement: now.statement });
     check_shrinks(id, n, scope);
     ctx.nodes[n].callee = some_spec(id);
@@ -2532,10 +2607,13 @@ recursive fn check_funval_call(n: NodeId, scope: ScopeId, env: SymbolId, expecte
     }
     let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement; let previous_break = now.break_seen;
     now.checking_function = some_spec(id); now.loop_depth = 0; enter_check(id);
+    let da_tracked_mark = now.da_tracked; let da_unreached_mark = now.da_unreached;
+    let returns = da_enter_body();
     let tail_node = ctx.nodes[body].a;
     let adapts = tail_node.past > 0 && adapting_value(the_node(tail_node), fscope);
     let tail = check_expression(body, fscope, if adapts { expected } else { MaybeType {} });
     if tail_node.past > 0 { mark_received(the_node(tail_node)); }
+    ctx.specializations[id].returns_never = !da_leave_body(returns, da_tracked_mark, da_unreached_mark);
     now.check_depth--; now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement; now.break_seen = previous_break;
     var result = decay(tail);
     if result.ty == 0 || ctx.types[result.ty].kind == T_BOTTOM { result = Value { ty: void_type() }; }
@@ -2626,6 +2704,210 @@ fn funval_return(n: NodeId, v: Value, target: SpecId, token: TokenId) {
             if some_spec(leaves) == owner { error_at(token, str("returning a reference rooted in ", ctx.tokens[ctx.symbols[root - 1].token].text, ", which dies with the call of ", ctx.tokens[ctx.symbols[ctx.specializations[leaves].symbol].token].text, " that this return leaves")); }
         }
     }
+}
+// Definite assignment (spec 4.4). A local declared without a value is
+// tracked: whether it is assigned on every path to where the checker is,
+// and whether it may be on some. A branch saves every tracked local's
+// state, a header first that says whether that point was reached and how
+// many follow; where paths meet their states join: assigned where each
+// path reached assigned it, maybe where one did. A loop's breaks and
+// continues, a body's returns, join in states of their own.
+struct DaState { assigned: bool, maybe: bool, count: i64 = 0 }
+struct DaLoop { breaks: i64, continues: i64, early: bool }
+fn da_put(i: i64, f: DaState) {
+    if i >= 0 && i < ctx.da_saved.len { ctx.da_saved[i] = f; } else { ctx.da_saved.push(f); }
+}
+fn da_get(i: i64) -> DaState {
+    if i >= 0 && i < ctx.da_saved.len { return ctx.da_saved[i]; }
+    return DaState { assigned: false, maybe: false };
+}
+fn da_tracked_at(k: i64) -> MaybeSymbol {
+    if k >= 0 && k < ctx.da_tracked.len { return some_symbol(ctx.da_tracked[k]); }
+    return MaybeSymbol {};
+}
+// The current state, saved: where it is.
+fn da_save() -> i64 {
+    let at = now.da_top;
+    let n = now.da_tracked;
+    da_put(at, DaState { assigned: !now.da_unreached, maybe: false, count: n });
+    for k in n {
+        let s = da_tracked_at(k).past;
+        da_put(at + 1 + k, if s > 0 { DaState { assigned: ctx.symbols[s - 1].assigned, maybe: ctx.symbols[s - 1].maybe } } else { DaState { assigned: false, maybe: false } });
+    }
+    now.da_top = at + 1 + n;
+    return at;
+}
+// A state no path reaches, where others join.
+fn da_nowhere() -> i64 {
+    let at = da_save();
+    da_clear(at);
+    return at;
+}
+fn da_clear(at: i64) {
+    let h = da_get(at);
+    da_put(at, DaState { assigned: false, maybe: false, count: h.count });
+    for k in h.count { da_put(at + 1 + k, DaState { assigned: true, maybe: false }); }
+}
+fn da_pop(at: i64) { now.da_top = at; }
+fn da_set(s: SymbolId, assigned: bool, maybe: bool) {
+    if ctx.symbols[s].assigned == assigned && ctx.symbols[s].maybe == maybe { return; }
+    ctx.symbols[s].assigned = assigned; ctx.symbols[s].maybe = maybe;
+    // A nested function called after this is checked again (recheck_nested).
+    now.da_revision++;
+}
+// The current state becomes the saved one.
+fn da_restore(at: i64) {
+    let h = da_get(at);
+    for k in h.count {
+        let s = da_tracked_at(k).past;
+        if s > 0 && k < now.da_tracked { let f = da_get(at + 1 + k); da_set((s - 1) as SymbolId, f.assigned, f.maybe); }
+    }
+    now.da_unreached = !h.assigned;
+}
+// The current state joins the saved one.
+fn da_join(at: i64) {
+    let h = da_get(at);
+    let here = !now.da_unreached; let there = h.assigned;
+    for k in h.count {
+        let s = da_tracked_at(k).past;
+        if s == 0 || k >= now.da_tracked { continue; }
+        let f = da_get(at + 1 + k);
+        let sym = ctx.symbols[s - 1];
+        da_set((s - 1) as SymbolId, (!here || sym.assigned) && (!there || f.assigned), (here && sym.maybe) || (there && f.maybe));
+    }
+    now.da_unreached = !here && !there;
+}
+// The saved state joins the current one (a break's, a return's).
+fn da_gather(at: i64) {
+    let h = da_get(at);
+    let here = !now.da_unreached; let there = h.assigned;
+    for k in h.count {
+        let s = da_tracked_at(k).past;
+        let f = da_get(at + 1 + k);
+        if s == 0 || k >= now.da_tracked { continue; }
+        let sym = ctx.symbols[s - 1];
+        da_put(at + 1 + k, DaState { assigned: (!here || sym.assigned) && (!there || f.assigned), maybe: (here && sym.maybe) || (there && f.maybe) });
+    }
+    da_put(at, DaState { assigned: here || there, maybe: false, count: h.count });
+}
+// Whether the current state is the saved one.
+fn da_same(at: i64) -> bool {
+    let h = da_get(at);
+    if h.assigned == now.da_unreached { return false; }
+    for k in h.count {
+        let s = da_tracked_at(k).past;
+        if s == 0 || k >= now.da_tracked { continue; }
+        let f = da_get(at + 1 + k);
+        if ctx.symbols[s - 1].assigned != f.assigned || ctx.symbols[s - 1].maybe != f.maybe { return false; }
+    }
+    return true;
+}
+// The current state into a saved place, of the size it was saved with.
+fn da_store(at: i64) {
+    let h = da_get(at);
+    da_put(at, DaState { assigned: !now.da_unreached, maybe: false, count: h.count });
+    for k in h.count {
+        let s = da_tracked_at(k).past;
+        if s > 0 { da_put(at + 1 + k, DaState { assigned: ctx.symbols[s - 1].assigned, maybe: ctx.symbols[s - 1].maybe }); }
+    }
+}
+// A loop's turn ends: what the continues left joins its end, and the state
+// at its head is widened by that; whether that changed it, so that the body
+// is checked again from there (spec 4.4: an earlier iteration may have
+// assigned a `let` declared outside the loop).
+fn da_turn(entry: i64) -> bool {
+    da_join(da_loop().continues);
+    let h = da_get(entry);
+    let here = !now.da_unreached; let there = h.assigned;
+    var changed = here && !there;
+    for k in h.count {
+        let s = da_tracked_at(k).past;
+        if s == 0 || k >= now.da_tracked { continue; }
+        let f = da_get(entry + 1 + k);
+        let sym = ctx.symbols[s - 1];
+        let assigned = (!here || sym.assigned) && (!there || f.assigned);
+        let maybe = (here && sym.maybe) || (there && f.maybe);
+        if there && (assigned != f.assigned || maybe != f.maybe) { changed = true; }
+        da_put(entry + 1 + k, DaState { assigned: assigned, maybe: maybe });
+    }
+    da_put(entry, DaState { assigned: here || there, maybe: false, count: h.count });
+    return changed;
+}
+fn da_leave_loop() { now.da_loop_depth--; }
+// Lets declared outside a recursive cycle that one of its members assigns,
+// which every activation shares (spec 4.4, 7.8).
+fn da_cycle_lets() {
+    for k in now.da_tracked {
+        let t = da_tracked_at(k).past;
+        if t == 0 { continue; }
+        let sym = ctx.symbols[t - 1];
+        let owner = ctx.scopes[sym.scope].function;
+        if sym.flags & 1 != 0 || sym.assigner.past == 0 || sym.assigner == owner { continue; }
+        if ctx.specializations[the_spec(sym.assigner)].in_cycle && (owner.past == 0 || !ctx.specializations[the_spec(owner)].in_cycle) { error_at(sym.token, str("cannot assign to let ", ctx.tokens[sym.token].text, ", which may be assigned already: a recursive cycle assigns it, and its activations share it")); }
+    }
+}
+// A local declared without a value starts unassigned.
+fn da_track(s: SymbolId) {
+    ctx.symbols[s].uninit = true; ctx.symbols[s].assigned = false; ctx.symbols[s].maybe = false;
+    let k = now.da_tracked;
+    if k >= 0 && k < ctx.da_tracked.len { ctx.da_tracked[k] = s; } else { ctx.da_tracked.push(s); }
+    now.da_tracked++;
+}
+// A loop or a block being checked: where its breaks and continues join.
+fn da_enter_loop(early: bool) -> i64 {
+    let breaks = da_nowhere(); let continues = da_nowhere();
+    let frame = DaLoop { breaks: breaks, continues: continues, early: early };
+    let d = now.da_loop_depth;
+    if d >= 0 && d < ctx.da_loops.len { ctx.da_loops[d] = frame; } else { ctx.da_loops.push(frame); }
+    now.da_loop_depth++;
+    return breaks;
+}
+fn da_loop() -> DaLoop {
+    let d = now.da_loop_depth - 1;
+    if d >= 0 && d < ctx.da_loops.len { return ctx.da_loops[d]; }
+    return DaLoop { breaks: -1, continues: -1, early: false };
+}
+// A break leaves the innermost loop or block, a continue goes on to the
+// innermost loop: each takes the state where it is there.
+fn da_exit(is_break: bool) {
+    var d = now.da_loop_depth - 1;
+    while d >= 0 && d < ctx.da_loops.len {
+        let frame = ctx.da_loops[d];
+        if is_break { da_gather(frame.breaks); break; }
+        if !frame.early { da_gather(frame.continues); break; }
+        d--;
+    }
+    now.da_unreached = true;
+}
+// A body's check begins where its function's returns will join: it runs in
+// the caller's state, from a reached point; its own locals end with it.
+fn da_enter_body() -> i64 {
+    let returns = da_nowhere();
+    let d = now.check_depth - 1;
+    if d >= 0 && d < ctx.check_stack.len { ctx.specializations[ctx.check_stack[d]].da_revision = now.da_revision; }
+    while ctx.da_returns.len <= d { ctx.da_returns.push(-1); }
+    if d >= 0 && d < ctx.da_returns.len { ctx.da_returns[d] = returns; }
+    now.da_unreached = false;
+    return returns;
+}
+// The body's end: its last state joins its returns', which is what a call
+// of it leaves; whether it may return.
+fn da_leave_body(returns: i64, tracked: i64, unreached: bool) -> bool {
+    da_join(returns);
+    let returns_ever = !now.da_unreached;
+    da_pop(returns);
+    now.da_tracked = tracked;
+    now.da_unreached = unreached || !returns_ever;
+    return returns_ever;
+}
+// A return joins the returns of the function it leaves: the one being
+// checked, or for a return in a block the named function it leaves.
+fn da_return(target: SpecId) {
+    var d = now.check_depth - 1;
+    if d >= ctx.check_stack.len { d = ctx.check_stack.len - 1; }
+    while d >= 0 && ctx.check_stack[d] != target { d--; }
+    if d >= 0 && d < ctx.da_returns.len && ctx.da_returns[d] >= 0 { da_gather(ctx.da_returns[d]); }
+    now.da_unreached = true;
 }
 // The body of id is being checked, within those being checked: a stack
 // that never shrinks, as no table of ctx does while the checker runs.
@@ -2911,6 +3193,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
                 if ctx.nodes[cycle_decl].b.past == 0 && member.result.past > 0 && ctx.types[the_type(member.result)].kind == T_REFERENCE { error_at(ctx.nodes[cycle_decl].token, "a recursive cycle needs an explicit reference result type"); }
                 if cycle - 1 == same_id { break; } cycle = member.caller.past;
             }
+            da_cycle_lets();
             if existing.result.past == 0 { ctx.specializations[same_id].result = some_type(void_type()); }
             if contains_view(the_type(ctx.specializations[same_id].result)) {
                 if !existing.return_seen { error_at(ctx.nodes[the_node(call)].token, "not supported by goose-goose yet: recursive reference result before a checked return"); }
@@ -2979,10 +3262,13 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     if ctx.nodes[decl].flags & 2 == 0 {
         let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement;
         now.checking_function = some_spec(id); now.loop_depth = 0; enter_check(id);
+        let da_tracked_mark = now.da_tracked; let da_unreached_mark = now.da_unreached;
+        let returns = da_enter_body();
         let content = the_node(body);
         let tail = check_expression(content, scope, result);
         if ctx.nodes[content].a.past > 0 { mark_received(the_node(ctx.nodes[content].a)); }
         if ctx.types[tail.ty].kind != T_BOTTOM { check_return(ctx.nodes[content].a, tail, id, ctx.nodes[decl].token); }
+        ctx.specializations[id].returns_never = !da_leave_body(returns, da_tracked_mark, da_unreached_mark);
         now.check_depth--; now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement;
         if has_distinct(decl) { now.visit++; distinct_stores(content, now.visit); }
     }
@@ -3107,15 +3393,21 @@ recursive fn distinct_stores(n: NodeId, visit: i64) {
 // changed is checked again (spec 7.5): what it captures may view more.
 recursive fn recheck_nested(id: SpecId) {
     let spec = ctx.specializations[id];
-    if ctx.symbols[spec.symbol].scope == 0 || spec.revision == now.view_revision || spec.body.past == 0 { return; }
+    // Or where a tracked local it may name is otherwise assigned (spec 4.4,
+    // 7.5: whether it is assigned is part of what the call is checked for).
+    let flow_stale = symbol_function(spec.symbol).past > 0 && spec.da_revision != now.da_revision;
+    if ctx.symbols[spec.symbol].scope == 0 || (spec.revision == now.view_revision && !flow_stale) || spec.body.past == 0 { return; }
     let decl = the_node(ctx.symbols[spec.symbol].decl);
     if ctx.nodes[decl].flags & 2 != 0 { return; }
     ctx.specializations[id].revision = now.view_revision;
     let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement; let previous_mark = now.loop_mark;
     now.checking_function = some_spec(id); now.loop_depth = 0; enter_check(id); now.loop_mark = 0;
+    let da_tracked_mark = now.da_tracked; let da_unreached_mark = now.da_unreached;
+    let returns = da_enter_body();
     let content = the_node(spec.body);
     let tail = check_expression(content, spec.scope, spec.result);
     if ctx.types[tail.ty].kind != T_BOTTOM { check_return(ctx.nodes[content].a, tail, id, ctx.nodes[decl].token); }
+    ctx.specializations[id].returns_never = !da_leave_body(returns, da_tracked_mark, da_unreached_mark);
     now.check_depth--; now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement; now.loop_mark = previous_mark;
 }
 fn check_program() {
