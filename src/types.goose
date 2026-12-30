@@ -107,6 +107,9 @@ struct Symbol {
     assigned: bool = false,
     maybe: bool = false,
     assigner: MaybeSpec = MaybeSpec {},
+    // What a local held when it was bound: a view's slot that nothing has
+    // stored into since holds it still (check_shrink).
+    bound_held: MaybeSymbol = MaybeSymbol {},
 }
 
 // The first scope and the first type, which register_declarations makes.

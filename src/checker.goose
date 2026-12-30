@@ -234,8 +234,18 @@ recursive fn holds_by_value(outer: TypeId, inner: TypeId, depth: i64) -> bool {
 // that can shrink under it.
 fn views_grow_shrink(ty: TypeId, root: MaybeSymbol) -> bool {
     if root.past == 0 || !contains_view(ty) { return false; }
-    let owner = ctx.types[decay(Value { ty: symbol_type(the_symbol(root)) }).ty];
-    return owner.kind == T_ARRAY && owner.flags == 4 && (holds_view_of(ty, owner.element) || holds_view_of(ty, some_type(byte_type())));
+    let owner_ty = decay(Value { ty: symbol_type(the_symbol(root)) }).ty;
+    let owner = ctx.types[owner_ty];
+    if owner.kind == T_ARRAY && owner.flags == 4 && (holds_view_of(ty, owner.element) || holds_view_of(ty, some_type(byte_type()))) { return true; }
+    // A struct whose tail is (or ends in) a grow-shrink array holds one.
+    return framed(owner_ty) && grow_shrink_tail_viewed(ty, owner_ty);
+}
+// Whether a view of type `ty` may point into the grow-shrink array a
+// framed struct's tail is or ends in.
+recursive fn grow_shrink_tail_viewed(ty: TypeId, holder: TypeId) -> bool {
+    let tail = ctx.types[ctx.fielddefs[tail_field(holder)].ty];
+    if framed(ctx.fielddefs[tail_field(holder)].ty) { return grow_shrink_tail_viewed(ty, ctx.fielddefs[tail_field(holder)].ty); }
+    return tail.kind == T_ARRAY && tail.flags == 4 && (holds_view_of(ty, tail.element) || holds_view_of(ty, some_type(byte_type())));
 }
 fn check_stored_view(v: Value, token: TokenId) {
     // A value holding no reference or slice refers into nothing (an
@@ -254,6 +264,15 @@ fn store_in_array(value: Value, array: Value, scope: ScopeId, token: TokenId) {
             if s.kind == 2 && s.decl.past > 0 && ctx.nodes[the_node(s.decl)].tag == N_PARAM && s.ty.past > 0 && scope_contains(s.scope, scope) && ctx.types[the_type(s.ty)].kind == T_REFERENCE && ctx.types[the_type(s.ty)].element == some_type(array.ty) {
                 store_lifetime(value, s.root, token);
             }
+        }
+        // So can a merged reference reach a variable holding a struct whose
+        // tail the array is: a store must outlive every such variable.
+        let limit = ctx.symbols.len;
+        for i in limit {
+            let s = ctx.symbols[i];
+            if s.kind != 2 || s.state != 2 || s.ty.past == 0 || !scope_contains(s.scope, scope) { continue; }
+            let st = the_type(s.ty);
+            if framed(st) && holds_by_value(st, array.ty, 0) { store_lifetime(value, some_symbol(i as SymbolId), token); }
         }
     }
 }
@@ -278,11 +297,18 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
         let bytes = if ctx.types[symbol_type(root)].size_class == SIZE_ROOT { MaybeType {} } else { some_type(byte_type()) };
         let direct_view = view && (view_into(ctx.types[ty].element, shape) || (ctx.types[ty].element == bytes && s.root == shrunk)) && (s.root == shrunk || (s.inexact && root_depth(s.root) >= root_depth(shrunk)));
         // A `let` reference, or a `let` slice of a const type, points where
-        // its binding said for good (spec 5.1): nothing writes its slot; nor
-        // does anything re-point what a `let` slice's elements view where
-        // they hold no views (an integer slice).
-        let settled = view && s.flags & 1 == 0 && (ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].flags & 1 != 0 || !contains_view(the_type(ctx.types[ty].element)));
-        let held = !settled && s.held.past > 0 && ((root_depth(s.held) >= root_depth(shrunk) && holds_view_of(ty, shape)) || (s.held == shrunk && holds_view_of(ty, bytes)));
+        // its binding said for good (spec 5.1): nothing writes its slot.
+        var settled = view && s.flags & 1 == 0 && (ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].flags & 1 != 0);
+        var held = !settled && s.held.past > 0 && ((root_depth(s.held) >= root_depth(shrunk) && holds_view_of(ty, shape)) || (s.held == shrunk && holds_view_of(ty, bytes)));
+        // So does a `let` slice of elements that hold no views, held where
+        // it was bound, whose slot its function never refers to (bignum's
+        // parse_rec): nothing re-points it, and its own root says what it
+        // views.
+        if held && view && s.flags & 1 == 0 && ctx.types[ty].kind == T_SLICE && s.held == s.bound_held && s.held == s.root && !s.inexact && !contains_view(the_type(ctx.types[ty].element)) {
+            let owner = ctx.scopes[s.scope].function;
+            let body = if owner.past > 0 { ctx.specializations[the_spec(owner)].body } else { MaybeNode {} };
+            if body.past > 0 && !slot_referenced(the_node(body), s.token) { held = false; settled = true; }
+        }
         // goose ends a view's life at its last use (spec 5.1, 5.2).
         if direct_view || held {
             let live = view_liveness(i as SymbolId, site);
@@ -484,6 +510,71 @@ recursive fn names_view(n: NodeId, name: TokenId) -> bool {
     while e > 0 { if names_view(ctx.edges[e - 1].value, name) { return true; } e = ctx.edges[e - 1].next.past; }
     return false;
 }
+// Whether a body may refer to a slice variable's slot, so that a store
+// through the reference re-points it (spec 3.8): its name anywhere but
+// read as a slice (indexed or sliced, its .len, a for loop's iterable, an
+// argument where no function of the called name takes a reference), or in
+// a nested function or block, which captures it.
+recursive fn slot_referenced(n: NodeId, name: TokenId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNCTION || x.tag == N_FUNVAL { return names_view(n, name); }
+    if x.tag == N_NAME { return x.flags & 1 == 0 && same_name(x.token, name); }
+    // A binding's names are declared, not used: its value is scanned.
+    if x.tag == N_BIND { return x.b.past > 0 && slot_referenced(the_node(x.b), name); }
+    if (x.tag == N_INDEX || x.tag == N_SLICE) && names_alone(x.a, name) { return (x.b.past > 0 && slot_referenced(the_node(x.b), name)) || (x.c.past > 0 && slot_referenced(the_node(x.c), name)); }
+    if x.tag == N_MEMBER && names_alone(x.a, name) && ctx.tokens[x.token].text == "len" { return false; }
+    if x.tag == N_FOR && names_alone(x.b, name) { return (x.a.past > 0 && slot_referenced(the_node(x.a), name)) || (x.c.past > 0 && slot_referenced(the_node(x.c), name)) || children_reference_slot(x.first, name); }
+    if x.tag == N_CALL && x.a.past > 0 {
+        let callee = ctx.nodes[the_node(x.a)];
+        var k = 0;
+        if callee.tag == N_MEMBER && callee.a.past > 0 {
+            // A method's receiver is its first argument.
+            if names_alone(callee.a, name) { if !argument_by_value(callee.token, 0) { return true; } }
+            else if slot_referenced(the_node(callee.a), name) { return true; }
+            k = 1;
+        } else if callee.tag != N_NAME && slot_referenced(the_node(x.a), name) { return true; }
+        var e = x.first.past;
+        while e > 0 {
+            let arg = ctx.edges[e - 1].value;
+            if names_alone(some_node(arg), name) { if !argument_by_value(callee.token, k) { return true; } }
+            else if slot_referenced(arg, name) { return true; }
+            k++;
+            e = ctx.edges[e - 1].next.past;
+        }
+        return (x.b.past > 0 && slot_referenced(the_node(x.b), name)) || (x.c.past > 0 && slot_referenced(the_node(x.c), name));
+    }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && slot_referenced(the_node(sub), name) { return true; } }
+    return children_reference_slot(x.first, name);
+}
+recursive fn children_reference_slot(first: MaybeEdge, name: TokenId) -> bool {
+    var e = first.past;
+    while e > 0 { if slot_referenced(ctx.edges[e - 1].value, name) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+// Whether a node is the bare name.
+fn names_alone(m: MaybeNode, name: TokenId) -> bool {
+    if m.past == 0 { return false; }
+    let x = ctx.nodes[the_node(m)];
+    return x.tag == N_NAME && x.flags & 1 == 0 && same_name(x.token, name);
+}
+// Whether every function of a name takes its k-th parameter by a type of
+// its own, no reference (`T[:]&` would bind the caller's slot), or the name
+// is no function's, a builtin's (push, append, print: none takes a slot);
+// false where the parameter is not there or not typed.
+fn argument_by_value(callee: TokenId, k: i64) -> bool {
+    for s in ctx.symbols {
+        if s.kind != 3 || s.decl.past == 0 || !same_name(s.token, callee) || ctx.nodes[the_node(s.decl)].tag != N_FUNCTION { continue; }
+        let d = ctx.nodes[the_node(s.decl)];
+        if d.a.past == 0 { return false; }
+        var p = ctx.nodes[the_node(d.a)].first.past;
+        var i = 0;
+        while p > 0 && i < k { p = ctx.edges[p - 1].next.past; i++; }
+        if p == 0 { return false; }
+        let param = ctx.nodes[ctx.edges[p - 1].value];
+        if param.a.past == 0 || ctx.nodes[the_node(param.a)].tag == N_TYPE_REF { return false; }
+    }
+    return true;
+}
 // Whether a break or a continue in a statement may leave the loops and
 // blocks around it: one not inside a loop or a function of its own.
 recursive fn leaves_loop(n: NodeId) -> bool {
@@ -542,7 +633,9 @@ fn shrink_array(array: Value, scope: ScopeId, token: TokenId, balanced: bool, si
         let limit = ctx.symbols.len;
         for i in limit {
             let id = i as SymbolId;
-            if some_symbol(id) != array.root && ctx.symbols[id].kind == 2 && ctx.symbols[id].ty == some_type(array.ty) && root_depth(some_symbol(id)) <= root_depth(array.root) {
+            // Of the array's type, or holding it as a framed struct's tail.
+            let candidate = ctx.symbols[id].ty == some_type(array.ty) || (ctx.symbols[id].ty.past > 0 && framed(the_type(ctx.symbols[id].ty)) && holds_by_value(the_type(ctx.symbols[id].ty), array.ty, 0));
+            if some_symbol(id) != array.root && ctx.symbols[id].kind == 2 && candidate && root_depth(some_symbol(id)) <= root_depth(array.root) {
                 check_shrink(id, element, scope, token, balanced, false, site, op);
             }
         }
@@ -868,6 +961,12 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             let f = the_field(found);
             ctx.nodes[n].field = found; v.ty = ctx.fielddefs[f].ty; v.root = a.root; v.place = a.place; v.readonly = a.readonly || ctx.fielddefs[f].flags & (2 | FIELD_CONST_TYPE) != 0;
             v.held = a.held;
+            // A part of what a merged reference names may be in any of them.
+            v.inexact = a.inexact;
+            v.growshrink = a.growshrink;
+            // A holder read out of a struct whose tail is a grow-shrink array
+            // may view it, as far as the types tell (spec 5.2).
+            if framed(a.ty) && contains_view(v.ty) && grow_shrink_tail_viewed(v.ty, a.ty) { v.growshrink = true; }
             var initializer = a.fields.past;
             while initializer > 0 {
                 let field = ctx.edges[initializer - 1].value;
@@ -1751,7 +1850,23 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     }
     if ctx.nodes[n].flags & 1 == 0 && v.known { ctx.symbols[s].known = true; ctx.symbols[s].bits = v.bits; }
     store_lifetime(Value { ty: declared, root: v.root, held: v.held }, some_symbol(s), ctx.nodes[n].token);
+    ctx.symbols[s].bound_held = ctx.symbols[s].held;
     if stacked(declared) { mark_received(init); }
+}
+// A node without the parentheses around it.
+recursive fn unparenthesized(n: NodeId) -> Node {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return unparenthesized(the_node(x.a)); }
+    return x;
+}
+// A path of names and fields as the source writes it (f.marks), for a
+// message; `...` for anything else.
+recursive fn rendered_path(n: NodeId) -> const u8[:] {
+    let x = ctx.nodes[n];
+    if x.tag == N_NAME { return ctx.tokens[x.token].text; }
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return rendered_path(the_node(x.a)); }
+    if x.tag == N_MEMBER && x.a.past > 0 { let owner = rendered_path(the_node(x.a)); return own_text(str(owner, ".", ctx.tokens[x.token].text)); }
+    return "...";
 }
 // Generic code (spec 3.8): the body of a function with type parameters or
 // untyped parameters, and the nested functions and function values written
@@ -1761,10 +1876,14 @@ fn generic_code() -> bool {
     var depth = 0;
     while spec.past > 0 && depth < 256 {
         let symbol = ctx.specializations[the_spec(spec)].symbol;
+        // A block's instance is generic code where it is written in some
+        // (spec 3.8), whatever function calls it, its parameters as they
+        // may be.
+        let in_block = ctx.specializations[the_spec(spec)].instance;
         // An instance of a generic function (generics.goose's kind 5).
-        if ctx.symbols[symbol].kind == 5 { return true; }
+        if !in_block && ctx.symbols[symbol].kind == 5 { return true; }
         let decl = ctx.symbols[symbol].decl;
-        if decl.past > 0 && ctx.nodes[the_node(decl)].tag == N_FUNCTION {
+        if !in_block && decl.past > 0 && ctx.nodes[the_node(decl)].tag == N_FUNCTION {
             let d = the_node(decl);
             var e = ctx.nodes[d].first.past;
             while e > 0 { if ctx.nodes[ctx.edges[e - 1].value].tag == N_GENERIC { return true; } e = ctx.edges[e - 1].next.past; }
@@ -1970,14 +2089,24 @@ fn whole_names(s: SymbolId, over: WholeTarget) -> bool {
     if sym.kind != 2 || sym.ty.past == 0 { return false; }
     let t = the_type(sym.ty);
     let reference = ctx.types[t].kind == T_REFERENCE;
-    // A framed struct's tail assigned whole: a reference to the struct
-    // refers to it too.
-    let of_type = reference && (ctx.types[t].element == some_type(over.ty) || (over.holder.past > 0 && ctx.types[t].element == over.holder));
+    // A framed struct's tail assigned whole: a reference to the struct, to
+    // a value holding it by value, or to an array or struct on the way from
+    // the struct to the array refers to it too (spec 4.4); one a merged root
+    // bounds may be any of its type.
+    let of_type = reference && (ctx.types[t].element == some_type(over.ty) || (over.holder.past > 0 && whole_tail_type(the_type(ctx.types[t].element), the_type(over.holder), over.ty)));
     if of_type && (sym.root == over.root || sym.root == some_symbol(over.place)) { return true; }
+    if of_type && over.holder.past > 0 && (sym.inexact || sym.root.past == 0) { return true; }
     if sym.held.past > 0 && (sym.held == over.root || sym.held == some_symbol(over.place)) && contains_view(t) { return true; }
     if !whole_wide(over) || over.kind == WHOLE_FIELD { return false; }
     if of_type && (own_parameter(s) || (sym.root.past > 0 && own_parameter(the_symbol(sym.root)))) { return true; }
     return over.kind == WHOLE_REFERENCE && sym.scope == 0 && (t == over.ty || (over.holder.past > 0 && some_type(t) == over.holder));
+}
+// Whether a reference to a type may refer to a framed struct's tail
+// assigned whole: the type is the holder, holds it by value, or is a
+// resizable on the way from the holder to the assigned array.
+fn whole_tail_type(t: TypeId, holder: TypeId, assigned: TypeId) -> bool {
+    if t == holder || t == assigned || holds_by_value(t, holder, 0) { return true; }
+    return holds_by_value(holder, t, 0) && ctx.types[t].size_class == 2;
 }
 // A parameter of the function being checked.
 fn own_parameter(s: SymbolId) -> bool {
@@ -2437,7 +2566,16 @@ fn check_return(n: MaybeNode, raw: Value, spec: SpecId, token: TokenId) {
         if given != wanted { error_at(token, str("returning ", given, " value(s), function ", ctx.tokens[ctx.symbols[ctx.specializations[spec].symbol].token].text, " has ", wanted)); }
     }
     let place = v.place.past; let own = some_spec(spec);
-    let own_local = place > 0 && ctx.scopes[ctx.symbols[place - 1].scope].function == own && ctx.types[symbol_type((place - 1) as SymbolId)].kind != T_REFERENCE;
+    // A return moves the function's own local itself (spec 7.3), not a part
+    // of it (a framed struct's tail), which dies with the function.
+    let named = n.past > 0 && unparenthesized(the_node(n)).tag == N_NAME;
+    let in_own = place > 0 && ctx.scopes[ctx.symbols[place - 1].scope].function == own && ctx.types[symbol_type((place - 1) as SymbolId)].kind != T_REFERENCE;
+    let own_local = in_own && named;
+    if in_own && !named && ctx.types[decay(v).ty].size_class > 0 {
+        let text = rendered_path(the_node(n));
+        if ctx.specializations[spec].result.past == 0 { error_at(token, str("its storage does not outlive this function: return copy(", text, ")")); }
+        error_at(token, str(text, " is not fixed-size and is not copied implicitly (spec 4.1): pass copy(", text, ") for a copy, or bind it by reference"));
+    }
     if ctx.specializations[spec].result.past == 0 {
         let value = decay(v);
         var inferred = value.ty;
@@ -2509,10 +2647,11 @@ recursive fn check_call(n: NodeId, scope: ScopeId, expected: MaybeType) -> Value
         if name == "push" {
             if count != 1 { error_at(token, "push takes one element"); }
             let arg = the_node(first_child(n));
-            // A push statement evaluates its receiver, a reference, before
-            // its argument: a call there may shrink, as a call statement
-            // does.
-            if ctx.nodes[n].standalone && ctx.nodes[arg].tag == N_CALL { ctx.nodes[arg].standalone = true; }
+            // A push statement evaluates its receiver, a variable's array
+            // taken by reference, before its argument: a call there may
+            // shrink, as a call statement does (not where the receiver is an
+            // element or a field, a place in what the call may shrink).
+            if ctx.nodes[n].standalone && ctx.nodes[arg].tag == N_CALL && ctx.nodes[the_node(ctx.nodes[callee].a)].tag == N_NAME { ctx.nodes[arg].standalone = true; }
             let v = check_expression(arg, scope, some_type(element)); require_fit(arg, v, element); store_in_array(received(v, element), array, scope, token);
             ctx.nodes[n].builtin = 10; return Value { ty: reference_type(element, false), root: array.root, place: array.place };
         }
@@ -3384,6 +3523,10 @@ recursive fn formatter_for(ty: TypeId, token: TokenId) -> MaybeSpec {
     }
     if found.past == 0 { return MaybeSpec {}; }
     if ctx.nodes[the_node(ctx.symbols[the_symbol(found)].decl)].flags & 4 != 0 { error_at(token, "thread_fn format is spawned with thread_spawn, not called"); }
+    // A format taking its value by value is given a copy (spec 3.7), which a
+    // value not fixed-size is never given implicitly (spec 4.1).
+    let taken = resolve_type(the_node(ctx.nodes[second_child(the_node(ctx.nodes[the_node(ctx.symbols[the_symbol(found)].decl)].a))].a), ctx.symbols[the_symbol(found)].scope);
+    if ctx.types[taken].kind != T_REFERENCE && ctx.types[ty].size_class > 0 { error_at(token, str(rendered_name(ty), " is not fixed-size and is not copied implicitly into the format overload taking it by value")); }
     let id = check_function(the_symbol(found), MaybeNode {}, global_scope());
     ctx.types[ty].format_state = 2; ctx.types[ty].formatter = some_spec(id);
     return some_spec(id);
@@ -3974,6 +4117,9 @@ fn check_index_types() {
         if t.owner.past == 0 || t.kind != T_INTEGER { continue; }
         let token = ctx.symbols[the_symbol(t.owner)].token;
         let part = index_part(t);
+        // A field an index type names is a root struct's (spec 3.11), its
+        // own storage; an ordinary struct's tail lies in the struct's.
+        if part.past > 0 && ctx.types[symbol_type(the_symbol(t.owner))].size_class != SIZE_ROOT { error_at(token, "a named array component must be a direct field of a global root owner"); }
         let array = ctx.types[if part.past > 0 { ctx.fielddefs[the_field(part)].ty } else { symbol_type(the_symbol(t.owner)) }];
         if array.kind != T_ARRAY || (array.flags != 0 && array.flags != 3) { error_at(token, "an index type needs a fixed-size or grow-only array"); }
         for s in ctx.shrinks {
