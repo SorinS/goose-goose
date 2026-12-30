@@ -1688,6 +1688,91 @@ fn flush_memory_keeps(first: i64, last: i64, done: bool[>..<]&) {
         i++;
     }
 }
+// B2.6: order 6, a list schedule of a block's values (one of no memory
+// operation and no division, whose order matters): each value once its
+// operands are placed, the one whose longest path of latencies to the
+// block's end is longest first (a product's three cycles, a load's five),
+// of those alike the one the lowering made first; so that independent
+// chains interleave, the longest started first, as GCC orders tests/b5/
+// crowded's roomy (its three chains of add, xor and rol), where the
+// source's order runs them one after another.
+fn list_latency(x: IrValue) -> i64 {
+    if x.op == IR_MUL { return 3; }
+    if x.op == IR_MLOAD || x.op == IR_LOAD { return 5; }
+    if x.op == IR_CONST || x.op == IR_GET || x.op == IR_PARAM || x.op == IR_RESULT || x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT { return 0; }
+    return 1;
+}
+fn list_schedule(first: i64, last: i64) {
+    let count = last - first;
+    if count <= 0 { return; }
+    var height: i64[>..<] = [];
+    var done: bool[>..<] = [];
+    var work: bool[>..<] = [];
+    for k in count { height.push(0); done.push(false); work.push(false); }
+    // Each value's longest path to the end: its readers' (with theirs)
+    // and its own latency, from the end back.
+    var i = last;
+    while i >= first {
+        let x = ctx.ir_values[i];
+        if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_UDIV || x.op == IR_UMOD { return; }
+        let leaf = x.op == IR_CONST || x.op == IR_GET || x.op == IR_PARAM || x.op == IR_RESULT || x.op == IR_LOAD;
+        let root = x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || i == last;
+        if !leaf && !root { work[i - first] = true; }
+        let h = (if i < last { height[i - first] } else { 0 }) + list_latency(x);
+        for o in [x.a, x.b, x.c] {
+            if o.past == 0 { continue; }
+            let v = the_value(o) as i64;
+            if v >= first && v < last && height[v - first] < h { height[v - first] = h; }
+        }
+        i--;
+    }
+    // A branch's condition and what it compares come last (placed with the
+    // terminator), so that the comparison is a loop's decrement's flags, as
+    // in the other orders.
+    let t = ctx.ir_values[last];
+    if t.op == IR_BRANCH && t.a.past > 0 {
+        let c = the_value(t.a) as i64;
+        if c >= first && c < last {
+            work[c - first] = false;
+            let cv = ctx.ir_values[c];
+            for o in [cv.a, cv.b] { if o.past > 0 { let v = the_value(o) as i64; if v >= first && v < last { work[v - first] = false; } } }
+        }
+    }
+    // Cycle by cycle, four a cycle: of the values whose operands are done
+    // by then (each a latency after it starts), the one of the longest path
+    // first; so that the next of one chain waits a cycle, while another's
+    // takes the slot.
+    var finish: i64[>..<] = [];
+    for k in count { finish.push(0); }
+    var left = 0;
+    for k in count { if work[k] { left++; } }
+    var cycle = 0;
+    while left > 0 && cycle < 100000 {
+        var slots = 4;
+        while slots > 0 {
+            var pick = -1; var best = -1;
+            for k in first..last {
+                if !work[k - first] || done[k - first] { continue; }
+                let x = ctx.ir_values[k];
+                var ready = true;
+                for o in [x.a, x.b, x.c] {
+                    if o.past == 0 { continue; }
+                    let v = the_value(o) as i64;
+                    if v >= first && v < last && work[v - first] && (!done[v - first] || finish[v - first] > cycle) { ready = false; }
+                }
+                let priority = height[k - first] + list_latency(x);
+                if ready && priority > best { best = priority; pick = k; }
+            }
+            if pick < 0 { break; }
+            done[pick - first] = true;
+            finish[pick - first] = cycle + list_latency(ctx.ir_values[pick]);
+            left--;
+            slots--;
+            placed(pick as ValueId, 0);
+        }
+        cycle++;
+    }
+}
 fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId {
     now.opt_first = ctx.ir_values.len;
     copied_leaves(first, last);
@@ -1722,6 +1807,8 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
             j++;
         }
     }
+    // B2.6: order 6, the list scheduler's (a block of no memory operation).
+    if order == 6 { list_schedule(first, last); }
     // B2.3: a block with loads, stores or bounds checks places them first,
     // and its divisions, in the block's order (`seq`), whatever the order of
     // its results: a load after the stores before it and before those after

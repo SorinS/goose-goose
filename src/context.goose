@@ -93,6 +93,11 @@ root struct Compiler {
     // holds a register's value now, and what was known of that register.
     spill_taken: bool[>..<] = [],
     spill_bits: RegisterBits[>..<] = [],
+    // B2.6: the machine model's state for the block being measured
+    // (x86.goose's model_insn): the instruction that wrote each register
+    // last, and the block's instructions.
+    model_ready: i64[>..<] = [],
+    model_insns: ModelInsn[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -344,7 +349,7 @@ struct Progress {
     // the cost of each lowering of a function whose block did not fit, on
     // stderr (B2.6's flow_assemble_tries), 1024 no short loop unrolled
     // (flow_unroll_factor), 2048 the loop rule's size condition lifted (for
-    // timing the loops it keeps).
+    // timing the loops it keeps), 4096 no list schedule (order 6).
     asm_x: i64 = 0,
     // B2.6: spills inside a block (x86.goose's spill_victim) allowed, and
     // not now (a block's end); the most spill slots a block of the chosen
@@ -354,5 +359,10 @@ struct Progress {
     asm_no_evict: bool = false,
     flow_spills: i64 = 0,
     flow_cost: i64 = 0,
+    // B2.6: the machine model on (a loop block's dry runs, flow_choose), its
+    // estimate of the block, and the instruction that wrote the flags last.
+    model_on: bool = false,
+    model_end: i64 = 0,
+    model_flags: i64 = -1,
 }
 var now = Progress {};

@@ -109,6 +109,7 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
         while k + 3 < operands.len { if operands[k] == '[' && operands[k + 1] == 'r' && operands[k + 2] == 's' && operands[k + 3] == 'p' { now.loop_slot_insns++; break; } k++; }
     }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
+    if now.model_on { model_insn(mnemonic, operands); }
     // A counted loop's own test (its guard before it, its test at the
     // bottom) is the loop's, which flow_loops_why judges (B2.5).
     if mnemonic[0] == 'j' && mnemonic != "jmp" { if now.asm_loop_test { now.flow_loop_tests++; } else { now.flow_branches++; } }
@@ -128,6 +129,147 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     line_mark(now.asm_pos);
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
     format(ctx.asm_text, "\t", mnemonic, "\t", operands, "\n");
+}
+// ---- B2.6: a machine model for ordering a block --------------------------------
+
+// The i7-8700's (Skylake's) core, simplified as uiCA models it: four µops a
+// cycle allocated in order, each given a port at allocation, of those it
+// may run on the one with the fewest µops waiting (ports 0, 1, 5 and 6 for
+// integer operations, 0 and 6 for shifts, rotates, cmov and setcc, 1 for
+// imul and lea of three parts, 1 and 5 for lea of two, 2 and 3 for loads,
+// 4 for stores, 6 for jumps); each port starting, each cycle, the oldest of
+// its µops whose sources are ready; a register copy eliminated at rename;
+// latencies of 1, 3 for imul and lea of three parts, 5 for a load, 2 for a
+// shift by cl, 26 for div. The estimate is the cycle the block's last µop
+// is done, from its start with every register ready (model_estimate). It
+// only orders code: of a loop block's variants as long and as
+// cache-friendly, order 6's wins where the model has it done sooner
+// (flow_choose); real timing decides what ships.
+struct ModelInsn { latency: i64, ports: i64, deps: i64[4] = [-1, -1, -1, -1], port: i64 = -1, start: i64 = -1, done: i64 = 0 }
+const MODEL_PORTS = 8;
+fn model_reset() {
+    while ctx.model_ready.len < 16 { ctx.model_ready.push(-1); }
+    for r in 16 { ctx.model_ready[r] = -1; }
+    ctx.model_insns.resize(0);
+    now.model_flags = -1;
+}
+// The registers an operand reads: a register's, or a memory operand's base
+// and index; as a mask.
+fn model_reads(t: const u8[:]) -> i64 {
+    let r = register_number(t);
+    if r >= 0 { return 1 << r; }
+    var mask = 0;
+    var k = 0;
+    while k < t.len && t[k] != '[' { k++; }
+    while k < t.len {
+        // Each name inside the brackets, between [ + - * and ].
+        var e = k + 1;
+        while e < t.len && t[e] != '+' && t[e] != '-' && t[e] != '*' && t[e] != ']' { e++; }
+        if e > k + 1 { let q = register_number(t[(k + 1)..e]); if q >= 0 && q != RSP { mask |= 1 << q; } }
+        k = e;
+        if k < t.len && t[k] == ']' { break; }
+    }
+    return mask;
+}
+// An instruction of the block being measured, noted: what it reads (the
+// instructions that wrote those registers, or the flags), its latency and
+// ports, and the registers it writes.
+fn model_insn(mnemonic: const u8[:], operands: const u8[:]) {
+    if ctx.model_ready.len < 16 { return; }
+    // The operands, split at their commas.
+    let len = operands.len;
+    var k = 0;
+    while k < len && operands[k] != ',' { k++; }
+    var j = len; var m = len; var n = len;
+    if k < len {
+        j = k + 1;
+        while j < len && operands[j] == ' ' { j++; }
+        m = j;
+        while m < len && operands[m] != ',' { m++; }
+        if m < len { n = m + 1; while n < len && operands[n] == ' ' { n++; } }
+    }
+    let first = operands[..k];
+    let second = operands[j..m];
+    let third = operands[n..];
+    let size_word = first.len > 6 && (first[..6] == "dword " || first[..6] == "qword ");
+    let dst_mem = is_memory(first) || size_word;
+    let dst = if dst_mem { -1 } else { register_number(first) };
+    let copy = mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || (mnemonic.len > 3 && mnemonic[..3] == "set");
+    var reads = model_reads(second) | model_reads(third);
+    if dst_mem { reads |= model_reads(first); }
+    else if !copy && dst >= 0 && mnemonic != "pop" { reads |= 1 << dst; }
+    let load = is_memory(second) || (second.len > 6 && (second[..6] == "dword " || second[..6] == "qword "));
+    let shift = mnemonic == "shl" || mnemonic == "shr" || mnemonic == "sar" || mnemonic == "rol" || mnemonic == "ror";
+    let by_cl = shift && second == "cl";
+    if by_cl { reads |= 1 << RCX; }
+    let jump = mnemonic[0] == 'j' && mnemonic != "jmp";
+    let reads_flags = jump || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set");
+    var latency = 1;
+    var ports = (1 << 0) | (1 << 1) | (1 << 5) | (1 << 6);
+    if mnemonic == "imul" { latency = 3; ports = 1 << 1; }
+    else if mnemonic == "div" || mnemonic == "idiv" { latency = 26; ports = 1 << 0; reads |= (1 << RAX) | (1 << RDX); }
+    else if shift { ports = (1 << 0) | (1 << 6); if by_cl { latency = 2; } }
+    else if mnemonic == "lea" {
+        var plus = 0; var star = false;
+        for c in second { if c == '+' || c == '-' { plus++; } if c == '*' { star = true; } }
+        if plus >= 2 { latency = 3; ports = 1 << 1; } else { ports = (1 << 1) | (1 << 5); }
+    }
+    else if reads_flags { ports = if jump { 1 << 6 } else { (1 << 0) | (1 << 6) }; }
+    else if mnemonic == "call" || mnemonic == "ret" || mnemonic == "jmp" { ports = 1 << 6; }
+    if load && !copy { latency += 5; }
+    else if load { latency = 5; ports = (1 << 2) | (1 << 3); }
+    if dst_mem && mnemonic == "mov" { ports = 1 << 4; }
+    var x = ModelInsn { latency: latency, ports: ports };
+    var d = 0;
+    for r in 16 { if reads & (1 << r) != 0 && ctx.model_ready[r] >= 0 && d < 4 { x.deps[d] = ctx.model_ready[r]; d++; } }
+    if reads_flags && now.model_flags >= 0 && d < 4 { x.deps[d] = now.model_flags; d++; }
+    let index = ctx.model_insns.len;
+    // A register copy is done at rename: its reader waits on the source.
+    if mnemonic == "mov" && dst >= 0 && register_number(second) >= 0 {
+        ctx.model_ready[dst] = ctx.model_ready[register_number(second)];
+        return;
+    }
+    ctx.model_insns.push(x);
+    if dst >= 0 && !(mnemonic == "cmp" || mnemonic == "test") { ctx.model_ready[dst] = index; }
+    if !(copy || mnemonic == "push" || mnemonic == "pop" || mnemonic[0] == 'j') { now.model_flags = index; }
+}
+// The cycle the noted instructions are all done at, as the model runs them.
+fn model_estimate() -> i64 {
+    let count = ctx.model_insns.len;
+    if count == 0 { return 0; }
+    var pending: i64[8] = [0; 8];
+    var allocated = 0; var finished = 0; var cycle = 0; var end = 0;
+    while finished < count && cycle < 4096 {
+        // Each port starts its oldest µop whose sources are done.
+        for p in MODEL_PORTS {
+            for q in 0..allocated {
+                let x = ctx.model_insns[q];
+                if x.port != p || x.start >= 0 { continue; }
+                var ready = true;
+                for dep in x.deps { if dep >= 0 && (ctx.model_insns[dep].start < 0 || ctx.model_insns[dep].done > cycle) { ready = false; } }
+                if !ready { continue; }
+                ctx.model_insns[q].start = cycle;
+                ctx.model_insns[q].done = cycle + x.latency;
+                if cycle + x.latency > end { end = cycle + x.latency; }
+                pending[p] -= 1;
+                finished++;
+                break;
+            }
+        }
+        // Then four more allocated, each to its least loaded port.
+        var issued = 0;
+        while issued < 4 && allocated < count {
+            let x = ctx.model_insns[allocated];
+            var best = -1;
+            for p in MODEL_PORTS { if x.ports & (1 << p) != 0 && (best < 0 || pending[p] < pending[best]) { best = p; } }
+            if best < 0 { best = 0; }
+            ctx.model_insns[allocated].port = best;
+            pending[best] += 1;
+            allocated++; issued++;
+        }
+        cycle++;
+    }
+    return end;
 }
 // `--lines`: nasm's `%line N+0 file` before an instruction from Goose line N
 // of file where the last one written was from another (a value's `pos`; 0,
@@ -1655,12 +1797,27 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
 // >= 36, eliminable extensions into another register where s >= base / 2;
 // then base / 3 of order 3 and base / 3 of order 4, the others from t =
 // (s - base) % (base / 3) * 3 alike.
-fn strategy_order(s: i64, base: i64) -> i64 { return if s >= SOURCE_ORDER { 5 } else if s < base { s % 3 } else if s < base + base / 3 { 3 } else { 4 }; }
-fn strategy_t(s: i64, base: i64) -> i64 { return if s >= SOURCE_ORDER { (s - SOURCE_ORDER) * 3 } else if s < base { s } else { ((s - base) % (base / 3)) * 3 }; }
+fn strategy_order(s: i64, base: i64) -> i64 { return if s >= LIST_ORDER { 6 } else if s >= SOURCE_ORDER { 5 } else if s < base { s % 3 } else if s < base + base / 3 { 3 } else { 4 }; }
+fn strategy_t(s: i64, base: i64) -> i64 { return if s >= LIST_ORDER { (s - LIST_ORDER) * 3 } else if s >= SOURCE_ORDER { (s - SOURCE_ORDER) * 3 } else if s < base { s } else { ((s - base) % (base / 3)) * 3 }; }
 // B2.4: the variants of order 5 (scheduled_block: the source's order) are
 // numbered from here, tried for a block no other order fits.
 const SOURCE_ORDER = 100000;
+// B2.6: and order 6's (optimize.goose's list_schedule), in a loop's blocks
+// of no memory operation, where the machine model breaks a tie with the
+// variant chosen so far (model_insn).
+const LIST_ORDER = 200000;
 const SHARE_LOADS = 1000000;
+// B2.6: whether block b's optimized values hold no memory operation and no
+// division (list_schedule orders such a block).
+fn block_list_order(b: i64) -> bool {
+    var i = ctx.ir_blocks[b].sfirst;
+    while i <= ctx.ir_blocks[b].slast {
+        let op = ctx.ir_values[i].op;
+        if op == IR_MLOAD || op == IR_MSTORE || op == IR_CHECK || op == IR_UDIV || op == IR_UMOD { return false; }
+        i++;
+    }
+    return true;
+}
 // Whether block b reads a variable in a stack slot of its own.
 fn block_slot_loads(b: i64) -> bool {
     var i = ctx.ir_blocks[b].sfirst;
@@ -3332,8 +3489,15 @@ fn flow_choose(entry: i64) -> bool {
         // B2.4: where the block reads variables in stack slots, each variant
         // again with one load of each for all its readers (SHARE_LOADS).
         let passes = if block_slot_loads(b) { 2 } else { 1 };
+        // B2.6: order 6's 48 too, in a loop's block of no memory operation.
+        let listed = ctx.ir_blocks[b].depth > 0 && block_list_order(b) && now.asm_x & 4096 == 0;
+        var best_model = 0;
+        // (The bound a variable: goose v2026.6 took t >= tries + 48 for false
+        // in the loop where it was tries + (if listed { 96 } else { 48 }).)
+        var rounds = tries + 48;
+        if listed { rounds = rounds + 48; }
         for pass in passes {
-        for t in tries + 48 {
+        for t in rounds {
             // Order 5's 48 (B2.4), the source's order, compete with the
             // others in a loop's blocks since B2.5 (before, only where no
             // other fitted, as still outside loops): in a loop of chains,
@@ -3346,7 +3510,10 @@ fn flow_choose(entry: i64) -> bool {
             // slice's base computed before its index check, 5% slower than
             // GCC's code in latency (B2.4's order: 1% faster).
             if t >= tries && best >= 0 && (now.asm_x & 1 != 0 || ctx.ir_blocks[b].depth == 0) { break; }
-            let s0 = if t < tries { t } else { SOURCE_ORDER + t - tries };
+            let sources = tries + 48;
+            var s0 = t;
+            if t >= sources { s0 = LIST_ORDER + (t - sources); }
+            else if t >= tries { s0 = SOURCE_ORDER + (t - tries); }
             // Shared loads first: of variants alike, theirs (each slot's
             // load first in the block).
             let share = passes == 2 && pass == 0;
@@ -3357,11 +3524,18 @@ fn flow_choose(entry: i64) -> bool {
             now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
             strategy_flags(s0, 144);
             uop_restore(state);
+            if listed { model_reset(); now.model_on = true; }
             let fits = assemble_block(b, now.opt_first, ret, b == entry);
+            now.model_on = false;
+            if listed { now.model_end = model_estimate(); }
             now.asm_dry = false;
             let cached = uop_cache_fits();
             let better = now.asm_count < fewest || (now.asm_count == fewest && ((cached && !best_cached) || (cached == best_cached && (now.uop_total < least_ways || (now.uop_total == least_ways && now.asm_inplace < least_inplace)))));
-            if fits && (best < 0 || better) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; best_cached = cached; least_ways = now.uop_total; best_state = uop_save(); }
+            // B2.6: of variants alike, order 6's where the model has it done
+            // sooner.
+            let alike = now.asm_count == fewest && cached == best_cached && now.uop_total == least_ways && now.asm_inplace == least_inplace;
+            let sooner = listed && s0 >= LIST_ORDER && alike && now.model_end < best_model;
+            if fits && (best < 0 || better || sooner) { best = strategy; fewest = now.asm_count; least_inplace = now.asm_inplace; best_cached = cached; least_ways = now.uop_total; best_state = uop_save(); best_model = now.model_end; }
         }
         }
         if best < 0 { now.cur_block = -1; return false; }
