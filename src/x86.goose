@@ -3519,11 +3519,11 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // eleven words in registers, 7% and 12% slower than clang's and GCC's;
     // its crowd 16% and blake_rounds 4% to 6% slower than clang's (README).
     // B2.5: but the loops flow_loops_why lets through, which the gate times
-    // at least as fast as the C compilers' code (README).
-    if !now.flow_all && !flow_loop_free() {
-        let why = flow_loops_why();
-        if why.len > 0 { flow_why_rule(why); now.flow_mode = false; return false; }
-    }
+    // at least as fast as the C compilers' code (README); `admitted` where
+    // the function has loops and they are those.
+    let loop_why = if flow_loop_free() { "" } else { flow_loops_why() };
+    let admitted = !flow_loop_free() && loop_why.len == 0;
+    if !now.flow_all && loop_why.len > 0 { flow_why_rule(loop_why); now.flow_mode = false; return false; }
     // And the third: a function whose code keeps a conditional branch, the
     // ifs that are not selects, stays in C. Its branches meet the C
     // compilers' layout and their choice of a branch or a cmov, which the
@@ -3554,8 +3554,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // compilers' allocators spill better, or not at all (README).
     // B2.5: but a crowded loop the loop rule lets through, its slots' traffic
     // little (flow_residency: clang's spills of ChaCha20's rounds).
-    let crowded_loop = !flow_loop_free() && flow_loops_why().len == 0;
-    if !now.flow_all && now.flow_slots > 0 && !crowded_loop { flow_why_rule("eligibility: stack slots"); now.flow_mode = false; return false; }
+    if !now.flow_all && now.flow_slots > 0 && !admitted { flow_why_rule("eligibility: stack slots"); now.flow_mode = false; return false; }
     // And one that reads a declared argument from the stack (a seventh or
     // later): the C compilers read it within the instruction that uses it
     // (an add, a cmp of memory), which the backend's forms do not, and
@@ -3574,7 +3573,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // faster.
     // B2.5: but one whose loop the loop rule lets through, which is where its
     // time goes (ChaCha20's block, its last 16 additions a loop unrolled).
-    if !now.flow_all && now.flow_unrolled && !(!flow_loop_free() && flow_loops_why().len == 0) { flow_why_rule("eligibility: an unrolled loop"); now.flow_mode = false; return false; }
+    if !now.flow_all && now.flow_unrolled && !admitted { flow_why_rule("eligibility: an unrolled loop"); now.flow_mode = false; return false; }
     // And one that inlines a callee with an 8- or 16-bit parameter or result
     // (inline.goose's flow_inline): the C compilers fold the conversions at
     // the call into the callee's arithmetic. Of the twelve such functions of

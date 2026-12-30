@@ -302,7 +302,11 @@ struct Progress {
     flow_counting: bool = false,
     loop_insns: i64 = 0,
     loop_slot_insns: i64 = 0,
-    // Development switches (--x=N), off by default.
+    // Development switches (--x=N, a sum of these bits), off by default:
+    // 1 the source's order only where no other variant fits (B2.4's way), 2
+    // no soft conflicts in the coloring (flow_color's def_at), 4 a dump of
+    // each function's blocks and registers on stderr (flow_dump), 128 no
+    // per-block places of a crowded loop's variables (flow_residency).
     asm_x: i64 = 0,
 }
 var now = Progress {};
