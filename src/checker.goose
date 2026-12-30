@@ -520,10 +520,17 @@ recursive fn names_in_functions(n: NodeId, name: TokenId) -> bool {
     while e > 0 { if names_in_functions(ctx.edges[e - 1].value, name) { return true; } e = ctx.edges[e - 1].next.past; }
     return false;
 }
+// What a shrink of an array frees: its elements; of a framed struct (a
+// whole assignment of one), its innermost tail's elements, the fixed
+// fields staying where they are.
+recursive fn shrunk_element(ty: TypeId) -> TypeId {
+    if framed(ty) { return shrunk_element(ctx.fielddefs[tail_field(ty)].ty); }
+    return the_type(element_type(ty));
+}
 fn shrink_array(array: Value, scope: ScopeId, token: TokenId, balanced: bool, site: NodeId, op: const u8[:]) {
     if array.root.past == 0 { error_at(token, "not supported by goose-goose yet: shrink through an unknown root"); }
     if now.checking_function.past == 0 && ctx.types[array.ty].flags == 3 { error_at(token, "cannot shrink a grow-only array in a global initializer"); }
-    let element = the_type(element_type(array.ty));
+    let element = shrunk_element(array.ty);
     check_shrink(the_symbol(array.root), element, scope, token, balanced, false, site, op);
     if array.inexact {
         // A merged root is an outlives bound, not a unique storage identity.

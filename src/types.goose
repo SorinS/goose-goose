@@ -148,7 +148,25 @@ fn reference_type(element: TypeId, readonly: bool) -> TypeId {
 // in the frame: a resizable one, and (spec C.3: a nonfixed value passes
 // its header) a variable one. A reference to one is fat, the header's
 // address and the stack's (gg_reference).
-fn stacked(ty: TypeId) -> bool { return ctx.types[ty].kind == T_ARRAY && ctx.types[ty].size_class > 0; }
+//
+// Since F5 also a struct with a resizable tail (framed): its frame object,
+// the fixed fields and the tail's header, in the frame; the tail's
+// elements on a data stack; a reference to it fat as an array's.
+fn stacked(ty: TypeId) -> bool { return (ctx.types[ty].kind == T_ARRAY && ctx.types[ty].size_class > 0) || framed(ty); }
+// An ordinary struct whose last field is resizable, every other one fixed
+// (spec 3.4: an ordinary struct owns at most one resizable, on its tail):
+// goose's frame object (spec C.2), a C struct of the fixed fields and then
+// the tail's own header, or for a tail that is such a struct its frame
+// object. Copying, passing and returning one move the object where an
+// array moves its header and the tail's elements where an array moves its
+// elements.
+fn framed(ty: TypeId) -> bool { return ctx.types[ty].kind == T_STRUCT && ctx.types[ty].size_class == 2; }
+// A framed struct's tail, its last field.
+fn tail_field(ty: TypeId) -> FieldId {
+    var f = ctx.types[ty].first.past;
+    while ctx.fielddefs[f - 1].next.past > 0 { f = ctx.fielddefs[f - 1].next.past; }
+    return (f - 1) as FieldId;
+}
 // A limited array of a static capacity, `T[..k]` (spec 3.3): fixed-size,
 // its length field and its k slots inline.
 fn limited(ty: TypeId) -> bool { return ctx.types[ty].kind == T_ARRAY && ctx.types[ty].flags == 2 && ctx.types[ty].count >= 0; }
@@ -572,6 +590,7 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
     let root = ctx.nodes[decl].flags & NODE_ROOT != 0;
     var offset = 0;
     var slots = 0;
+    var tailed = false;
     var e = ctx.nodes[decl].first.past;
     var last = 0 as FieldEnd;
     while e > 0 {
@@ -582,7 +601,11 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
         // A zero-size value is no field (spec 3.4): its C slot would take
         // bytes its layout does not count.
         if ctx.types[ft].kind == T_ARRAY && ctx.types[ft].count == 0 && (ctx.types[ft].flags == 0 || ctx.types[ft].flags == 2) { error_at(field.token, str("field ", ctx.tokens[field.token].text, " cannot be a zero-length array")); }
-        if size_class > 0 && !(root && size_class == 2) { error_at(field.token, "not supported by goose-goose yet: nonfixed struct fields"); }
+        // A resizable field ends an ordinary struct, which is then resizable
+        // itself (spec 3.4); a variable-size one is not supported yet.
+        if size_class == 2 && !root && ctx.edges[e - 1].next.past > 0 { error_at(field.token, str("resizable field ", ctx.tokens[field.token].text, " of struct ", ctx.tokens[ctx.nodes[decl].token].text, " must be the final field; use root struct for independently stored fields")); }
+        if size_class > 0 && !(size_class == 2 && !root) && !(root && size_class == 2) { error_at(field.token, "not supported by goose-goose yet: nonfixed struct fields"); }
+        if size_class == 2 && !root { tailed = true; }
         // A field of a const type is read-only, as a const field is.
         ctx.fielddefs.push(Field { token: field.token, ty: ft, initializer: field.b, flags: field.flags | (if syntax_readonly(field.a, scope) && ctx.types[ft].kind != T_SLICE && ctx.types[ft].kind != T_REFERENCE { FIELD_CONST_TYPE } else { 0 }), slot: slots });
         if size_class == 2 { slots++; }
@@ -594,6 +617,7 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
     }
     if offset == 0 { offset = 1; }
     if root { offset = -1; ctx.types[id].size_class = SIZE_ROOT; ctx.types[id].slots = slots; }
+    else if tailed { offset = -1; ctx.types[id].size_class = 2; }
     ctx.types[id].bytes = offset; ctx.types[id].state = 2;
     return id;
 }

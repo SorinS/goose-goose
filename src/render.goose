@@ -70,7 +70,7 @@ fn c_format_helpers() {
         else if t.kind == T_FLOAT { emit(if t.bytes == 4 { "gg_float32(out,*value);\n" } else { "gg_float(out,*value);\n" }); }
         else if t.kind == T_BOOL { emit("gg_bool(out,*value);\n"); }
         else if t.kind == T_REFERENCE {
-            emit(str("gg_render_", element, "(out,", if stacked(element) { "(*value).header" } else { "*value" }, ", base);\n"));
+            emit(str("gg_render_", element, "(out,", if stacked(element) { save_text(str(c_header_cast(element), "(*value).header")) } else { "*value" }, ", base);\n"));
         } else if t.kind == T_STRUCT {
             let name = ctx.tokens[ctx.nodes[the_node(t.decl)].token].text;
             let prefix = save_text(str(name, " { "));

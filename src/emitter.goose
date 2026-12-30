@@ -15,6 +15,8 @@ fn c_type(ty: TypeId) -> const u8[:] {
     if t.kind == T_SLICE { return "gg_slice"; }
     // A function value's frame, which its env symbol holds (spec 7.6).
     if t.kind == T_FUNCTION { return "void *"; }
+    // A framed struct is its frame object (spec C.2), a C struct.
+    if framed(ty) { return if t.boundary { goose_mangle(ty) } else { save_text(str("gg_type_", ty)) }; }
     if stacked(ty) { return "gg_header"; }
     if t.kind == T_REFERENCE && stacked(the_type(t.element)) { return "gg_reference"; }
     // A struct or an array at the extern boundary has goose's C name.
@@ -160,7 +162,7 @@ fn is_returned(symbol: SymbolId) -> bool {
 fn c_symbol(symbol: SymbolId) -> const u8[:] {
     if ctx.symbols[symbol].scope == 0 { return save_text(str("gg_globals.", c_name(symbol))); }
     let owner = symbol_function(symbol);
-    if is_returned(symbol) { return save_text(str("(*", c_frame(owner), "->result.header)")); }
+    if is_returned(symbol) { return save_text(str("(*", c_header_cast(symbol_type(symbol)), c_frame(owner), "->result.header)")); }
     return save_text(str(c_frame(owner), "->", c_name(symbol)));
 }
 // A parameter that takes a value on a data stack (spec C.3): the caller
@@ -185,8 +187,10 @@ fn c_field(owner: CValue, f: FieldId) -> CValue {
     let code = save_text(str("(", owner.code, ").", c_member(owner.ty, f)));
     // One of several results that is not fixed-size is where its field, a
     // reference, points (tuple_type).
-    if is_tuple(owner.ty) && stacked(field.ty) { return CValue { code: save_text(str("(*", code, ".header)")), ty: field.ty, address: save_text(str(code, ".header")), stack: save_text(str(code, ".stack")) }; }
-    let stack = if owner.slot >= 0 && stacked(field.ty) { c_global_stack(owner.slot + field.slot) } else { "" };
+    if is_tuple(owner.ty) && stacked(field.ty) { return CValue { code: save_text(str("(*", c_header_cast(field.ty), code, ".header)")), ty: field.ty, address: save_text(str("(", c_header_cast(field.ty), code, ".header)")), stack: save_text(str(code, ".stack")) }; }
+    var stack = if owner.slot >= 0 && stacked(field.ty) { c_global_stack(owner.slot + field.slot) } else { "" };
+    // A framed struct's tail grows on the struct's stack.
+    if framed(owner.ty) && stacked(field.ty) { stack = owner.stack; }
     return CValue { code: code, ty: field.ty, address: save_text(str("&(", code, ")")), stack: stack };
 }
 fn temporary_name(id: i64) -> const u8[:] { return save_text(str("t", id)); }
@@ -208,6 +212,9 @@ fn snapshot(v: CValue) -> CValue {
 fn c_decay(v: CValue) -> CValue {
     if ctx.types[v.ty].kind != T_REFERENCE { return v; }
     let ty = the_type(ctx.types[v.ty].element);
+    // A reference to a framed struct holds its frame object's address where
+    // an array's holds its header's.
+    if framed(ty) { return CValue { code: save_text(str("(*(", c_type(ty), " *)(", v.code, ").header)")), ty: ty, address: save_text(str("((", c_type(ty), " *)(", v.code, ").header)")), stack: save_text(str("(", v.code, ").stack")) }; }
     if stacked(ty) { return CValue { code: save_text(str("(*(", v.code, ").header)")), ty: ty, address: save_text(str("(", v.code, ").header")), stack: save_text(str("(", v.code, ").stack")) }; }
     return CValue { code: save_text(str("(*(", v.code, "))")), ty: ty, address: v.code };
 }
@@ -222,6 +229,7 @@ fn c_view(v: CValue) -> const u8[:] {
 }
 fn c_reference(v: CValue) -> const u8[:] {
     if ctx.types[v.ty].kind == T_REFERENCE { return v.code; }
+    if framed(v.ty) { return save_text(str("gg_ref((gg_header *)(", v.address, "), ", v.stack, ")")); }
     if stacked(v.ty) { return save_text(str("gg_ref(", v.address, ", ", v.stack, ")")); }
     return v.address;
 }
@@ -279,8 +287,10 @@ fn c_literal(s: const u8[:]) -> const u8[:] {
 fn c_array_temp(ty: TypeId) -> CValue {
     let name = temporary(ty); let slot = now.c_slots; now.c_slots++;
     let stack = save_text(str("gg_get_stack(frame.base + ", slot, ")"));
+    let made = CValue { code: name, ty: ty, address: save_text(str("&", name)), stack: stack };
+    if framed(ty) { c_open_array(made); return made; }
     emit(str("  ", stack, "->top = 0; ", name, ".base = ", stack, "->base; ", name, ".len = 0;\n"));
-    return CValue { code: name, ty: ty, address: save_text(str("&", name)), stack: stack };
+    return made;
 }
 
 recursive fn emit_type(ty: TypeId) {
@@ -474,9 +484,29 @@ recursive fn c_exits(n: NodeId) -> bool {
     while e > 0 { if c_exits(ctx.edges[e - 1].value) { return true; } e = ctx.edges[e - 1].next.past; }
     return false;
 }
-// Makes the array that is alone on its stack an empty one.
-fn c_open_array(array: CValue) {
+// Makes the array that is alone on its stack an empty one; a framed
+// struct's tail, its fixed fields left to what builds it.
+recursive fn c_open_array(array: CValue) {
+    if framed(array.ty) { c_open_array(c_field(array, tail_field(array.ty))); return; }
     emit(str("  ", array.stack, "->top = 0;\n  ", array.code, ".base = ", array.stack, "->base; ", array.code, ".len = 0;\n"));
+}
+// The cast that makes a reference's header pointer a framed struct's.
+fn c_header_cast(ty: TypeId) -> const u8[:] { return if framed(ty) { save_text(str("(", c_type(ty), " *)")) } else { "" }; }
+// A copy of a framed struct into one opened on its stack (spec 4.1): its
+// fixed fields, then its tail's elements appended there, so that the copy
+// shares nothing with the source.
+recursive fn c_copy_framed(dest: CValue, source: CValue) {
+    let tail = tail_field(dest.ty);
+    var f = ctx.types[dest.ty].first.past;
+    while f > 0 {
+        let id = (f - 1) as FieldId;
+        if id != tail { let member = c_member(dest.ty, id); emit(str("  (", dest.code, ").", member, " = (", source.code, ").", member, ";\n")); }
+        f = ctx.fielddefs[id].next.past;
+    }
+    let to = c_field(dest, tail); let from = c_field(source, tail);
+    if framed(to.ty) { c_copy_framed(to, from); return; }
+    let view = c_view(from);
+    emit(str("  gg_append(", c_reference(to), ", (", view, ").data, (", view, ").len, sizeof(", c_type(the_type(element_type(to.ty))), "));\n"));
 }
 recursive fn c_into(n: NodeId, dest: CValue) {
     let x = ctx.nodes[n];
@@ -545,6 +575,7 @@ recursive fn c_into(n: NodeId, dest: CValue) {
     if dest.ty == 0 || ctx.types[v.ty].kind == T_BOTTOM || (ctx.types[v.ty].kind == T_VOID && v.code.len == 0) { if v.code.len > 0 { emit(str("  (void)(", v.code, ");\n")); } return; }
     if stacked(dest.ty) {
         if x.tag == N_NAME && is_returned(the_symbol(x.symbol)) { return; }
+        if framed(dest.ty) { c_copy_framed(dest, c_decay(v)); return; }
         let view = c_view(v); emit(str("  gg_append(", c_reference(dest), ", (", view, ").data, (", view, ").len, sizeof(", c_type(the_type(element_type(dest.ty))), "));\n"));
         c_length_range(dest);
     } else { emit(str("  ", dest.code, " = ", c_adapt(v, dest.ty), ";\n")); }
@@ -612,6 +643,11 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
     if builtin >= 23 && builtin <= 26 {
         let arg = c_decay(c_expression(the_node(first_child(n))));
         if builtin == 26 {
+            if framed(arg.ty) {
+                var dest = destination; if dest.ty == 0 { dest = c_array_temp(arg.ty); }
+                c_copy_framed(dest, arg);
+                return dest;
+            }
             if stacked(arg.ty) {
                 var dest = destination; if dest.ty == 0 { dest = c_array_temp(arg.ty); }
                 let view = c_view(arg);
@@ -817,6 +853,7 @@ recursive fn c_statement(n: NodeId) {
             if !c_exits(the_node(x.b)) { c_into(the_node(x.b), dest); return; }
             let apart = c_array_temp(dest.ty); c_open_array(apart);
             c_into(the_node(x.b), apart);
+            if framed(dest.ty) { c_copy_framed(dest, apart); return; }
             let view = c_view(apart);
             emit(str("  gg_append(", c_reference(dest), ", (", view, ").data, (", view, ").len, sizeof(", c_type(the_type(element_type(dest.ty))), "));\n"));
             return;
@@ -1027,6 +1064,7 @@ fn c_result() -> CValue {
     let function = now.c_function.past;
     if function > 0 {
         let ty = the_type(ctx.specializations[function - 1].result);
+        if framed(ty) { return CValue { code: save_text(str("(*", c_header_cast(ty), "result.header)")), ty: ty, address: save_text(str("(", c_header_cast(ty), "result.header)")), stack: "result.stack" }; }
         if ctx.types[ty].size_class > 0 { return CValue { code: "(*result.header)", ty: ty, address: "result.header", stack: "result.stack" }; }
         if ty != 0 { return c_stored(temporary_name(now.c_result), ty); }
     }
