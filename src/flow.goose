@@ -2358,7 +2358,10 @@ fn flow_next(b: i64) -> i64 {
     return -1;
 }
 // Whether any shift or rotate takes its count from a register: then cl is
-// the counts', and no variable lives in rcx.
+// the counts', and no variable lives in rcx. B2.6: a count the optimizer
+// folds to a constant takes none (an inlined rotr's 32 - n of a constant n,
+// which kept rcx from tests/b5/crowded's crowd, its seventeen words in the
+// other fourteen registers and slots).
 fn flow_needs_cl() -> bool {
     let fb = now.flow_blocks;
     for b in fb..ctx.ir_blocks.len {
@@ -2366,11 +2369,21 @@ fn flow_needs_cl() -> bool {
         var i = ctx.ir_blocks[b].first;
         while i <= ctx.ir_blocks[b].last {
             let x = ctx.ir_values[i];
-            if (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) && ctx.ir_values[the_value(x.b)].op != IR_CONST { return true; }
+            if (x.op == IR_SHL || x.op == IR_SHR || x.op == IR_ROTL || x.op == IR_ROTR) && !folds_constant(the_value(x.b), 0) { return true; }
             i++;
         }
     }
     return false;
+}
+// Whether value v is an operation of constants alone, which the optimizer
+// folds to one.
+recursive fn folds_constant(v: ValueId, depth: i64) -> bool {
+    let x = ctx.ir_values[v];
+    if x.op == IR_CONST { return true; }
+    if depth > 8 { return false; }
+    if x.op == IR_CONVERT || x.op == IR_NEG || x.op == IR_NOT { return x.a.past > 0 && folds_constant(the_value(x.a), depth + 1); }
+    let binary = x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR || x.op == IR_SHL || x.op == IR_SHR;
+    return binary && x.a.past > 0 && x.b.past > 0 && folds_constant(the_value(x.a), depth + 1) && folds_constant(the_value(x.b), depth + 1);
 }
 
 // ---- Registers for the variables ----------------------------------------------
