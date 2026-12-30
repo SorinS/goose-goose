@@ -508,12 +508,17 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             }
         }
     } else if tag == N_BINARY {
-        let a = operand_of(check_expression(the_node(x.a), scope, MaybeType {}));
+        let op = ctx.tokens[x.token].text;
+        // An arithmetic operation's integer destination is its left operand's
+        // too, and the left's type the right's: a literal shifted there
+        // adapts as a literal does (spec 3.1).
+        let arithmetic = op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>";
+        let down = if arithmetic && expected.past > 0 && ctx.types[the_type(expected)].kind == T_INTEGER { expected } else { MaybeType {} };
+        let a = operand_of(check_expression(the_node(x.a), scope, down));
         // An if of constants on the right is wanted at the left's type.
         let right = the_node(x.b);
-        let wanted = if constant_choice(right) && numeric(a.ty) { some_type(a.ty) } else { MaybeType {} };
+        let wanted = if (constant_choice(right) || (arithmetic && op != "<<" && op != ">>")) && numeric(a.ty) { some_type(a.ty) } else { MaybeType {} };
         let b = operand_of(check_expression(right, scope, wanted));
-        let op = ctx.tokens[x.token].text;
         if op == "&&" || op == "||" { require_fit(the_node(x.a), a, boolean_type()); require_fit(the_node(x.b), b, boolean_type()); v.ty = boolean_type(); }
         else if op == "==" || op == "!=" {
             if numeric(a.ty) && numeric(b.ty) { let common = merge_numeric(a, b, x.token); require_fit(the_node(x.a), a, common); require_fit(the_node(x.b), b, common); }
@@ -523,6 +528,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             var common = a.ty;
             if op != "<<" && op != ">>" { common = merge_numeric(a, b, x.token); }
             else if ctx.types[a.ty].kind != T_INTEGER || ctx.types[b.ty].kind != T_INTEGER { error_at(x.token, "integer shift operands required"); }
+            else if a.known && !b.known && expected.past > 0 && ctx.types[the_type(expected)].kind == T_INTEGER && fits(a, the_type(expected)) { common = the_type(expected); }
             // A float whose float-ness is a literal's beside an integer adapts
             // to the float type it is wanted at (spec 6.3).
             let literal_float = (a.known && ctx.types[a.ty].kind == T_FLOAT && ctx.types[b.ty].kind == T_INTEGER) || (b.known && ctx.types[b.ty].kind == T_FLOAT && ctx.types[a.ty].kind == T_INTEGER);
@@ -1444,7 +1450,16 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         ctx.nodes[n].builtin = 29;
         return Value { ty: slice_type(byte_type(), true), root: v.root, readonly: true, inexact: v.inexact, held: v.held };
     }
-    if !member && (name == "assert" || name == "abort" || name == "exit" || name == "copy" || name == "default") {
+    // A function of the program's named copy takes what the builtin does not
+    // (a slice), as an overload beside it would.
+    var user_copy = false;
+    if !member && name == "copy" && child_count(n) == 1 && lookup(callee, scope, 3).past > 0 {
+        user_copy = ctx.types[decay(check_expression(the_node(first_child(n)), scope, MaybeType {})).ty].kind == T_SLICE;
+        if user_copy { ctx.nodes[n].flags |= 512; }
+    }
+    // A block given after a call's arguments is a function value.
+    if ctx.nodes[n].flags & 128 != 0 { error_at(token, "not supported by goose-goose yet: block arguments (function values)"); }
+    if !member && !user_copy && (name == "assert" || name == "abort" || name == "exit" || name == "copy" || name == "default") {
         if name == "default" {
             let t = first_child(callee); if t.past == 0 { error_at(token, "default requires a type argument"); }
             let ty = resolve_type(the_node(t), scope);

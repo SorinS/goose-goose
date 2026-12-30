@@ -253,7 +253,8 @@ recursive fn resolve_overload(selected: SymbolId, call: NodeId, scope: ScopeId) 
             if !fits(actual, if decl.flags & 2 != 0 { expected } else { parameter_type(actual, expected) }) { matches = false; }
             else {
                 let want = ctx.types[expected];
-                let exact = actual.ty == expected || (want.kind == T_REFERENCE && some_type(decay(actual).ty) == want.element && actual.place.past > 0);
+                // A reference given for its pointee's type is that type exactly.
+                let exact = actual.ty == expected || decay(actual).ty == expected || (want.kind == T_REFERENCE && some_type(decay(actual).ty) == want.element && actual.place.past > 0);
                 if !exact { tier = 2; }
             }
             p = ctx.edges[p - 1].next.past; e = ctx.edges[e - 1].next.past;
