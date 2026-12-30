@@ -1713,7 +1713,9 @@ fn list_schedule(first: i64, last: i64) {
     // and its own latency, from the end back.
     var k = items.len;
     while k >= 0 {
-        let v = (first + k) as ValueId;
+        let vk = first + k;
+        if vk < 0 || vk >= ctx.ir_values.len { return; }
+        let v = vk as ValueId;
         let x = ctx.ir_values[v];
         if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_UDIV || x.op == IR_UMOD { return; }
         let leaf = x.op == IR_CONST || x.op == IR_GET || x.op == IR_PARAM || x.op == IR_RESULT || x.op == IR_LOAD;
@@ -1722,7 +1724,7 @@ fn list_schedule(first: i64, last: i64) {
         if k < items.len { h += items[k].height; if !leaf && !root { items[k].work = true; } }
         for o in [x.a, x.b, x.c] {
             if o.past == 0 { continue; }
-            let r = (the_value(o) as i64) - first;
+            let r = the_value(o) - first;
             if r >= 0 && r < items.len && items[r].height < h { items[r].height = h; }
         }
         k--;
@@ -1732,11 +1734,11 @@ fn list_schedule(first: i64, last: i64) {
     // in the other orders.
     let t = ctx.ir_values[l];
     if t.op == IR_BRANCH && t.a.past > 0 {
-        let c = (the_value(t.a) as i64) - first;
+        let c = the_value(t.a) - first;
         if c >= 0 && c < items.len {
             items[c].work = false;
             let cv = ctx.ir_values[the_value(t.a)];
-            for o in [cv.a, cv.b] { if o.past > 0 { let r = (the_value(o) as i64) - first; if r >= 0 && r < items.len { items[r].work = false; } } }
+            for o in [cv.a, cv.b] { if o.past > 0 { let r = the_value(o) - first; if r >= 0 && r < items.len { items[r].work = false; } } }
         }
     }
     // Cycle by cycle, four a cycle: of the values whose operands are done
@@ -1751,19 +1753,21 @@ fn list_schedule(first: i64, last: i64) {
         while slots > 0 {
             var pick = -1; var best = -1;
             for q in 0..items.len {
-                if !items[q].work || items[q].done { continue; }
-                let x = ctx.ir_values[(first + q) as ValueId];
+                let vq = first + q;
+                if !items[q].work || items[q].done || vq < 0 || vq >= ctx.ir_values.len { continue; }
+                let x = ctx.ir_values[vq as ValueId];
                 var ready = true;
                 for o in [x.a, x.b, x.c] {
                     if o.past == 0 { continue; }
-                    let r = (the_value(o) as i64) - first;
+                    let r = the_value(o) - first;
                     if r >= 0 && r < items.len && items[r].work && (!items[r].done || items[r].finish > cycle) { ready = false; }
                 }
                 let priority = items[q].height + list_latency(x);
                 if ready && priority > best { best = priority; pick = q; }
             }
-            if pick < 0 || pick >= items.len { break; }
-            let v = (first + pick) as ValueId;
+            let vp = first + pick;
+            if pick < 0 || pick >= items.len || vp < 0 || vp >= ctx.ir_values.len { break; }
+            let v = vp as ValueId;
             items[pick].done = true;
             items[pick].finish = cycle + list_latency(ctx.ir_values[v]);
             left--;

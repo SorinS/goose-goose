@@ -1497,7 +1497,9 @@ fn product_decomposes(c: u64) -> bool {
     let a = if v < 0 { 0 - v } else { v };
     if power_of_two(a) { return true; }
     if v < 0 { return a >= 7 && power_of_two(a + 1); }
-    for m in [3, 5, 9] { if a % m == 0 && power_of_two(a / m) && a / m >= 2 { return true; } }
+    if a % 3 == 0 && power_of_two(a / 3) && a / 3 >= 2 { return true; }
+    if a % 5 == 0 && power_of_two(a / 5) && a / 5 >= 2 { return true; }
+    if a % 9 == 0 && power_of_two(a / 9) && a / 9 >= 2 { return true; }
     return power_of_two(a + 1) || power_of_two(a - 1);
 }
 // Each outermost loop's optimized blocks, before the registers are chosen:
@@ -1521,17 +1523,20 @@ fn flow_wide_scan() -> bool {
                 // The values the block's roots read (the optimizer leaves
                 // some it replaced: next_byte's 64-bit product, narrowed).
                 let base = now.opt_first;
-                if base < 0 { continue; }
+                if base < 0 || b < 0 || b >= ctx.ir_blocks.len { continue; }
+                let at = b as BlockId;
                 var live: bool[>..<] = [];
                 let top = t as i64;
                 for v0 in base..(top + 1) { live.push(false); }
                 var k = live.len - 1;
                 while k >= 0 {
-                    let x = ctx.ir_values[(base + k) as ValueId];
+                    let vi = base + k;
+                    if vi < 0 || vi >= ctx.ir_values.len { break; }
+                    let x = ctx.ir_values[vi as ValueId];
                     if x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || k == live.len - 1 { live[k] = true; }
                     if live[k] {
-                        for o in [x.a, x.b, x.c] { if o.past > 0 { let r = (the_value(o) as i64) - base; if r >= 0 && r < live.len { live[r] = true; } } }
-                        for o in [x.a, x.b] { if wide_operand(x, o) { ctx.wide_reads.push(WideRead { at: b as BlockId, constant: ctx.ir_values[the_value(o)].constant }); } }
+                        for o in [x.a, x.b, x.c] { if o.past > 0 { let r = the_value(o) - base; if r >= 0 && r < live.len { live[r] = true; } } }
+                        for o in [x.a, x.b] { if wide_operand(x, o) { ctx.wide_reads.push(WideRead { at: at, constant: ctx.ir_values[the_value(o)].constant }); } }
                     }
                     k--;
                 }
@@ -2096,7 +2101,7 @@ recursive fn flow_for(n: NodeId) {
         let u = flow_unroll_factor(x.c, l0, h0, signed);
         if u > 1 {
             flow_unrolled(the_node(x.c), count, -1, l0, h0, signed, u);
-            ctx.flow_hoists.resize(hmark);
+            if hmark >= 0 && hmark <= ctx.flow_hoists.len { ctx.flow_hoists.resize(hmark); }
             return;
         }
         let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
@@ -2177,7 +2182,7 @@ recursive fn flow_for(n: NodeId) {
         let count = flow_hidden(64, false);
         flow_write(count, ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(ir_convert_to(h1, 64, signed)), b: some_value(ir_convert_to(l1, 64, signed)) }));
         flow_unrolled(the_node(x.c), count, index, l1, h1, signed, u);
-        ctx.flow_hoists.resize(hmark);
+        if hmark >= 0 && hmark <= ctx.flow_hoists.len { ctx.flow_hoists.resize(hmark); }
         return;
     }
     let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();

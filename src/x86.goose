@@ -3723,7 +3723,7 @@ fn flow_loops_why() -> const u8[:] {
         loops++;
         long_runs = false;
         if composed && rem_insns > 0 && main_insns <= 2 * rem_insns { effective += 24; }
-        else { effective += main_insns / factor; }
+        else if factor > 0 { effective += main_insns / factor; }
     }
     if effective < 24 * loops && !long_runs && now.asm_x & 2048 == 0 { return "eligibility: a loop of few instructions a turn and few turns, which the C compilers unroll or close"; }
     return "";
@@ -3909,7 +3909,12 @@ fn flow_assemble_retries(id: SpecId, path: const u8[:]) -> bool {
 // ctx.asm_text, which only the candidates' ranges of are written.
 struct AsmMark { candidates: i64, callees: i64, islands: i64 }
 fn asm_mark() -> AsmMark { return AsmMark { candidates: ctx.asm_candidates.len, callees: ctx.asm_callees.len, islands: ctx.asm_islands.len }; }
-fn asm_unwind(m: AsmMark) { ctx.asm_candidates.resize(m.candidates); ctx.asm_callees.resize(m.callees); ctx.asm_islands.resize(m.islands); }
+fn asm_unwind(m: AsmMark) {
+    let nc = m.candidates; let ne = m.callees; let ni = m.islands;
+    if nc >= 0 && nc <= ctx.asm_candidates.len { ctx.asm_candidates.resize(nc); }
+    if ne >= 0 && ne <= ctx.asm_callees.len { ctx.asm_callees.resize(ne); }
+    if ni >= 0 && ni <= ctx.asm_islands.len { ctx.asm_islands.resize(ni); }
+}
 fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let lowered = flow_function(id);
     now.ir_pos = 0;
