@@ -157,6 +157,8 @@ struct IrBlock {
     // are constants (-1 where they are not).
     counted: bool = false,
     trips: i64 = -1,
+    // B2.5: how many of the layout's blocks go to it (flow_residency).
+    preds: i64 = 0,
 }
 // A set of the function's variables, variable now.flow_vars + k at bit k %
 // 64 of word k / 64: since B2.4 an inlined callee's parameters and locals
@@ -195,6 +197,9 @@ struct IrVariable {
     written: bool = false,
     slot: i64 = -1,
     stack_param: i64 = -1,
+    // B2.5: how many of a crowded loop's blocks read or keep it, where two
+    // or more do (flow_residency).
+    reads: i64 = 0,
 }
 // A value of the open block kept for after a call that a later operand
 // makes: a constant (variable -1) is made again, anything else is a
@@ -2128,7 +2133,7 @@ fn flow_constants() {
 // The block after b in the layout, or -1.
 fn flow_next(b: i64) -> i64 {
     let k = now.flow_order + ctx.ir_blocks[b].place + 1;
-    if k < ctx.flow_order.len { return ctx.flow_order[k] as i64; }
+    if k < ctx.flow_order.len { return ctx.flow_order[k]; }
     return -1;
 }
 // Whether any shift or rotate takes its count from a register: then cl is
@@ -2194,7 +2199,7 @@ fn flow_color(cl: bool) -> bool {
             for o in [x.a, x.b, x.c] {
                 if o.past == 0 { continue; }
                 let g = ctx.ir_values[the_value(o)];
-                if g.op == IR_GET && (i > first_div || the_value(o) as i64 > first_div) { divided = vs_with(divided, now.flow_vars + g.index); }
+                if g.op == IR_GET && (i > first_div || the_value(o) > first_div) { divided = vs_with(divided, now.flow_vars + g.index); }
             }
             i++;
         }
@@ -2277,7 +2282,7 @@ fn flow_color(cl: bool) -> bool {
                 let x = ctx.ir_values[i];
                 if x.op == IR_KEEP && i < blk.last {
                     var y = ctx.ir_values[the_value(x.a)];
-                    def_at[row + x.index] = the_value(x.a) as i64;
+                    def_at[row + x.index] = the_value(x.a);
                     // A conversion keeps the low bits both read; so does a
                     // sum with 0, which the optimizer folds (a count, n - 0).
                     var steps = 0;
@@ -2430,7 +2435,7 @@ fn loc_in(b: i64, k: i64) -> i64 {
 fn loc_out(b: i64, k: i64) -> i64 {
     if ctx.flow_loc.len == 0 || b < now.flow_blocks { return loc_default(k); }
     let blk = ctx.ir_blocks[b];
-    if blk.other >= 0 || blk.target < 0 || ctx.flow_preds[blk.target - now.flow_blocks] != 1 { return loc_default(k); }
+    if blk.other >= 0 || blk.target < 0 || ctx.ir_blocks[blk.target].preds != 1 { return loc_default(k); }
     return loc_in(blk.target, k);
 }
 // Whether a variable at such a place is in memory: it has a slot (or an
@@ -2465,97 +2470,105 @@ fn exit_mem(k: i64) -> bool { return loc_memory(k, exit_reg(k)); }
 // one other block alone reaches. False where the function is not one of
 // those, or nothing changes; flow_assemble then lowers it again without.
 fn flow_residency() -> bool {
-    ctx.flow_loc.resize(0); ctx.flow_preds.resize(0);
+    ctx.flow_loc.resize(0);
     if !now.flow_rbp || now.flow_slots == 0 || now.flow_calls > 0 || now.asm_x & 128 != 0 || now.flow_no_residency { return false; }
-    // Copies, known not negative: the tables' indices below need no check.
+    // The function's marks as locals of their upto types: the indices from
+    // them below need no check. A chosen variable or block is one past it,
+    // 0 for none, as a Maybe's `past` (context.goose).
     let fo = now.flow_order; let fv = now.flow_vars; let fb = now.flow_blocks;
-    if fo < 0 || fv < 0 || fb < 0 { return false; }
-    let n = ctx.ir_vars.len - fv;
-    let nb = ctx.ir_blocks.len - fb;
-    for z in 0..nb { ctx.flow_preds.push(0); }
+    // How many of the layout's blocks go to each block, and the loop's
+    // header: one loop alone.
+    for b in fb..ctx.ir_blocks.len { ctx.ir_blocks[b].preds = 0; }
     var header = -1;
-    for k in fo..ctx.flow_order.len {
-        let blk = ctx.ir_blocks[ctx.flow_order[k]];
-        if blk.target >= 0 { ctx.flow_preds[blk.target - fb] += 1; }
-        if blk.other >= 0 { ctx.flow_preds[blk.other - fb] += 1; }
-        if blk.header { if header >= 0 { return false; } header = ctx.flow_order[k] as i64; }
+    for q in fo..ctx.flow_order.len {
+        let blk = ctx.ir_blocks[ctx.flow_order[q]];
+        if blk.target >= 0 { ctx.ir_blocks[blk.target].preds += 1; }
+        if blk.other >= 0 { ctx.ir_blocks[blk.other].preds += 1; }
+        if blk.header { if header >= 0 { return false; } header = ctx.flow_order[q]; }
     }
     if header < 0 { return false; }
+    let n = ctx.ir_vars.len - fv;
+    let nb = ctx.ir_blocks.len - fb;
     for z in 0..(nb * n) { ctx.flow_loc.push(LOC_DEFAULT); }
     // How many of the loop's blocks read or keep each variable: a word the
     // rounds read (two blocks or more), not the count of turns (one).
-    var uses: i64[>..<] = [];
-    for k in 0..n { uses.push(0); }
-    for q in fo..ctx.flow_order.len {
-        let b = ctx.flow_order[q];
-        if ctx.ir_blocks[b].depth == 0 { continue; }
-        for k in 0..n { if block_touches(b, k) { uses[k] += 1; } }
+    for v in fv..ctx.ir_vars.len {
+        var reads = 0;
+        for q in fo..ctx.flow_order.len {
+            let b = ctx.flow_order[q];
+            if ctx.ir_blocks[b].depth != 0 && block_touches(b, v - fv) { reads++; }
+        }
+        ctx.ir_vars[v].reads = if reads < 2 { 0 } else { reads };
     }
-    for k in 0..n { if uses[k] < 2 { uses[k] = 0; } }
     // The free registers.
     var used = 0;
-    for k in 0..n { let r = ctx.ir_vars[fv + k].register; if r >= 0 { used |= 1 << r; } }
+    for v in fv..ctx.ir_vars.len { let r = ctx.ir_vars[v].register; if r >= 0 { used |= 1 << r; } }
     var changed = false;
     for r in [RBP, RBX, R12, R13, R14, R15, R11, R10, R9, R8, RDI, RSI, RDX, RCX, RAX] {
         if used & (1 << r) != 0 || (r == RCX && now.asm_cl) { continue; }
         // The slot variable of a local the loop reads most.
-        var best = -1;
-        for k in 0..n {
-            let x = ctx.ir_vars[fv + k];
-            if x.register >= 0 || x.slot < 0 || x.parameter >= 0 || uses[k] == 0 { continue; }
-            if best < 0 || uses[k] > uses[best] { best = k; }
+        var best = 0 as VarEnd;
+        for v in fv..ctx.ir_vars.len {
+            let x = ctx.ir_vars[v];
+            if x.register >= 0 || x.slot < 0 || x.parameter >= 0 || x.reads == 0 { continue; }
+            if best == 0 || x.reads > ctx.ir_vars[best - 1].reads { best = (v + 1) as VarEnd; }
         }
-        if best < 0 { break; }
-        ctx.ir_vars[fv + best].register = r;
+        if best == 0 { break; }
+        ctx.ir_vars[best - 1].register = r;
         used |= 1 << r;
         changed = true;
     }
     // Each other slot variable of a local the loop reads: a partner's
     // register over the run of blocks from its first reader to its last.
     var partnered = 0 as u64;
-    for k in 0..n {
-        let x = ctx.ir_vars[fv + k];
-        if x.register >= 0 || x.slot < 0 || x.parameter >= 0 || uses[k] == 0 { continue; }
+    for v in fv..ctx.ir_vars.len {
+        let x = ctx.ir_vars[v];
+        if x.register >= 0 || x.slot < 0 || x.parameter >= 0 || x.reads == 0 { continue; }
+        let k = v - fv;
         // The run, in the layout's order: from the first block of the loop
-        // that reads or keeps it to the last.
-        var w0 = -1; var w1 = -1;
+        // that reads or keeps it, w0, to the last, before w_end.
+        var w0 = 0; var w_end = 0 as OrderEnd;
         for q in fo..ctx.flow_order.len {
             let b = ctx.flow_order[q];
             if ctx.ir_blocks[b].depth == 0 { continue; }
-            if block_touches(b, k) { if w0 < 0 { w0 = q; } w1 = q; }
+            if block_touches(b, k) { if w_end == 0 { w0 = q; } w_end = (q + 1) as OrderEnd; }
         }
-        if w0 < 0 || ctx.flow_order[w0] as i64 == header { continue; }
+        // The entry, before the loop, is none of the run.
+        if w_end == 0 || w0 <= fo { continue; }
         // A straight run: each block of it one other block alone reaches,
-        // that block going on to it alone, and none outside the loop.
+        // that block going on to it alone, and none outside the loop; so
+        // not the loop's header, which its latch reaches too.
         var straight = true;
-        for q in w0..(w1 + 1) {
+        for q in w0..w_end {
             let b = ctx.flow_order[q];
-            let prev = ctx.flow_order[q - 1];
-            let pb = ctx.ir_blocks[prev];
-            if ctx.ir_blocks[b].depth == 0 || ctx.flow_preds[b - fb] != 1 || pb.target != b || pb.other >= 0 { straight = false; }
+            let pb = ctx.ir_blocks[ctx.flow_order[q - 1]];
+            if b == header || ctx.ir_blocks[b].depth == 0 || ctx.ir_blocks[b].preds != 1 || pb.target != b || pb.other >= 0 { straight = false; }
         }
         if !straight { continue; }
         // The partner: a variable in a register, live into every block of the
         // run, which no block of it reads, not partnered yet.
-        var partner = -1;
-        for j in 0..n {
-            let y = ctx.ir_vars[fv + j];
-            if j == k || y.register < 0 || y.parameter >= 0 || (j < 64 && (partnered >> j) & 1 != 0) { continue; }
+        var partner = 0 as VarEnd;
+        for u in fv..ctx.ir_vars.len {
+            let y = ctx.ir_vars[u];
+            let j = u - fv;
+            if u == v || y.register < 0 || y.parameter >= 0 || (j < 64 && (partnered >> j) & 1 != 0) { continue; }
             var ok = true;
-            for q in w0..(w1 + 1) {
+            for q in w0..w_end {
                 let b = ctx.flow_order[q];
-                if !live_into(b, fv + j) || block_touches(b, j) { ok = false; }
+                if !live_into(b, u) || block_touches(b, j) { ok = false; }
             }
-            if ok { partner = j; break; }
+            if ok { partner = (u + 1) as VarEnd; break; }
         }
-        if partner < 0 { continue; }
-        let pr = ctx.ir_vars[fv + partner].register;
-        if ctx.ir_vars[fv + partner].slot < 0 { ctx.ir_vars[fv + partner].slot = now.flow_slots; now.flow_slots++; }
-        if partner < 64 { partnered |= (1 as u64) << partner; }
-        for q in w0..(w1 + 1) {
+        if partner == 0 { continue; }
+        let p = partner - 1;
+        let j = p - fv;
+        let pr = ctx.ir_vars[p].register;
+        if ctx.ir_vars[p].slot < 0 { ctx.ir_vars[p].slot = now.flow_slots; now.flow_slots++; }
+        if j < 64 { partnered |= (1 as u64) << j; }
+        for q in w0..w_end {
             let row = ((ctx.flow_order[q] as i64) - fb) * n;
             ctx.flow_loc[row + k] = pr;
-            ctx.flow_loc[row + partner] = -1;
+            ctx.flow_loc[row + j] = -1;
         }
         changed = true;
     }
@@ -2567,29 +2580,33 @@ fn flow_residency() -> bool {
     for q in fo..ctx.flow_order.len {
         let b = ctx.flow_order[q];
         let blk = ctx.ir_blocks[b];
-        if blk.depth > 0 || ctx.flow_preds[b - fb] != 1 { continue; }
-        var pred = -1;
-        for q2 in fo..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q2]]; if c.target == b || c.other == b { pred = ctx.flow_order[q2] as i64; } }
-        if pred < 0 || ctx.ir_blocks[pred].other < 0 { continue; }
+        if blk.depth > 0 || blk.preds != 1 { continue; }
+        // Its one predecessor, which must branch: its place in the layout,
+        // one past it.
+        var pred = 0 as OrderEnd;
+        for q2 in fo..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q2]]; if c.target == b || c.other == b { pred = (q2 + 1) as OrderEnd; } }
+        if pred == 0 || ctx.ir_blocks[ctx.flow_order[pred - 1]].other < 0 { continue; }
         var held = 0;
-        for j in 0..n { if live_into(b, fv + j) && loc_in(b, j) >= 0 { held |= 1 << loc_in(b, j); } }
+        for v in fv..ctx.ir_vars.len { let at = loc_in(b, v - fv); if live_into(b, v) && at >= 0 { held |= 1 << at; } }
         if held & all != all { continue; }
         // The variable whose first reader comes last.
-        var victim = -1; var latest = -1;
-        for j in 0..n {
-            if !live_into(b, fv + j) || loc_in(b, j) < 0 { continue; }
+        var victim = 0 as VarEnd; var latest = -1;
+        for v in fv..ctx.ir_vars.len {
+            let k = v - fv;
+            if !live_into(b, v) || loc_in(b, k) < 0 { continue; }
             var first = blk.last + 1;
             var i = blk.first;
             while i <= blk.last {
                 let x = ctx.ir_values[i];
-                for o in [x.a, x.b, x.c] { if o.past > 0 && ctx.ir_values[the_value(o)].op == IR_GET && ctx.ir_values[the_value(o)].index == j && i < first { first = i; } }
+                for o in [x.a, x.b, x.c] { if o.past > 0 && ctx.ir_values[the_value(o)].op == IR_GET && ctx.ir_values[the_value(o)].index == k && i < first { first = i; } }
                 i++;
             }
-            if first > latest { latest = first; victim = j; }
+            if first > latest { latest = first; victim = (v + 1) as VarEnd; }
         }
-        if victim < 0 { continue; }
-        if ctx.ir_vars[fv + victim].slot < 0 { ctx.ir_vars[fv + victim].slot = now.flow_slots; now.flow_slots++; }
-        ctx.flow_loc[(b - fb) * n + victim] = -1;
+        if victim == 0 { continue; }
+        let w = victim - 1;
+        if ctx.ir_vars[w].slot < 0 { ctx.ir_vars[w].slot = now.flow_slots; now.flow_slots++; }
+        ctx.flow_loc[((b as i64) - fb) * n + (w - fv)] = -1;
         changed = true;
     }
     if !changed { ctx.flow_loc.resize(0); }
@@ -2626,11 +2643,12 @@ fn ir_op_name(op: i64) -> const u8[:] {
 }
 fn flow_dump(stage: const u8[:]) {
     write_stderr(str("== ", stage, ": ", ctx.ir_vars.len - now.flow_vars, " variables, slots ", now.flow_slots, "\n"));
-    for v in now.flow_vars..ctx.ir_vars.len {
+    let fv = now.flow_vars; let fo = now.flow_order;
+    for v in fv..ctx.ir_vars.len {
         let x = ctx.ir_vars[v];
-        write_stderr(str("  v", v - now.flow_vars, ": bits ", x.bits, " param ", x.parameter, " reg ", x.register, " slot ", x.slot, "\n"));
+        write_stderr(str("  v", v - fv, ": bits ", x.bits, " param ", x.parameter, " reg ", x.register, " slot ", x.slot, "\n"));
     }
-    for k in now.flow_order..ctx.flow_order.len {
+    for k in fo..ctx.flow_order.len {
         let b = ctx.flow_order[k];
         let blk = ctx.ir_blocks[b];
         write_stderr(str(" block ", b - now.flow_blocks, " -> ", if blk.target >= 0 { blk.target - now.flow_blocks } else { -1 }, " / ", if blk.other >= 0 { blk.other - now.flow_blocks } else { -1 }, if blk.header { " header" } else { "" }, " depth ", blk.depth, "\n"));

@@ -642,7 +642,7 @@ fn sign_above(r: i64, bits: i64, through: i64) -> bool {
 // and read at i or later is in it, and no constant loaded for i.
 fn register_free(r: i64, i: i64) -> bool {
     if now.asm_scratch & (1 << r) != 0 { return false; }
-    if r == now.asm_hoist_register && i <= now.asm_hoist_until { return false; }
+    if r == now.asm_hoist_register && i < now.asm_hoist_until.past { return false; }
     if r == now.asm_pair_register && i <= now.asm_pair_value { return false; }
     var j = now.asm_first;
     while j < i {
@@ -655,7 +655,7 @@ fn register_free(r: i64, i: i64) -> bool {
 // Whether nothing reads register r after instruction i, so that i may
 // write it: a constant loaded for i alone, or values read last at i.
 fn register_dies(r: i64, i: i64) -> bool {
-    if r == now.asm_hoist_register && i < now.asm_hoist_until { return false; }
+    if r == now.asm_hoist_register && i + 1 < now.asm_hoist_until.past { return false; }
     if r == now.asm_pair_register && i < now.asm_pair_value { return false; }
     var j = now.asm_first;
     while j < i {
@@ -1426,7 +1426,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
     // product or a mask) is loaded first, with now.asm_hoist: the machine
     // ran fmix64 and splitmix 12% slower with it loaded where it is read
     // (GCC's loop, an i7-8700), and as fast loaded first, as GCC does.
-    now.asm_hoist_register = -1; now.asm_hoist_until = -1;
+    now.asm_hoist_register = -1; now.asm_hoist_until = MaybeValue {};
     if now.asm_hoist {
         i = first + parameters;
         while i < last && now.asm_hoist_register < 0 {
@@ -1439,7 +1439,7 @@ fn assemble_function(id: SpecId, first: i64, last: i64) -> bool {
                         let r = free_register(first + parameters);
                         load_constant(ctx.ir_values[c].constant, r);
                         ctx.ir_values[c].home = r;
-                        now.asm_hoist_register = r; now.asm_hoist_until = c;
+                        now.asm_hoist_register = r; now.asm_hoist_until = some_value(c);
                     }
                 }
             }
@@ -1956,13 +1956,13 @@ fn vacate_div(a: ValueId, b: ValueId, i: i64) {
     // is in the block's order: moved too (B2.5: tests/b5/inline's main, mix's
     // 64-bit constant in rdx, which the div of an inlined division zeroed
     // before the product read it).
-    let c = now.asm_hoist_until;
+    let until = now.asm_hoist_until.past;
     let h = now.asm_hoist_register;
-    if (h == RAX || h == RDX) && c >= now.asm_first && ctx.ir_values[c].home == h && (c > i || ctx.ir_values[c].last_use > i) {
+    if (h == RAX || h == RDX) && until > 0 && until - 1 >= now.asm_first && ctx.ir_values[until - 1].home == h && (until - 1 > i || ctx.ir_values[until - 1].last_use > i) {
         let d = free_register(i);
         x86("mov", str(x86_register(d, 64), ", ", x86_register(h, 64)));
         copied(d, h, 64);
-        ctx.ir_values[c].home = d;
+        ctx.ir_values[until - 1].home = d;
         now.asm_hoist_register = d;
     }
 }
@@ -2612,7 +2612,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             if x.parameter >= 0 && x.parameter < 6 && x.register < 0 && x.slot >= 0 && moved & (1 << argument_register(x.parameter)) == 0 { ctx.slot_held[argument_register(x.parameter)] = v; }
         }
     }
-    now.asm_hoist_register = -1; now.asm_hoist_until = -1;
+    now.asm_hoist_register = -1; now.asm_hoist_until = MaybeValue {};
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
     var i = first;
     while i <= last {
@@ -2782,7 +2782,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
                         let r = free_register(leaves);
                         load_constant(ctx.ir_values[c].constant, r);
                         ctx.ir_values[c].home = r;
-                        now.asm_hoist_register = r; now.asm_hoist_until = c;
+                        now.asm_hoist_register = r; now.asm_hoist_until = some_value(c);
                     }
                 }
             }
@@ -3041,18 +3041,23 @@ fn entry_moves() {
 // branch, leaves (loc_out): a store, where a register's variable goes to
 // its slot (the loop's exit); a load, the other way.
 fn loc_fixups(b: i64) {
-    if ctx.flow_loc.len == 0 || ctx.flow_preds[b - now.flow_blocks] != 1 { return; }
-    var pred = -1;
-    for q in now.flow_order..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q]]; if c.target == b || c.other == b { pred = ctx.flow_order[q] as i64; } }
-    if pred < 0 || ctx.ir_blocks[pred].other < 0 { return; }
-    let n = ctx.ir_vars.len - now.flow_vars;
-    for k in 0..n {
-        if !live_into(b, now.flow_vars + k) { continue; }
-        let from = loc_out(pred, k); let to = loc_in(b, k);
-        let x = ctx.ir_vars[now.flow_vars + k];
+    if ctx.flow_loc.len == 0 || ctx.ir_blocks[b].preds != 1 { return; }
+    // Its one predecessor, which must branch: its place in the layout, one
+    // past it (0 for none).
+    let fo = now.flow_order; let fv = now.flow_vars;
+    var pred = 0 as OrderEnd;
+    for q in fo..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q]]; if c.target == b || c.other == b { pred = (q + 1) as OrderEnd; } }
+    if pred == 0 { return; }
+    let p = ctx.flow_order[pred - 1];
+    if ctx.ir_blocks[p].other < 0 { return; }
+    for v in fv..ctx.ir_vars.len {
+        if !live_into(b, v) { continue; }
+        let k = v - fv;
+        let from = loc_out(p, k); let to = loc_in(b, k);
+        let x = ctx.ir_vars[v];
         let width = if x.bits == 64 { 64 } else { 32 };
         if from >= 0 && to < 0 && x.slot >= 0 { x86("mov", str(variable_address(k), ", ", x86_register(from, width))); }
-        else if from < 0 && to >= 0 { load_variable(to, now.flow_vars + k); }
+        else if from < 0 && to >= 0 { load_variable(to, v); }
         else if from >= 0 && to >= 0 && from != to { x86("mov", str(x86_register(to, 64), ", ", x86_register(from, 64))); copied(to, from, 64); }
     }
 }
@@ -3235,7 +3240,8 @@ fn flow_loops_why() -> const u8[:] {
     if now.flow_slots > 0 && now.loop_slot_insns * 16 > now.loop_insns { return "eligibility: a loop with stack slots"; }
     var recurrence = false;
     var tests = 0;
-    for k in now.flow_order..ctx.flow_order.len {
+    let fo = now.flow_order;
+    for k in fo..ctx.flow_order.len {
         let b = ctx.flow_order[k];
         let blk = ctx.ir_blocks[b];
         if blk.header && !blk.counted { return "eligibility: a loop not over an integer range"; }
@@ -3266,7 +3272,7 @@ fn flow_loops_why() -> const u8[:] {
     // 102) and loops of 2^16 constant trips or more (fnv's main, 8
     // instructions, 2^26 trips) timed even or faster.
     var loops = 0; var long_runs = true;
-    for k in now.flow_order..ctx.flow_order.len {
+    for k in fo..ctx.flow_order.len {
         let blk = ctx.ir_blocks[ctx.flow_order[k]];
         if blk.header { loops++; if blk.trips < 65536 { long_runs = false; } }
     }
@@ -3304,7 +3310,8 @@ recursive fn reads_carried(v: ValueId, depth: i64) -> bool {
     if depth > 24 { return true; }
     if x.op == IR_GET {
         // A variable no block of a loop keeps is the loop's constant.
-        for k in now.flow_order..ctx.flow_order.len {
+        let fo = now.flow_order;
+        for k in fo..ctx.flow_order.len {
             let blk = ctx.ir_blocks[ctx.flow_order[k]];
             if blk.depth == 0 { continue; }
             var i = blk.sfirst;

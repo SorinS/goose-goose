@@ -77,7 +77,6 @@ root struct Compiler {
     // (flow.goose's loc_in; empty where every variable keeps its own), and
     // the blocks' counts of predecessors.
     flow_loc: i64[>..<] = [],
-    flow_preds: i64[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -182,7 +181,7 @@ struct Progress {
     asm_extend_once: bool = false,
     asm_hoist: bool = false,
     asm_hoist_register: i64 = -1,
-    asm_hoist_until: i64 = -1,
+    asm_hoist_until: MaybeValue = MaybeValue {},
     asm_failed: bool = false,
     flow_blocks: BlockEnd = 0 as BlockEnd,
     flow_vars: VarEnd = 0 as VarEnd,

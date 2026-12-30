@@ -45,7 +45,7 @@ fn run_commands() {
             else if arguments[k] == "--lines" { now.asm_lines = true; }
             else if arguments[k].len > 4 && arguments[k][..4] == "--x=" {
                 var n = 0;
-                for c in arguments[k][4..] { if c >= '0' && c <= '9' { n = n * 10 + ((c - '0') as i64); } else { ok = false; } }
+                for c in arguments[k][4..] { if c >= '0' && c <= '9' { n = n * 10 + (c - '0'); } else { ok = false; } }
                 now.asm_x = n;
             }
             else if arguments[k].len > 14 && arguments[k][..14] == "--line-prefix=" {
