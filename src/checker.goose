@@ -2099,6 +2099,10 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
             // 6.5, 9.5); it holds what the elements may refer into.
             if ctx.types[binding_type].kind != T_REFERENCE { ctx.symbols[s].readonly = true; }
             ctx.symbols[s].held = held_of(value_of(over));
+            // A copy of an element that is a view points where the elements
+            // do, as one read by an index does (spec 9.2).
+            let elem = ctx.types[the_type(element_type(decay(value_of(over)).ty))].kind;
+            if x.flags & 1 == 0 && ctx.types[binding_type].kind != T_REFERENCE && (elem == T_SLICE || elem == T_REFERENCE) { ctx.symbols[s].root = ctx.symbols[s].held; ctx.symbols[s].inexact = true; }
         }
         let view_mark = now.live_count;
         if ctx.nodes[over].tag != N_RANGE && element_type(decay(value_of(over)).ty).past > 0 {
@@ -2242,6 +2246,8 @@ fn is_results_name(n: NodeId) -> bool {
 // root where they are views, else what the array holds.
 fn held_of(v: Value) -> MaybeSymbol {
     let element = element_type(decay(v).ty);
+    // An array's own elements hold what it holds: none of them views it.
+    if ctx.types[decay(v).ty].kind == T_ARRAY { return v.held; }
     if element.past > 0 && (ctx.types[the_type(element)].kind == T_SLICE || ctx.types[the_type(element)].kind == T_REFERENCE) { return innermost(v.held, v.root); }
     return v.held;
 }
