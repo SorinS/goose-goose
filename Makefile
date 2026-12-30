@@ -10,8 +10,11 @@
 # (tests/goosetests.go). `make cryptotests` runs every file of goose-crypto
 # (GOOSE_CRYPTO, its checkout) through stage 1, layer by layer, against
 # tests/cryptotests.baseline (tests/cryptotests.go). `make frontend` runs
-# the front end's tests, tests/f1 to tests/f4, through goose run and stage 1's C
+# the front end's tests, tests/f1 to tests/f5, through goose run and stage 1's C
 # (GOOSE_HOME at tests/f3/home, whose pkg/ holds a git source's checkout).
+# The tests' tools link the native parts stage 1 writes (-o p.c --native
+# FILE: the packages' sidecars' c_sources, compiled with their c_include,
+# c_defines and c_flags_cc, and their c_libs), as goose links them.
 # `make bench` times each function in assembly against its C version, and
 # fails if one is slower beyond the noise; it also times the whole programs
 # both ways (tests/bench.go; BENCH_FLAGS, e.g. -cpu 3 or -report-only).

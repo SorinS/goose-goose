@@ -57,7 +57,7 @@ whether it is right, and the same speed gate decides whether it ships.
 | Repository | What it is | State |
 |---|---|---|
 | goose (upstream) | Goose's compiler: Goose to C, `goose check`, `goose run` (in-process), `goose build` | v2026.7; `-g` debug info and `goose run -g` backtraces merged |
-| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; B3 next |
+| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; the front end (F1 to F5) reads goose-crypto, its C at the extern boundary goose's (F5) and its BigInt goose's frame object; B3 next |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
 | goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM code reader; the byte decoder; the byte check; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
@@ -563,7 +563,13 @@ optimize it as today, so the program can't get slower.
 Goose has no intrinsics, vector types or inline assembly: it reaches a CPU
 instruction the way it reaches any C function, through `extern fn`.
 goose-crypto does so today, through the externs of its `cpu_detail`
-namespace, implemented in `bignum/src/cpu.c`:
+namespace, implemented in `bignum/src/cpu.h`, a header of static functions
+its sidecar puts in every program's C (and `bignum/src/cpu.c`, the same
+compiled apart for `goose run`'s library). Since F5 goose-goose's C meets
+it as goose's does: goose's names of the types the externs reach (`gs_u64`,
+`sl_u8`, `r_u64`, ...), the header included where goose includes it, the
+prototypes and arguments as goose writes them, and the sidecar's
+`c_sources` and libraries linked (`--native`):
 - AES one round at a time (`aes_enc` = `gslc_aes_enc`, `aes_enc_last`,
   `aes_dec`, `aes_dec_last`, `aes_imc`), and the carry-less multiply
   `clmul`;
@@ -576,8 +582,9 @@ namespace, implemented in `bignum/src/cpu.c`:
 The plan keeps that interface and changes what goose-goose does with the
 calls.
 
-- **goose builds don't change:** each extern stays a call into `cpu.c`, so
-  everything still builds without goose-goose.
+- **goose builds don't change:** each extern stays a call of `cpu.h`'s
+  static function, inlined by the C compiler, in goose's C and in
+  goose-goose's alike, so everything still builds without goose-goose.
 - **goose-goose compiles the known externs to instructions.** It recognizes
   goose-crypto's C names, so the library doesn't change:
   - `aes_enc` becomes `aesenc` on x86-64 and the matching AESE/AESMC
@@ -614,7 +621,10 @@ calls.
 - **Fallback:** proved assembly kernels (agent-written kernels, under
   Optimization) behind the same externs, for code the compiler can't match
   yet. The Goose source doesn't change either way.
-- **First step,** after B2.4 and once the front end reads goose-crypto:
+- **First step,** after B2.4 and now that the front end reads
+  goose-crypto's bignum (F5: its BigInt, a struct with a resizable tail,
+  compiles as goose's frame object, and its cpu.h is included as goose
+  includes it):
   AES-128 encryption, ten `aes_enc` rounds, compiled to inline
   instructions, timed against goose's call per round, and proved against
   FIPS-197.

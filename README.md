@@ -19,7 +19,7 @@ test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
 make difftest           # tests/b1 to tests/b5 and tests/bench through goose run, goose-goose's C, and its C with assembly
-make frontend           # tests/f1 to tests/f4, the front end's tests, through goose run and goose-goose's C
+make frontend           # tests/f1 to tests/f5, the front end's tests, through goose run and goose-goose's C
 make goosetests         # goose's own test suite through stage 1 (with --all), against tests/goosetests.baseline
 make cryptotests        # goose-crypto (GOOSE_CRYPTO) through stage 1, layer by layer, against tests/cryptotests.baseline
 make bench              # each function in assembly timed against its C version: the speed gate
@@ -46,8 +46,12 @@ build with `--lines` (`GG_LINES`), the sources named relative to the tree,
 so that the line tables point at the Goose source. The compiler itself:
 
 ```bash
-build/stage1 [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose
+build/stage1 [--tokens | --parse | --check | -o output.c [--native file] [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose
 ```
+
+With `--native file`, stage 1 also writes the native parts the program
+needs, for whatever compiles and links its C (the front end's F5 section
+says what, and how the tests' tools build them).
 
 With `-s asmdir` (a directory that exists), each function the x86-64
 backend takes (src/lower.goose lowers it, src/optimize.goose simplifies
@@ -1378,8 +1382,8 @@ whole, as goose checks it; the standard library's and the declared
 packages' functions are checked where the program uses them. Checked
 whole, every module of the standard library passes now, goose v2026.6's
 and 55c1b442's, but json (optional and relative references; enums in
-55c1b442's) and regex (enums); goose-crypto's package stops at BigInt's
-resizable field, so the libraries stay checked where used.
+55c1b442's) and regex (enums); the libraries stay checked where used, as
+decided with F5.
 
 The lexer's number scanning and the parser's statement and declaration
 dispatch, with the forms goose_in_goose did not parse (several assignment
@@ -1556,13 +1560,103 @@ compiles in 0.4 s, where checking it took 12 and writing its 157 MB of C
 45 more, and its C is 1.7 MB; slhdsa_vectors, of 67,692
 specializations, compiles in 2.6 s.
 
+Since F5 (tests/f5) the front end also compiles:
+
+- **goose's C at the extern boundary** (goose's docs/packages.md, spec
+  7.10), so that C written for goose's C works with goose-goose's:
+  - each package's sidecar (`<name>.build` beside its entry, the
+    program's beside its root file) is read as goose reads it, its keys,
+    their `_windows`, `_linux` and `_macos` suffixes and goose's errors;
+  - the C names the types an extern fn's signature reaches as goose's C
+    does: `gs_i16` to `gs_f64` and `GS_ALIGN1`, `GS_PURE`, `gs_rhdr`,
+    `gs_rref` and `gs_pref` (goose.h's guard set), slices `sl_u8`,
+    `sl_u32`, ..., references `r_u64`, ..., and the structs and arrays
+    themselves, which goose-goose's own C then names so too
+    (`cpkg_Pair_g4` with `lo_g` and `hi_g`, `a4_u32` with `e`, `l8_u8`),
+    so that a header and the program read one C type; also those of an
+    extern no call reaches, where they are plain;
+  - the packages' `c_headers` are included where goose includes them,
+    after the types and before the extern prototypes, the program's
+    sidecar's first, a platform's own under its test (`#if
+    defined(_WIN32)`, ...); each is written relative to the C file where
+    goose-goose can tell (both paths relative, or the header under the C
+    file's directory: goose resolves symbolic links, as macOS's /tmp, and
+    goose-goose cannot), else as it was resolved;
+  - the prototypes are goose's (const dropped, `GS_PURE`), and each
+    argument is passed as goose passes it: a reference as goose's pointer
+    type, a slice as goose's slice struct, a scalar, a struct or an array
+    as it is. The runtime's own externs (std, os, math) keep
+    goose-goose's C;
+  - `-o out.c --native FILE` writes the native parts the program needs,
+    as goose's NativePackagesUsed finds them: its own sidecar's
+    `c_sources`, `c_include`, `c_defines`, `c_flags_cc`, `c_flags_msvc`
+    and `c_libs`, and those of each package an extern it calls is
+    declared in, a `package NAME ROOT` line before each package's, one
+    key and entry a line, the platform suffixes kept. difftest,
+    goosetests and cryptotests compile each source as goose does (its
+    includes, defines and gcc/clang flags, `-fPIC` off Windows, this
+    platform's suffixed lists) and link the objects and libraries.
+
+  goose-crypto's 22 unit tests that compiled and did not link (their
+  calls of cpu.h's `gslc_*`) now link and run as with goose. Not
+  supported yet: a resizable array's reference (`T[>..]&`) crossing to C,
+  which C grows on goose's runtime's data stacks (goose.h); a
+  `cmake_target`; an extern block's library (`dylibs`).
+- **Structs with a resizable tail** (spec 3.4: an ordinary struct owns
+  at most one resizable, on its tail), goose-crypto's `BigInt { neg:
+  bool, mag: u32[>..] }`, represented as goose's C represents them (spec
+  C.2): a frame object, the fixed fields and then the tail's header
+  `{ base, len }` (or the tail's own frame object), packed, held where a
+  fixed value is, the tail's elements alone on a data stack, a reference
+  to it fat as an array's. It is built in place, bound by reference
+  unless copied, moved by return, passed by value with its stack, built
+  where its caller wants it as a result (one of several among them),
+  assigned whole (its tail too, through a reference or in a local),
+  grown through a reference to it or to its tail; a copy copies the fixed
+  fields and appends the tail's elements, so that it shares nothing with
+  the source. A resizable field elsewhere is refused in goose's words; a
+  variable-size field is not supported yet, nor comparing two such
+  structs, which goose's C refuses too. The assembly backend refuses
+  these types, so every function that uses one (their size class is not
+  fixed). goose's rejection tests of this shape are refused as goose
+  refuses them: what a whole assignment of a tail may not use, by type
+  (spec 4.4); shrinks and stores through a merged reference reaching
+  every variable holding such a struct; holders read out of a struct
+  whose tail is a grow-shrink array (spec 5.2); a part of an own local
+  returned (`return copy(f.marks)`); a format taking one by value; an
+  index type naming an ordinary struct's field.
+- **A resizable array passed by value** grows on the stack it was built
+  on, which the callee is given with it, as goose passes it: the callee
+  grew it on a stack of its own, where its elements were not (reading
+  them back read zeros, and a pop could fail with "cannot commit data
+  stack"; tests/f5/by_value).
+- **What goose-crypto's bignum met past BigInt**: `.=` in generic code on
+  a location that is not a reference assigns as `=` does (std's
+  `copy_from`; not in a block written elsewhere); a value with no view in
+  it, read from a grow-shrink array, stored in a container; a shrinking
+  call as a condition (under `!`, the left operand of an operator, either
+  side of && and ||) or as a push statement's argument; a recursive call
+  given provenance from outside the recursion making a specialization of
+  its own (bignum's `format_rec`); a `let` slice of integers whose slot
+  its function never refers to settled for the shrink rule (bignum's
+  `parse_rec`); a tail assigned from a value reading the struct's flat
+  fields (`s.hash = f(s.salt)`); initializers out of declaration order
+  where the later ones are literals free of effects (tls's `new_conn`); a
+  name a qualified declaration's namespace lacks resolved in its file's
+  (`fn bignum_detail::f` and bignum's `EcPoint`), as goose resolves it.
+
+An extern of thousands of specializations (one for each provenance it is
+given) is decided once: slhdsa_vectors writes its C in 4 s, as before.
+
 The front end keeps the bounds checks goose proves at what they were:
 `goose check --claims src/main.goose` keeps 448 of the whole compiler's
 3,549 index checks with B2.4's backend, as many as before F2 (of 3,157),
 and 446 of 3,723 with B2.5's, with F3's front end 446 of 4,124 (444 of
 4,316 with B2.6's backend), and with F4's front end on B2.6's backend 444
-of 4,879; in the checker, types, generics and render files none, in the
-parser F1's two.
+of 4,879, and with F5's 444 of 5,076 (its new code takes ids through
+the_token, the_edge, the_spec and the_field, whose index types need no
+check, and guards the sidecar's scanner's reads); in the checker, types,
+generics and render files none, in the parser F1's two.
 
 ## goose's test suite
 
@@ -1579,9 +1673,19 @@ rejected, writes build/goosetests/results.tsv, and fails if anything in
 tests/goosetests.baseline is lost; `-update` rewrites it.
 
 At goose 7c8d016b, which tests/goosetests.baseline records since F4,
-goose-goose accepts 126 of the 1,073 programs that run, matches goose's
-output on 119 (44 of them also with assembly, 70 functions) and accepts
-58 of the 2,773 rejection tests. At goose 55c1b442 (v2026.7-109) it
+goose-goose accepts 136 of the 1,073 programs that run, matches goose's
+output on 129 (45 of them also with assembly, 71 functions) and accepts
+58 of the 2,773 rejection tests with F5's front end. F5 adds
+codegen/global_tail_alias, storage/resizable_assign_holder_tail_empties
+and optimizer/struct_ref_lengths (structs with a resizable tail),
+codegen/large_struct_args (also through assembly, one function) and
+codegen/stack_alias_params (by-value parameters on their own stacks),
+lifetimes/growshrink_elems_stores, lifetimes/shrink_local_dot_only,
+codegen/discarded_resizable_bounds, optimizer/basecase_argument_lifetime
+and optimizer/bce_shrinking_condition; and accepts no rejection test
+more, 19 of which the frame objects and the walls behind them first let
+through. With F4's front end it accepted 126, matched 119 (44 also with
+assembly, 70 functions) and accepted 58. At goose 55c1b442 (v2026.7-109) it
 accepts 123 of the 1,035 programs, matches 116 (42 also with assembly,
 67 functions) and accepts 58 of the 2,663 rejection tests with F4's front
 end; with F3's it accepted 107, matched 101 (36 also with assembly, 58
@@ -1603,9 +1707,10 @@ assembly path prints the C path's panic, which differs from goose's
 wording). The commonest reasons it rejects a
 program (at 7c8d016b) are an import of goose's standard library (239:
 goosetests gives stage 1 no GOOSE_STDLIB), relative and optional
-references (110), struct fields that are not fixed-size (56), enums (51),
-root structs other than a global's literal (25), long-distance returns
-(19), match (17), arrays of variable-size elements (17) and goose's
+references (110), enums (52), struct fields of variable size (34; 56
+before F5 took those with a resizable tail),
+root structs other than a global's literal (28), long-distance returns
+(21), match (17), arrays of variable-size elements (18) and goose's
 builtins it lacks (threads, queues, pools); no program is refused for
 block arguments, and none with a language error of the kinds F3 and F4
 removed. Since B2.4 make goosetests builds with
@@ -1637,13 +1742,13 @@ them) a run against goose run's output and exit status.
 
 At goose-crypto 03ddabd (v1.0.0), with goose v2026.6's standard library:
 
-| layer | before F1 | F1 | F2 | F3 | F4 |
-|---|---|---|---|---|---|
-| files goose accepts | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 |
-| parse | 2 | 177 | 177 | 177 | 177 |
-| check | 0 | 14 | 28 | 37 | 58 |
-| C compiles | 0 of 156 programs | 0 of 156 | 12 of 156 | 19 of 156 | 42 of 156 |
-| unit tests run as with goose | 0 of 84 | 0 of 84 | 3 of 84 | 4 of 84 | 4 of 84 |
+| layer | before F1 | F1 | F2 | F3 | F4 | F5 |
+|---|---|---|---|---|---|---|
+| files goose accepts | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 |
+| parse | 2 | 177 | 177 | 177 | 177 | 177 |
+| check | 0 | 14 | 28 | 37 | 58 | 90 |
+| C compiles | 0 of 156 programs | 0 of 156 | 12 of 156 | 19 of 156 | 42 of 156 | 74 of 156 |
+| unit tests run as with goose | 0 of 84 | 0 of 84 | 3 of 84 | 4 of 84 | 4 of 84 | 44 of 84 |
 
 (goose rejects 54 library modules below the package root checked alone, as
 their imports of sibling modules find nothing; goose-goose rejects them too.)
@@ -1666,11 +1771,32 @@ slhdsa_vectors, which a shrink stopped, and hash_vectors, kdf_vectors and
 hash_edge, whose C is 1.7 MB where it was up to 157 MB
 (share_specializations), within the minute; the unit tests among them
 link not, cpu.c again.
+F5 (the F5 column, on the Linux box with clang 17 and GCC 14.1 alike, a
+minute for each step) links those unit tests: goose-goose's C includes
+cpu.h as goose's does, written against goose's types, and links cpu.c and
+roots.c from the package's sidecar; every unit test whose C compiles now
+runs as with goose. And bignum's BigInt, a struct with a resizable tail,
+compiles as goose's frame object, with the walls behind it (format_rec's
+and parse_rec's scratch slices, std's copy_from, password_hash's whole
+tail, tls's initializer order, ec.goose's namespaces): bignum's BigInt,
+DSA, FFDH, ML-DSA, Ed25519 and Ed448 vectors, its X25519 and X448 field,
+Montgomery and constant-time tests, three of tls's (openssl_interop,
+record_api, rfc8448), ssh's sftp and x509's constraints_api run as with
+goose too, as do rsa_api and rsa_vectors (some 48,000 specializations)
+where a step may take more than the minute: on the box's four CPUs their
+check takes longer (on an Apple M1, given 15 minutes a step, the F5
+column reads 92, 76 and 46).
 Every file that stops at the check stops at a construct goose-goose does
-not support yet, by files: struct fields that are not fixed-size (113:
-bignum's `BigInt { neg: bool, mag: u32[>..] }`), arrays of variable-size
-elements (4: asn1.goose's), a call that shrinks within a larger
-expression (1) and a recursion that broadens provenance (1).
+not support yet, by files: a generic struct's literal without type
+arguments (61: bignum/ec.goose's `FCurve { p: z, ... }`, which ec_vectors,
+the curves and everything over them import; inferring them makes
+ec.goose's specializations by provenance grow past 110,000 and the
+checker's tables past their data stacks, so they wait for specializations
+shared while checking), arrays of variable-size elements (20: asn1.goose's
+and x509's sequences, which the asn1, x509 and tls tests reach), a shrink
+through a root the checker cannot tell (3: bignum, ssh and tls checked
+alone, at bignum's mag_add) and a call that shrinks within a larger
+expression (1, shamir_vectors).
 
 ## Plan
 
