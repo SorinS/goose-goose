@@ -10,7 +10,7 @@
 # (tests/goosetests.go). `make cryptotests` runs every file of goose-crypto
 # (GOOSE_CRYPTO, its checkout) through stage 1, layer by layer, against
 # tests/cryptotests.baseline (tests/cryptotests.go). `make frontend` runs
-# the front end's tests, tests/f1 and tests/f2, through goose run and stage 1's C.
+# the front end's tests, tests/f1 to tests/f3, through goose run and stage 1's C.
 # `make bench` times each function in assembly against its C version, and
 # fails if one is slower beyond the noise; it also times the whole programs
 # both ways (tests/bench.go; BENCH_FLAGS, e.g. -cpu 3 or -report-only).
@@ -120,7 +120,7 @@ difftest: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)" tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose tests/b3/*.goose tests/b4/*.goose tests/b5/*.goose
 
 frontend: $(BUILD)/stage1
-	GOOSE_STDLIB="$(GOOSE_STDLIB)" $(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" -asm none tests/f1/*.goose tests/f2/*.goose
+	GOOSE_STDLIB="$(GOOSE_STDLIB)" $(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" -asm none tests/f1/*.goose tests/f2/*.goose tests/f3/*.goose
 
 goosetests: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)"

@@ -70,6 +70,9 @@ fn c_global_stack(slot: i64) -> const u8[:] { return save_text(str("gg_get_stack
 fn c_field(owner: CValue, f: FieldId) -> CValue {
     let field = ctx.fielddefs[f];
     let code = save_text(str("(", owner.code, ").f", f));
+    // One of several results that is not fixed-size is where its field, a
+    // reference, points (tuple_type).
+    if is_tuple(owner.ty) && stacked(field.ty) { return CValue { code: save_text(str("(*", code, ".header)")), ty: field.ty, address: save_text(str(code, ".header")), stack: save_text(str(code, ".stack")) }; }
     let stack = if owner.slot >= 0 && stacked(field.ty) { c_global_stack(owner.slot + field.slot) } else { "" };
     return CValue { code: code, ty: field.ty, address: save_text(str("&(", code, ")")), stack: stack };
 }
@@ -169,7 +172,7 @@ recursive fn emit_type(ty: TypeId) {
         emit(str("#pragma pack(push, 1)\nstruct gg_type_", ty, " {\n"));
         f = t.first.past;
         if f == 0 { emit("unsigned char empty;\n"); }
-        while f > 0 { emit(str("  ", c_type(ctx.fielddefs[f - 1].ty), " f", f - 1, ";\n")); f = ctx.fielddefs[f - 1].next.past; }
+        while f > 0 { emit(str("  ", if is_tuple(ty) && stacked(ctx.fielddefs[f - 1].ty) { "gg_reference" } else { c_type(ctx.fielddefs[f - 1].ty) }, " f", f - 1, ";\n")); f = ctx.fielddefs[f - 1].next.past; }
         emit("};\n#pragma pack(pop)\n");
     } else if t.kind == T_ARRAY && t.flags == 0 {
         let element = the_type(t.element);
@@ -356,6 +359,12 @@ recursive fn c_into(n: NodeId, dest: CValue) {
         emit("  }\n"); return;
     }
     if x.tag == N_CALL && dest.ty != 0 && stacked(the_type(x.ty)) && stacked(dest.ty) { c_call(n, dest); c_length_range(dest); return; }
+    // Several results of which some are not fixed-size go where dest's
+    // references point.
+    if dest.ty != 0 && tuple_nonfixed(dest.ty) {
+        if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { c_into(the_node(x.a), dest); return; }
+        if x.tag == N_CALL && the_type(x.ty) == dest.ty { c_call(n, dest); return; }
+    }
     if x.tag == N_CONSTRUCT {
         var e = x.first.past;
         while e > 0 {
@@ -498,7 +507,12 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
     }
     var dest = destination;
     if size_class > 0 && dest.ty == 0 { dest = c_array_temp(result); }
-    let ret = if result != 0 && size_class == 0 { temporary(result) } else { "" };
+    // Several results of which some are not fixed-size: each of those is
+    // built where its reference points, the destination's, or a temporary
+    // array's of its own.
+    let results_at = tuple_nonfixed(result) && dest.ty == result;
+    let ret = if results_at { dest.code } else if result != 0 && size_class == 0 { temporary(result) } else { "" };
+    if tuple_nonfixed(result) && !results_at { c_point_results(c_stored(ret, result), MaybeNode {}); }
     emit("  "); if ret.len > 0 { emit(str(ret, " = ")); }
     if decl.flags & 2 != 0 { emit(ctx.tokens[the_token(if decl.foreign_name.past > 0 { decl.foreign_name } else { some_token(decl.token) })].text); }
     else { emit(function_symbol(id)); }
@@ -513,6 +527,13 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         let parent = symbol_function(spec.symbol);
         if parent.past > 0 { if comma { emit(", "); } emit(c_frame(parent)); comma = true; }
         if size_class > 0 { if comma { emit(", "); } emit(c_reference(dest)); comma = true; }
+        if tuple_nonfixed(result) {
+            var f = ctx.types[result].first.past;
+            while f > 0 {
+                if stacked(ctx.fielddefs[f - 1].ty) { if comma { emit(", "); } emit(str(ret, ".f", f - 1)); comma = true; }
+                f = ctx.fielddefs[f - 1].next.past;
+            }
+        }
         if comma { emit(", "); } emit(str("frame.base + ", now.c_slots));
     }
     emit(");\n");
@@ -562,9 +583,12 @@ recursive fn c_statement(n: NodeId) {
     let x = ctx.nodes[n];
     if x.tag == N_FUNCTION { return; }
     if x.tag == N_BIND {
+        // Built by the call of several results it is one of.
+        if x.flags & BIND_RECEIVED != 0 { return; }
         let symbol = the_symbol(ctx.nodes[the_node(first_child(n))].symbol);
         let dest = symbol_value(symbol);
         if stacked(dest.ty) && !is_returned(symbol) { c_open_array(dest); }
+        if tuple_nonfixed(dest.ty) { c_point_results(dest, x.c); }
         if x.b.past > 0 { c_into(the_node(first_child(the_node(x.b))), dest); }
         return;
     }
@@ -674,7 +698,40 @@ fn c_signature(id: SpecId) {
     let parent = symbol_function(spec.symbol).past;
     if parent > 0 { if comma { emit(", "); } emit(str("struct gg_frame_", parent - 1, " *parent")); comma = true; }
     if ctx.types[result].size_class > 0 { if comma { emit(", "); } emit("gg_reference result"); comma = true; }
+    // Each of several results that is not fixed-size: where the caller
+    // wants it built.
+    if tuple_nonfixed(result) {
+        var f = ctx.types[result].first.past;
+        while f > 0 {
+            if stacked(ctx.fielddefs[f - 1].ty) { if comma { emit(", "); } emit(str("gg_reference result", f - 1)); comma = true; }
+            f = ctx.fielddefs[f - 1].next.past;
+        }
+    }
     if comma { emit(", "); } emit("int64_t base)");
+}
+// Points each of several results' references that is not fixed-size at
+// where it is built: the storage of the name a binding gives it (receivers,
+// a list of names whose field is the result's), opened empty; else an array
+// of its own.
+fn c_point_results(results: CValue, receivers: MaybeNode) {
+    var f = ctx.types[results.ty].first.past;
+    while f > 0 {
+        let id = (f - 1) as FieldId;
+        if stacked(ctx.fielddefs[id].ty) {
+            var target = no_c_value();
+            if receivers.past > 0 {
+                var e = ctx.nodes[the_node(receivers)].first.past;
+                while e > 0 {
+                    let r = ctx.nodes[ctx.edges[e - 1].value];
+                    if r.field.past == f { target = symbol_value(the_symbol(r.symbol)); if !is_returned(the_symbol(r.symbol)) { c_open_array(target); } }
+                    e = ctx.edges[e - 1].next.past;
+                }
+            }
+            if target.ty == 0 { target = c_array_temp(ctx.fielddefs[id].ty); }
+            emit(str("  (", results.code, ").f", id, " = ", c_reference(target), ";\n"));
+        }
+        f = ctx.fielddefs[id].next.past;
+    }
 }
 fn c_frames() {
     emit("static struct {\n  unsigned char dummy;\n");
@@ -756,6 +813,15 @@ fn emit_function(id: SpecId) {
     if symbol_function(spec.symbol).past > 0 { emit("  frame.parent = parent;\n"); }
     if ctx.types[result].size_class > 0 { emit("  frame.result = result;\n"); }
     else if result != 0 { now.c_result = now.c_temporary; temporary(result); }
+    // Several results: each that is not fixed-size goes where the caller's
+    // reference points.
+    if tuple_nonfixed(result) {
+        var f = ctx.types[result].first.past;
+        while f > 0 {
+            if stacked(ctx.fielddefs[f - 1].ty) { emit(str("  ", temporary_name(now.c_result), ".f", f - 1, " = result", f - 1, ";\n")); }
+            f = ctx.fielddefs[f - 1].next.past;
+        }
+    }
     var e = ctx.nodes[spec.parameters].first.past;
     while e > 0 { let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol); emit(str("  ", c_symbol(symbol), " = p", symbol, ";\n")); e = ctx.edges[e - 1].next.past; }
     c_into(the_node(spec.body), c_result());

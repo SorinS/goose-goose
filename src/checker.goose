@@ -888,6 +888,10 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
         if defaulted && ctx.fielddefs[f - 1].flags & FIELD_EXPANDING != 0 { error_at(ctx.nodes[n].token, str("the default of field ", ctx.tokens[field.token].text, " leads to this construction, which takes it again")); }
         if defaulted { ctx.fielddefs[f - 1].flags |= FIELD_EXPANDING; }
         let v = check_expression(value, init_scope, some_type(field.ty)); require_fit(value, v, field.ty);
+        // A result that is not fixed-size is a fresh value or a local of
+        // the function's own, as one returned alone is (check_return).
+        let place = v.place.past;
+        if is_tuple(ty) && stacked(field.ty) && place > 0 && !(ctx.scopes[ctx.symbols[place - 1].scope].function == now.checking_function && ctx.types[symbol_type((place - 1) as SymbolId)].kind != T_REFERENCE) { error_at(ctx.nodes[value].token, "returning nonfixed storage by value requires an explicit copy"); }
         check_slot(v, field.ty, ctx.fielddefs[f - 1].flags & 2 != 0, ctx.nodes[value].token);
         if defaulted { ctx.fielddefs[f - 1].flags &= ~FIELD_EXPANDING; }
         let stored = received(v, field.ty);
@@ -1033,12 +1037,33 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     let init = the_node(first_child(the_node(ctx.nodes[n].b)));
     let raw = check_expression(init, scope, written);
     if ctx.types[raw.ty].kind == T_BOTTOM || raw.ty == 0 { error_at(ctx.nodes[init].token, "initializer has no value"); }
+    // A binding of a call's several results with one not fixed-size: the
+    // names that receive those are recorded as the binding's c, afresh
+    // each time it is checked (c_point_results).
+    if ctx.nodes[n].a.past == 0 && tuple_nonfixed(raw.ty) {
+        ctx.nodes[n].c = some_node(node(N_BLOCK, ctx.nodes[n].token));
+    }
+    // A result that is not fixed-size, of several a call gave (`let a, b =
+    // f();`), is built in the storage of the name it goes to: the call
+    // receives it there, and nothing is copied (spec 7.1).
+    let received = ctx.nodes[init].tag == N_MEMBER && ctx.nodes[init].a.past > 0 && is_results_name(the_node(ctx.nodes[init].a)) && stacked(decay(raw).ty) && ctx.nodes[n].a.past == 0;
     var v = decay(raw);
     var declared = v.ty;
     if written.past > 0 { declared = the_type(written); }
-    else if ctx.nodes[n].flags & 16 != 0 || ((v.place.past > 0 || ctx.types[raw.ty].kind == T_REFERENCE) && ctx.types[v.ty].size_class > 0) || (ctx.nodes[init].tag == N_UNARY && ctx.tokens[ctx.nodes[init].token].text == "&") { declared = reference_type(v.ty, v.readonly); }
+    else if !received && (ctx.nodes[n].flags & 16 != 0 || ((v.place.past > 0 || ctx.types[raw.ty].kind == T_REFERENCE) && ctx.types[v.ty].size_class > 0) || (ctx.nodes[init].tag == N_UNARY && ctx.tokens[ctx.nodes[init].token].text == "&")) { declared = reference_type(v.ty, v.readonly); }
     if ctx.types[declared].kind == T_REFERENCE { v = raw; }
-    if ctx.types[declared].size_class > 0 && (raw.place.past > 0 || ctx.types[raw.ty].kind == T_REFERENCE) { error_at(ctx.nodes[init].token, "nonfixed storage is not copied implicitly; use copy or bind by reference"); }
+    if !received && ctx.types[declared].size_class > 0 && (raw.place.past > 0 || ctx.types[raw.ty].kind == T_REFERENCE) { error_at(ctx.nodes[init].token, "nonfixed storage is not copied implicitly; use copy or bind by reference"); }
+    if received {
+        let results = the_node(ctx.nodes[init].a);
+        let bind = ctx.symbols[the_symbol(ctx.nodes[results].symbol)].decl;
+        if bind.past > 0 && ctx.nodes[the_node(bind)].c.past > 0 {
+            let receiver = node(N_NAME, ctx.nodes[name].token);
+            ctx.nodes[receiver].symbol = some_symbol(s); ctx.nodes[receiver].field = ctx.nodes[init].field;
+            child(the_node(ctx.nodes[the_node(bind)].c), receiver);
+            ctx.nodes[n].flags |= BIND_RECEIVED;
+        }
+        v.place = MaybeSymbol {};
+    }
     if ctx.types[declared].size_class == SIZE_ROOT && (scope != 0 || ctx.nodes[init].tag != N_CONSTRUCT) { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: a root struct other than a global made by a literal"); }
     require_fit(init, v, declared);
     if written.past > 0 { check_slot(v, declared, syntax_readonly(ctx.nodes[n].a, scope), ctx.nodes[init].token); }
@@ -1285,6 +1310,10 @@ recursive fn forwarded_results(value: NodeId, target: TypeId, scope: ScopeId) ->
 }
 // A name the checker gives a call's results, which no source can write.
 fn results_name(at: TokenId) -> TokenId { return synthetic_token(TK_NAME, own_text(str("#results", ctx.nodes.len)), at, 0); }
+fn is_results_name(n: NodeId) -> bool {
+    let text = ctx.tokens[ctx.nodes[n].token].text;
+    return ctx.nodes[n].tag == N_NAME && text.len > 8 && text[..8] == "#results";
+}
 // What the elements of an iterated array or slice may refer into: a slice's
 // root where they are views, else what the array holds.
 fn held_of(v: Value) -> MaybeSymbol {
@@ -1785,7 +1814,9 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
             var e = ctx.nodes[results].first.past;
             while e > 0 {
                 let t = resolve_type(ctx.edges[e - 1].value, ctx.symbols[symbol].scope);
-                if ctx.types[t].size_class != 0 { error_at(ctx.nodes[ctx.edges[e - 1].value].token, "not supported by goose-goose yet: several results, one of them not fixed-size (each such result is built where it goes)"); }
+                // An array on a data stack is built where the caller wants
+                // it (tuple_type); a varint is no value goose-goose makes.
+                if ctx.types[t].size_class != 0 && !stacked(t) { error_at(ctx.nodes[ctx.edges[e - 1].value].token, "not supported by goose-goose yet: several results, one of them a varint"); }
                 ctx.type_edges.push(TypeEdge { value: t });
                 let added = ctx.type_edges.len as TypeEdgeEnd;
                 if last > 0 { ctx.type_edges[last - 1].next.past = added; } else { types.past = added; } last = added;

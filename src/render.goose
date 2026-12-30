@@ -35,6 +35,14 @@ fn c_format_helpers() {
     for t, i in ctx.types {
         let id = i as TypeId;
         if t.kind == T_VOID || t.kind == T_BOTTOM { continue; }
+        // Several results, some not fixed-size, are never compared or
+        // printed: they are no value of the program's.
+        if tuple_nonfixed(id) {
+            emit(str("static uint8_t gg_equal_elements_", id, "(gg_slice a,gg_slice b) { (void)a; (void)b; return 0; }\n"));
+            emit(str("static uint8_t gg_eq_", id, "(", c_type(id), " a, ", c_type(id), " b) { (void)a; (void)b; return 0; }\n"));
+            emit(str("static void gg_render_", id, "(gg_reference out, ", c_type(id), " *value, int64_t base) { (void)out; (void)value; (void)base; }\n"));
+            continue;
+        }
         // Void for a type that has none.
         let held = t.element.past;
         let element = if held > 0 { (held - 1) as TypeId } else { void_type() };

@@ -131,6 +131,9 @@ const CALL_TYPED_DEFAULT = 1024;
 // A call whose several results all go where it is (a `let` or assignment
 // of several names, a return, a statement), not only its first (spec 7.1).
 const CALL_RESULTS = 4096;
+// A binding of one of several results that is not fixed-size, which the
+// call builds in the name's storage (check_binding): it stores nothing.
+const BIND_RECEIVED = 65536;
 // Flags of a field besides 1 (let) and 2 (const): its declared default is
 // being checked in a construction.
 const FIELD_EXPANDING = 4;

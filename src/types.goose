@@ -490,8 +490,19 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
 // A function's several results (spec 7.1), to the checker and the backends
 // a struct of one field for each, r0, r1, ..., in order: one type for each
 // list of result types. Goose has no tuple type, and no source names one.
+// A result that is not fixed-size (an array on a data stack) is built where
+// the caller wants it, as goose builds each such result at a destination of
+// its own (implementation.md 6.4): its field is the reference to that
+// destination, which the C passes as a parameter of its own (c_signature).
 const STRUCT_TUPLE = 1;
 fn is_tuple(ty: TypeId) -> bool { return ctx.types[ty].kind == T_STRUCT && ctx.types[ty].flags & STRUCT_TUPLE != 0; }
+// Whether several results have one that is not fixed-size.
+fn tuple_nonfixed(ty: TypeId) -> bool {
+    if !is_tuple(ty) { return false; }
+    var f = ctx.types[ty].first.past;
+    while f > 0 { if stacked(ctx.fielddefs[f - 1].ty) { return true; } f = ctx.fielddefs[f - 1].next.past; }
+    return false;
+}
 fn tuple_type(results: MaybeTypeEdge, at: TokenId) -> TypeId {
     for t, i in ctx.types { if t.kind == T_STRUCT && t.flags & STRUCT_TUPLE != 0 && same_type_arguments(t.arguments, results) { return i as TypeId; } }
     let place = ctx.tokens[at];
@@ -510,7 +521,8 @@ fn tuple_type(results: MaybeTypeEdge, at: TokenId) -> TypeId {
         let added = ctx.fielddefs.len as FieldEnd;
         if last > 0 { ctx.fielddefs[last - 1].next.past = added; } else { ctx.types[id].first.past = added; }
         last = added;
-        bytes += ctx.types[ty].bytes;
+        // A result on a data stack is its destination's reference.
+        bytes += if stacked(ty) { 16 } else { ctx.types[ty].bytes };
         k++;
         e = ctx.type_edges[e - 1].next.past;
     }
