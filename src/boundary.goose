@@ -105,15 +105,15 @@ fn read_sidecar(p: PackageId) {
     var pos = 0; var line = 1; var column = 1;
     var keys: (const u8[:])[>..] = [];
     var sources = false; var cmake = false;
-    fn peek(ahead: i64) -> u8 { return if pos + ahead < text.len { text[pos + ahead] } else { 0 }; }
-    fn advance() { if text[pos] == '\n' { line++; column = 1; } else { column++; } pos++; }
+    fn peek(ahead: i64) -> u8 { let at = pos + ahead; return if at >= 0 && at < text.len { text[at] } else { 0 }; }
+    fn advance() { if pos < 0 || pos >= text.len { return; } if text[pos] == '\n' { line++; column = 1; } else { column++; } pos++; }
     // Past blanks and comments.
     fn blank() {
         loop {
-            if pos >= text.len { return; }
+            if pos < 0 || pos >= text.len { return; }
             let c = text[pos];
             if c == ' ' || c == '\t' || c == '\r' || c == '\n' { advance(); }
-            else if c == '/' && peek(1) == '/' { while pos < text.len && text[pos] != '\n' { advance(); } }
+            else if c == '/' && peek(1) == '/' { while pos < text.len && peek(0) != '\n' { advance(); } }
             else if c == '/' && peek(1) == '*' {
                 advance(); advance();
                 while !(peek(0) == '*' && peek(1) == '/') { if pos >= text.len { sidecar_error(path, line, column, "unterminated block comment"); } advance(); }
@@ -127,10 +127,10 @@ fn read_sidecar(p: PackageId) {
         advance();
         while peek(0) != '"' {
             if pos >= text.len || peek(0) == '\n' { sidecar_error(path, line, column, "unterminated quoted literal"); }
-            var c = text[pos]; advance();
+            var c = peek(0); advance();
             if c == '\\' {
                 if pos >= text.len { sidecar_error(path, line, column, "unfinished escape"); }
-                let e = text[pos]; advance();
+                let e = peek(0); advance();
                 if e == 'n' { c = '\n'; } else if e == 'r' { c = '\r'; } else if e == 't' { c = '\t'; } else if e == '0' { c = 0; }
                 else if e == '\\' || e == '\'' || e == '"' { c = e; }
                 else if e == 'x' && hex_digit(peek(0)) >= 0 && hex_digit(peek(1)) >= 0 { c = (hex_digit(peek(0)) * 16 + hex_digit(peek(1))) as u8; advance(); advance(); }
@@ -144,14 +144,15 @@ fn read_sidecar(p: PackageId) {
     }
     fn word() -> const u8[:] {
         let start = pos;
-        while pos < text.len && (alpha(text[pos]) || digit(text[pos])) { advance(); }
+        while pos < text.len && (alpha(peek(0)) || digit(peek(0))) { advance(); }
+        if start < 0 || start > pos || pos > text.len { return ""; }
         return text[start..pos];
     }
     loop {
         blank();
         if pos >= text.len { break; }
         let key_line = line; let key_column = column;
-        if !alpha(text[pos]) { sidecar_error(path, line, column, "expected a key (an identifier) at the start of an entry"); }
+        if !alpha(peek(0)) { sidecar_error(path, line, column, "expected a key (an identifier) at the start of an entry"); }
         let key = own_text(word());
         for k in keys { if k == key { sidecar_error(path, key_line, key_column, str("the key ", key, " is given twice")); } }
         keys.push(key);
@@ -218,10 +219,10 @@ fn boundary_extern(spec: SpecId) -> bool { return is_extern(spec) && !runtime_ex
 // namespaced one as ns_name_g followed by the namespace's length.
 fn goose_sanitized(ns: MaybeToken, name: const u8[:]) -> const u8[:] {
     var out: u8[>..] = [];
-    if ns.past > 0 { out.append(ctx.tokens[ns.past - 1].text); out.push('_'); }
+    if ns.past > 0 { out.append(ctx.tokens[the_token(ns)].text); out.push('_'); }
     for c in name { out.push(if c == '#' { '_' } else { c }); }
     out.append("_g");
-    if ns.past > 0 { format(out, ctx.tokens[ns.past - 1].text.len); }
+    if ns.past > 0 { format(out, ctx.tokens[the_token(ns)].text.len); }
     return own_text(out);
 }
 // goose's mangle of a type (RawMangle), the C name of a struct, an array, a
@@ -342,11 +343,11 @@ fn unused_extern_types() {
         var plain = true;
         var p = ctx.nodes[the_node(x.a)].first.past;
         while p > 0 { let q = ctx.nodes[ctx.edges[p - 1].value]; if q.a.past == 0 || !plain_type_syntax(the_node(q.a), scope) { plain = false; } p = ctx.edges[p - 1].next.past; }
-        if x.b.past > 0 { let results = ctx.nodes[the_node(x.b)]; if child_count(the_node(x.b)) != 1 || !plain_type_syntax(ctx.edges[results.first.past - 1].value, scope) { plain = false; } }
+        if x.b.past > 0 { let results = ctx.nodes[the_node(x.b)]; if child_count(the_node(x.b)) != 1 || results.first.past == 0 || !plain_type_syntax(ctx.edges[the_edge(results.first)].value, scope) { plain = false; } }
         if !plain { continue; }
         p = ctx.nodes[the_node(x.a)].first.past;
         while p > 0 { let t = resolve_type(the_node(ctx.nodes[ctx.edges[p - 1].value].a), scope); ctx.goose_unused.push(t); mark_boundary(t); p = ctx.edges[p - 1].next.past; }
-        if x.b.past > 0 { let t = resolve_type(ctx.edges[ctx.nodes[the_node(x.b)].first.past - 1].value, scope); ctx.goose_unused.push(t); mark_boundary(t); }
+        if x.b.past > 0 { let t = resolve_type(ctx.edges[the_edge(ctx.nodes[the_node(x.b)].first)].value, scope); ctx.goose_unused.push(t); mark_boundary(t); }
     }
 }
 // Before the types are emitted: the boundary's structs and arrays, and

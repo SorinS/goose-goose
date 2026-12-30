@@ -1760,7 +1760,7 @@ fn generic_code() -> bool {
     var spec = now.checking_function;
     var depth = 0;
     while spec.past > 0 && depth < 256 {
-        let symbol = ctx.specializations[spec.past - 1].symbol;
+        let symbol = ctx.specializations[the_spec(spec)].symbol;
         // An instance of a generic function (generics.goose's kind 5).
         if ctx.symbols[symbol].kind == 5 { return true; }
         let decl = ctx.symbols[symbol].decl;
@@ -3592,8 +3592,9 @@ fn given_outside(function: SymbolId, count: i64) -> bool {
             var owner = ctx.scopes[ctx.symbols[the_symbol(r)].scope].function;
             var depth = 0;
             while owner.past > 0 && depth < 256 {
-                if ctx.specializations[owner.past - 1].symbol == function { return false; }
-                owner = ctx.scopes[ctx.symbols[ctx.specializations[owner.past - 1].symbol].scope].function;
+                let member = ctx.specializations[the_spec(owner)];
+                if member.symbol == function { return false; }
+                owner = ctx.scopes[ctx.symbols[member.symbol].scope].function;
                 depth++;
             }
         }

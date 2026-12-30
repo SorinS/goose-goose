@@ -163,9 +163,9 @@ fn stacked(ty: TypeId) -> bool { return (ctx.types[ty].kind == T_ARRAY && ctx.ty
 fn framed(ty: TypeId) -> bool { return ctx.types[ty].kind == T_STRUCT && ctx.types[ty].size_class == 2; }
 // A framed struct's tail, its last field.
 fn tail_field(ty: TypeId) -> FieldId {
-    var f = ctx.types[ty].first.past;
-    while ctx.fielddefs[f - 1].next.past > 0 { f = ctx.fielddefs[f - 1].next.past; }
-    return (f - 1) as FieldId;
+    var f = the_field(ctx.types[ty].first);
+    while ctx.fielddefs[f].next.past > 0 { f = the_field(ctx.fielddefs[f].next); }
+    return f;
 }
 // A limited array of a static capacity, `T[..k]` (spec 3.3): fixed-size,
 // its length field and its k slots inline.
