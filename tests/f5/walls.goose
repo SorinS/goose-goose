@@ -39,6 +39,20 @@ recursive fn sum_halves(a: const u32[:], scratch: u32[>..<]&) -> u64 {
     return s;
 }
 
+// A struct's tail assigned whole from a value that reads the struct's
+// fields that hold no views (spec 4.4), as goose-crypto's password_hash
+// does: `s.hash = argon2id_key(password, s.salt, ...)`.
+struct Stored { salt: u8[4], rounds: i64, hash: u8[>..] }
+fn derive(salt: const u8[:], rounds: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    for i in rounds { out.push(salt[i % salt.len] + (i as! u8)); }
+    return out;
+}
+
+// Initializers out of declaration order where the later ones are literals
+// of values free of effects, as goose-crypto's tls new_conn writes them.
+struct Conn { a: i64, tag: u8[..8], b: bool, digest: u8[4] }
+
 // A `let` slice of integers lives across a shrink of another array.
 fn shift_into(r: u32[>..]&, scratch: u32[>..<]&) {
     let mark = scratch.len;
@@ -78,4 +92,9 @@ fn main() {
     var r: u32[>..] = [10, 20];
     shift_into(r, scratch);
     print(r[0], " ", r[1], " ", scratch.len);
+    var st = Stored { salt: [1, 2, 3, 4], rounds: 3, hash: [] };
+    st.hash = derive(st.salt, st.rounds);
+    print(st.hash.len, " ", st.hash[2]);
+    let c = Conn { a: 1, b: true, tag: [], digest: [0; 4] };
+    print(c.a, " ", c.tag.len, " ", c.b, " ", c.digest[3]);
 }

@@ -862,7 +862,7 @@ fn parse(file: SourceId) {
                 ctx.declarations.push(n); continue;
             }
             if had_namespace || had_declaration { error_at(here(), "namespace must precede declarations and occur once"); }
-            now.current_namespace = some_token(identifier()); had_namespace = true; expect(";"); continue;
+            now.current_namespace = some_token(identifier()); had_namespace = true; ctx.sources[file].file_namespace = now.current_namespace; expect(";"); continue;
         }
         if take("import") {
             let n = node(N_IMPORT, behind());

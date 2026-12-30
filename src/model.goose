@@ -9,6 +9,8 @@ struct Source {
     visited: bool = false,
     // The package the file belongs to.
     package: PackageId,
+    // Its `namespace x;`, where it has one.
+    file_namespace: MaybeToken = MaybeToken {},
 }
 // A package: its name, the directory its modules are under (with a
 // trailing separator, or empty for the current directory), what it is, and

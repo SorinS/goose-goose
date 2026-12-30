@@ -1603,7 +1603,12 @@ fn check_initializer_order(n: NodeId, written: EdgeEnd, ty: TypeId) {
                 // A destination whose construction checks the value: a
                 // limited array's capacity, a variable array's length range.
                 let ft = ctx.fielddefs[the_field(item.field)].ty;
-                if array_limit(ft) >= 0 && decay(value_of(the_node(init))).ty != ft { free = 1; }
+                // An array literal of as many elements as it holds, or
+                // fewer, is not checked (`cr_context: []` in goose-crypto's
+                // tls).
+                let literal = ctx.nodes[the_node(init)];
+                let fits = (literal.tag == N_ARRAY && child_count(the_node(init)) <= array_limit(ft)) || (literal.tag == N_FILL && literal.ty.past > 0 && ctx.types[the_type(literal.ty)].count >= 0 && ctx.types[the_type(literal.ty)].count <= array_limit(ft));
+                if array_limit(ft) >= 0 && decay(value_of(the_node(init))).ty != ft && !fits { free = 1; }
                 if free > worst { worst = free; }
             }
         }
@@ -1662,6 +1667,15 @@ recursive fn order_free(n: NodeId) -> i64 {
         var e = x.first.past;
         while e > 0 { if order_free(ctx.edges[e - 1].value) == 1 { return 1; } e = ctx.edges[e - 1].next.past; }
         return 2;
+    }
+    // An array literal or a fill of values free of effects is free too (its
+    // destination's checks are the caller's).
+    if x.tag == N_FILL && x.a.past > 0 { return order_free(the_node(x.a)); }
+    if x.tag == N_ARRAY {
+        var worst = 0;
+        var e = x.first.past;
+        while e > 0 { let k = order_free(ctx.edges[e - 1].value); if k > worst { worst = k; } e = ctx.edges[e - 1].next.past; }
+        return worst;
     }
     return 1;
 }
@@ -2127,6 +2141,13 @@ recursive fn whole_assignment_uses(n: NodeId, over: WholeTarget, visit: i64, thr
         // Another field holds no view of the assigned one's elements.
         if x.field.past > 0 && holds_view_of(ctx.fielddefs[the_field(x.field)].ty, element_type(over.ty)) { error_at(x.token, "not supported by goose-goose yet: a field that may refer into the root struct's field assigned whole, in its value"); }
         return;
+    }
+    // A framed struct's tail assigned whole: the struct's other fields that
+    // hold no views cannot lead back to it (spec 4.4: `t.chars =
+    // render(t.font)` is fine).
+    if over.holder.past > 0 && x.tag == N_MEMBER && x.a.past > 0 && x.field.past > 0 && ctx.nodes[the_node(x.a)].tag == N_NAME && ctx.nodes[the_node(x.a)].symbol == some_symbol(over.place) {
+        let ft = ctx.fielddefs[the_field(x.field)].ty;
+        if !stacked(ft) && !contains_view(ft) { return; }
     }
     if x.tag == N_NAME && x.symbol.past > 0 {
         let s = the_symbol(x.symbol);

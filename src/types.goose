@@ -295,6 +295,16 @@ fn lookup(n: NodeId, scope: ScopeId, kind: i64) -> MaybeSymbol {
     }
     let id = find_symbol(x.token, x.ns, global_scope(), kind);
     if id.past > 0 { return id; }
+    // Inside a declaration that names a namespace of its own (`fn
+    // bignum_detail::f` in bignum's file), goose resolves a name the
+    // declaration's namespace lacks in its file's too.
+    if x.flags & 1 == 0 {
+        let file_ns = ctx.sources[ctx.tokens[x.token].file].file_namespace;
+        if file_ns.past > 0 && !same_namespace(file_ns, x.ns) {
+            let in_file = find_symbol(x.token, file_ns, global_scope(), kind);
+            if in_file.past > 0 { return in_file; }
+        }
+    }
     if x.flags & 1 == 0 && x.ns.past > 0 { return find_symbol(x.token, MaybeToken {}, global_scope(), kind); }
     return MaybeSymbol {};
 }
