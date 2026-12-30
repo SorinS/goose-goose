@@ -61,7 +61,7 @@ whether it is right, and the same speed gate decides whether it ships.
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
 | goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM code reader; the byte decoder; the byte check; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
-| goose-asm | A NASM-compatible assembler in Goose: flat binaries, ELF64, win64 and win32 COFF; DWARF line tables (`-g -F dwarf`) and unwind information (`--cfi`) | 0.4.0, goose-goose's default assembler on every platform |
+| goose-asm | A NASM-compatible assembler in Goose: flat binaries, ELF64, Mach-O, win64 and win32 COFF; DWARF line tables (`-g -F dwarf`) and unwind information (`--cfi`); `goose-asm-arm64` for AArch64 (ELF64 and Mach-O) | 0.5.0, goose-goose's default assembler on every platform |
 | goose-debugger, goose-profiler | lldb integration with a DAP adapter written in Goose, and goose-pprof, a sampling CPU profiler | 0.6.0 |
 
 ## Step by step
@@ -246,7 +246,8 @@ separation logic for memory.
 ### 5. Assemble
 
 ```
-goose-asm -f elf64 -g -F dwarf --cfi -o f.o f.asm      # goose-goose's builds and tests (make's default ASM)
+goose-asm -f elf64 -g -F dwarf --cfi -o f.o f.asm                 # goose-goose's builds and tests on Linux (make's default ASM)
+goose-asm -f macho64 --gprefix _ -g -F dwarf --cfi -o f.o f.asm   # and on an Intel Mac, linked for x86-64
 goose-asm -f elf64 --before "section .note.GNU-stack noalloc noexec nowrite progbits" -o f.o f.asm
 ```
 
@@ -255,15 +256,20 @@ goose-asm -f elf64 --before "section .note.GNU-stack noalloc noexec nowrite prog
 - **Debug and unwind information:** `-g -F dwarf` writes DWARF line
   tables, which follow goose-goose's `%line` lines into the Goose source;
   `--cfi` writes `.eh_frame` (and `.debug_frame` with `-g`) for functions
-  of goose-goose's shape. goose-goose's Makefile builds goose-asm v0.4.0
-  and assembles with both.
-- **The default everywhere:** `ASM` is goose-asm on every platform. It
-  writes ELF and no Mach-O (none is planned), so the assembly is linked
-  and run on x86-64 Linux; on macOS difftest and goosetests take the C
-  path alone (`-asm none`), and bench has nothing to time. Nothing needs
-  nasm: `ASM=nasm` is the opt-in way to the x86-64 Mach-O path, on an
-  Intel Mac or under Rosetta (`-f macho64 --gprefix _ -g -F dwarf`).
-- **Formats:** flat binaries, ELF64, win64 and win32 COFF objects.
+  of goose-goose's shape, and in a Mach-O object `__TEXT,__eh_frame`.
+  goose-goose's Makefile builds goose-asm v0.5.0 and assembles with both.
+- **The default everywhere:** `ASM` is goose-asm on every platform: ELF
+  on Linux, and Mach-O on an Intel Mac (`-f macho64 --gprefix _`, the
+  tests' `-asm macho`), which the C links for x86-64. Apple silicon runs
+  no x86-64 code, so there the tests take the C path alone (`-asm none`)
+  and bench has nothing to time; its native assembly comes with the
+  AArch64 backend, as arm64 Mach-O from `goose-asm-arm64 -f macho`.
+  Nothing needs nasm: `ASM=nasm` is an opt-in, writing the same objects
+  without unwind information.
+- **Formats:** flat binaries, ELF64, Mach-O (x86-64), win64 and win32
+  COFF objects; and for AArch64, `goose-asm-arm64` in GNU as's syntax:
+  flat images, ELF64 and Mach-O objects, which a future AArch64 backend
+  can use on Apple silicon (`goose-asm-arm64 -f macho --gprefix _`).
 - **In a Goose package,** a CMake part assembles the NASM files with
   goose-asm, taken from PATH, as goose-lean's link package does; `ASM_NASM`
   can name another assembler.
@@ -418,7 +424,8 @@ the assembler.
 | Target | Path today | Notes |
 |---|---|---|
 | Linux x86-64 | goose-goose's C + NASM, goose-asm → ELF64, linked by cc/ld/gold/lld | The tested path, with clang 17 and GCC 14.1; nothing needs nasm |
-| macOS | goose-goose's C: difftest and goosetests take the C path alone (`-asm none`), and bench has nothing to time | goose-asm writes no Mach-O, and none is planned; `ASM=nasm` is the opt-in way to the x86-64 Mach-O path, on an Intel Mac or under Rosetta; the AArch64 backend is later |
+| macOS, Apple silicon | goose-goose's C: difftest and goosetests take the C path alone (`-asm none`), and bench has nothing to time | No x86-64 code runs there; native assembly comes with the AArch64 backend, as arm64 Mach-O from `goose-asm-arm64 -f macho --gprefix _` |
+| macOS, Intel | goose-goose's C + NASM, goose-asm → Mach-O for x86-64 (`-f macho64 --gprefix _`), linked by cc/ld | goose-asm 0.5.0's objects are nasm's byte for byte, and nothing needs nasm; not yet run on an Intel Mac |
 | Windows x64 | goose-goose's C; goose-asm writes win64 COFF, linked by lld-link | Not yet run on Windows |
 | Bare metal | goose-asm `-f bin` | Builds the BareMetal kernel and the Pure64 bootloader byte-identically to nasm |
 | Linux arm64 | goose-goose's C, which bootstraps there with clang and GCC | The AArch64 backend is later; DeepMind's model, checked on Graviton4, is its semantics |
