@@ -1,0 +1,12 @@
+// The sidecar of F5's package: a header in the program's C (one more on
+// each platform, by its suffix), and C compiled apart with an include
+// directory, a define and a flag; a library on Linux.
+c_headers = ["include/cpkg_inline.h"];
+c_headers_linux = ["include/cpkg_linux.h"];
+c_headers_macos = ["include/cpkg_macos.h"];
+c_headers_windows = ["include/cpkg_windows.h"];
+c_sources = ["src/cpkg.c"];
+c_include = ["include"];
+c_defines = ["CPKG_SCALE=3"];
+c_flags_cc = ["-DCPKG_BIAS=7"];
+c_libs_linux = ["m"];

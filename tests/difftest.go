@@ -134,6 +134,117 @@ func run(dir string, name string, args ...string) (result, error) {
 	return r, err
 }
 
+// ---- Native parts ----------------------------------------------------------
+
+// The native parts stage 1 writes for `-o p.c --native FILE` (goose's
+// docs/packages.md): for each package whose C the program needs, its
+// sidecar's lists, one key and entry a line, the key's platform suffix
+// kept. Another platform's entries are left out; each source compiles as
+// goose compiles a package's C (its includes, defines and gcc/clang flags,
+// position independent off Windows), and the objects and libraries go on
+// the program's link.
+type nativePart struct {
+	sources, includes, defines, flags, libs []string
+}
+
+func nativeSuffix() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "_windows"
+	case "darwin":
+		return "_macos"
+	}
+	return "_linux"
+}
+
+func readNativePlan(path string) ([]*nativePart, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var parts []*nativePart
+	var cur *nativePart
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, " ")
+		if !ok {
+			return nil, fmt.Errorf("%s: cannot read %q", path, line)
+		}
+		if key == "package" {
+			cur = &nativePart{}
+			parts = append(parts, cur)
+			continue
+		}
+		if cur == nil {
+			return nil, fmt.Errorf("%s: %q before a package line", path, line)
+		}
+		base := key
+		for _, s := range []string{"_windows", "_linux", "_macos"} {
+			if strings.HasSuffix(key, s) {
+				base = ""
+				if s == nativeSuffix() {
+					base = strings.TrimSuffix(key, s)
+				}
+				break
+			}
+		}
+		switch base {
+		case "c_sources":
+			cur.sources = append(cur.sources, value)
+		case "c_include":
+			cur.includes = append(cur.includes, value)
+		case "c_defines":
+			cur.defines = append(cur.defines, value)
+		case "c_flags_cc":
+			cur.flags = append(cur.flags, value)
+		case "c_libs":
+			cur.libs = append(cur.libs, value)
+		}
+	}
+	return parts, nil
+}
+
+// Compiles the native parts a plan names into dir, with extra flags (an
+// architecture): the objects and the -l flags to link the program with, or
+// why a compile failed.
+func nativeObjects(plan, dir string, extra []string) ([]string, []string, string, error) {
+	parts, err := readNativePlan(plan)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	var objects, libs []string
+	for k, p := range parts {
+		flags := append([]string{"-O2", "-w", "-c"}, extra...)
+		for _, i := range p.includes {
+			flags = append(flags, "-I"+i)
+		}
+		for _, d := range p.defines {
+			flags = append(flags, "-D"+d)
+		}
+		flags = append(flags, p.flags...)
+		if runtime.GOOS != "windows" {
+			flags = append(flags, "-fPIC")
+		}
+		for j, src := range p.sources {
+			obj := filepath.Join(dir, fmt.Sprintf("native%d-%d-%s.o", k, j, strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))))
+			r, err := run(dir, *cc, append(append([]string{}, flags...), "-o", obj, src)...)
+			if err != nil {
+				return nil, nil, "", err
+			}
+			if r.code != 0 {
+				return nil, nil, "cc " + filepath.Base(src) + ": " + tail(r.stderr, 20), nil
+			}
+			objects = append(objects, obj)
+		}
+		for _, l := range p.libs {
+			libs = append(libs, "-l"+l)
+		}
+	}
+	return objects, libs, "", nil
+}
+
 // A command that must succeed; its stderr is part of the error otherwise.
 func build(name string, args ...string) error {
 	r, err := run("", name, args...)
@@ -1505,11 +1616,25 @@ func testProgram(program, work, mode string, allowedForms map[string]bool) (repo
 	}
 	rep.lines = bytes.Count(host.stdout, []byte("\n"))
 	// (b) goose-goose's C.
-	cFile, cExe := filepath.Join(dir, "c.c"), filepath.Join(dir, "c")
-	if err := build(*gg, "-o", cFile, program); err != nil {
+	// The program's absolute path, so that its packages' headers are
+	// written relative to the C file; and their native parts, linked as
+	// goose links them.
+	cFile, cExe, plan := filepath.Join(dir, "c.c"), filepath.Join(dir, "c"), filepath.Join(dir, "c.native")
+	absolute, err := filepath.Abs(program)
+	if err != nil {
 		return rep, err
 	}
-	if err := build(*cc, append([]string{"-O2", "-w", "-o", cExe, cFile}, libraries()...)...); err != nil {
+	if err := build(*gg, "-o", cFile, "--native", plan, absolute); err != nil {
+		return rep, err
+	}
+	nobjects, nlibs, why, err := nativeObjects(plan, dir, nil)
+	if err != nil {
+		return rep, err
+	}
+	if why != "" {
+		return rep, fmt.Errorf("native parts: %s", why)
+	}
+	if err := build(*cc, append(append(append([]string{"-O2", "-w", "-o", cExe, cFile}, nobjects...), nlibs...), libraries()...)...); err != nil {
 		return rep, err
 	}
 	cOnly, err := run("", cExe)

@@ -135,7 +135,7 @@ difftest: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)" tests/b1/*.goose tests/bench/*.goose tests/b2/*.goose tests/b3/*.goose tests/b4/*.goose tests/b5/*.goose
 
 frontend: $(BUILD)/stage1
-	GOOSE_STDLIB="$(GOOSE_STDLIB)" GOOSE_HOME="$(CURDIR)/tests/f3/home" $(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" -asm none tests/f1/*.goose tests/f2/*.goose tests/f3/*.goose tests/f4/*.goose
+	GOOSE_STDLIB="$(GOOSE_STDLIB)" GOOSE_HOME="$(CURDIR)/tests/f3/home" $(GO) run tests/difftest.go -goose "$(GOOSE)" -gg $(BUILD)/stage1 -cc "$(CC)" -asm none tests/f1/*.goose tests/f2/*.goose tests/f3/*.goose tests/f4/*.goose tests/f5/*.goose
 
 goosetests: $(BUILD)/stage1 $(ASM_DEP)
 	$(GO) run tests/goosetests.go -tests "$(GOOSE_TESTS)" -gg $(BUILD)/stage1 -cc "$(CC)" $(ASM_ARGS) -ggflags "--all $(GG_LINES)"

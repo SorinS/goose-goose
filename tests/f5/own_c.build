@@ -1,0 +1,4 @@
+// The sidecar of own_c.goose: its C, compiled with a define, and a header.
+c_sources = ["own_c/impl.c"];
+c_defines = ["OWN_SCALE=2"];
+c_headers = ["own_c/own_c.h"];
