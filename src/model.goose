@@ -156,6 +156,11 @@ const FIELD_EXPANDING = 4;
 // A field whose type is const (`b: const Tag`): its contents are read-only.
 const FIELD_CONST_TYPE = 8;
 const FOR_PARALLEL = 2;
+// A member access whose name is a const for's field accessor (spec 6.5):
+// its target holds the struct type the field belongs to.
+const MEMBER_ACCESSOR = 8192;
+// A type a const for's read-type binding stands for, its ty the type.
+const TYPE_RESOLVED = 8192;
 const FOR_TYPED = 4;
 const GENERIC_LITERAL = 1;
 const TYPE_LINEAR = 32;

@@ -657,6 +657,16 @@ fn check_slot(v: Value, slot: TypeId, slot_readonly: bool, token: TokenId) {
 }
 fn require_fit(n: NodeId, v: Value, target: TypeId) {
     if v.known && v.ty != target { let c = named_constant(n); if c.past > 0 { ctx.symbols[the_symbol(c)].adapted = true; } }
+    // A string literal makes a fixed byte array of its length.
+    var literal = n;
+    while ctx.nodes[literal].tag == N_UNARY && ctx.tokens[ctx.nodes[literal].token].text == "(" && ctx.nodes[literal].a.past > 0 { literal = the_node(ctx.nodes[literal].a); }
+    let t = ctx.types[target];
+    if ctx.nodes[literal].tag == N_STRING && t.kind == T_ARRAY && t.flags == 0 && t.element == some_type(byte_type()) && v.ty != target {
+        let length = ctx.tokens[ctx.nodes[literal].token].text.len;
+        if length != t.count { error_at(ctx.nodes[literal].token, str("string literal of length ", length, " does not fit u8[", t.count, "]")); }
+        ctx.nodes[n].target = some_type(target);
+        return;
+    }
     if !fits(v, target) { error_at(ctx.nodes[n].token, str("incompatible types (type ", v.ty, " kind ", ctx.types[v.ty].kind, " width ", ctx.types[v.ty].bytes, " -> ", target, " kind ", ctx.types[target].kind, " width ", ctx.types[target].bytes, ")")); }
     literal_within(n, v, target);
     ctx.nodes[n].target = some_type(target);
@@ -832,7 +842,11 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             if ctx.symbols[the_symbol(ctx.types[v.ty].owner)].state != 2 { error_at(x.token, "index conversion reads an uninitialized global"); }
         } else { v.known = a.known; v.bits = a.bits; }
     } else if tag == N_MEMBER {
+        // A const for's accessor (spec 6.5) is of its struct alone.
+        let accessor_owner = if x.flags & MEMBER_ACCESSOR != 0 { x.target } else { MaybeType {} };
+        if accessor_owner.past > 0 { ctx.nodes[n].target = MaybeType {}; }
         let a = decay(check_expression(the_node(x.a), scope, MaybeType {}));
+        if accessor_owner.past > 0 && a.ty != the_type(accessor_owner) { error_at(x.token, str("const for accessor belongs to ", rendered_name(the_type(accessor_owner)), ", not ", rendered_name(a.ty))); }
         if element_type(a.ty).past > 0 && (ctx.tokens[x.token].text == "len" || ctx.tokens[x.token].text == "cap") {
             if ctx.tokens[x.token].text == "cap" && (ctx.types[a.ty].kind != T_ARRAY || ctx.types[a.ty].flags != 2) { error_at(x.token, "capacity exists only on limited arrays"); }
             v.ty = default_integer();
@@ -1049,7 +1063,10 @@ fn expand_const_for(n: NodeId, scope: ScopeId) {
     let source = the_node(x.b);
     let src = ctx.nodes[source];
     let name = if src.tag == N_NAME { ctx.tokens[src.token].text } else { "" };
-    if name == "fields" || name == "variants" { error_at(src.token, str("not supported by goose-goose yet: const for over ", name, "<...>")); }
+    if name == "fields" && src.flags & 1 == 0 { expand_fields(n, scope); return; }
+    // variants<E> needs an enum, which goose-goose does not check yet.
+    if name == "variants" && src.flags & 1 == 0 && src.first.past > 0 { resolve_type(ctx.edges[src.first.past - 1].value, scope); }
+    if name == "variants" { error_at(src.token, "not supported by goose-goose yet: const for over variants<...>"); }
     let types = src.tag == N_NAME && name == "types" && src.flags & 1 == 0;
     if !types && src.tag != N_ARRAY { error_at(src.token, "const for source must be fields<T>, variants<E>, types<...>, or [constants]"); }
     if child_count(n) != 1 { error_at(x.token, str("a const for over ", if types { "types<...>" } else { "[constants]" }, " takes one binding")); }
@@ -1075,6 +1092,95 @@ fn expand_const_for(n: NodeId, scope: ScopeId) {
         child(n, copy);
         e = ctx.edges[e - 1].next.past;
     }
+}
+// `const for <N, A> in fields<T>` and `<N, A, U>` (spec 6.5): a copy of the
+// body for each field of the struct T, in order, in which N is the field's
+// name, a string; A its accessor, in a member access or an initializer's
+// label, of that struct alone; U the type reading the field gives.
+fn expand_fields(n: NodeId, scope: ScopeId) {
+    let x = ctx.nodes[n];
+    let src = ctx.nodes[the_node(x.b)];
+    let count = child_count(n);
+    if count < 2 || count > 3 { error_at(x.token, "fields requires two or three bindings"); }
+    var b = x.first.past;
+    while b > 0 {
+        var c = ctx.edges[b - 1].next.past;
+        while c > 0 { if same_name(ctx.nodes[ctx.edges[b - 1].value].token, ctx.nodes[ctx.edges[c - 1].value].token) { error_at(ctx.nodes[ctx.edges[c - 1].value].token, str("duplicate const for binding: ", ctx.tokens[ctx.nodes[ctx.edges[c - 1].value].token].text)); } c = ctx.edges[c - 1].next.past; }
+        b = ctx.edges[b - 1].next.past;
+    }
+    if src.first.past == 0 || ctx.edges[src.first.past - 1].next.past > 0 { error_at(src.token, "fields requires one type argument"); }
+    let ty = resolve_type(ctx.edges[src.first.past - 1].value, scope);
+    if ctx.types[ty].kind != T_STRUCT || is_tuple(ty) { error_at(src.token, "fields requires a concrete struct or variant type"); }
+    let first = x.first.past;
+    let name_binder = ctx.nodes[ctx.edges[first - 1].value].token;
+    let second = ctx.edges[first - 1].next.past;
+    let accessor = ctx.nodes[ctx.edges[second - 1].value].token;
+    let third = ctx.edges[second - 1].next.past;
+    let read = if third > 0 { some_token(ctx.nodes[ctx.edges[third - 1].value].token) } else { MaybeToken {} };
+    let body = the_node(x.c);
+    ctx.nodes[n] = Node { tag: N_BLOCK, token: x.token, ns: x.ns };
+    var f = ctx.types[ty].first.past;
+    while f > 0 {
+        let field = (f - 1) as FieldId;
+        let before = ctx.nodes.len;
+        let copy = clone_tree(body);
+        substitute_field(copy, name_binder, accessor, read, field, ty, 0);
+        now.const_for_nodes += ctx.nodes.len - before;
+        if now.const_for_nodes > 100000 { error_at(x.token, "const for expansion exceeds 100000 generated nodes"); }
+        child(n, copy);
+        f = ctx.fielddefs[f - 1].next.past;
+    }
+}
+// The uses of fields<T>'s bindings in a copy of the body made for a field:
+// the name a string literal, the accessor the field's name, of the struct
+// alone, the read type the field's type; none is a value but the name.
+recursive fn substitute_field(n: NodeId, name: TokenId, accessor: TokenId, read: MaybeToken, field: FieldId, owner: TypeId, loops: i64) {
+    let x = ctx.nodes[n];
+    let hides = "not supported by goose-goose yet: a name in a const for's body that hides its binding";
+    let field_token = ctx.fielddefs[field].token;
+    let reads = read.past > 0;
+    if x.tag == N_BIND {
+        var e = x.first.past;
+        while e > 0 {
+            let t = ctx.nodes[ctx.edges[e - 1].value].token;
+            if same_name(t, name) || same_name(t, accessor) || (reads && same_name(t, the_token(read))) { error_at(t, hides); }
+            e = ctx.edges[e - 1].next.past;
+        }
+    }
+    if (x.tag == N_FUNCTION || x.tag == N_PARAM || x.tag == N_GENERIC) && (same_name(x.token, name) || same_name(x.token, accessor) || (reads && same_name(x.token, the_token(read)))) { error_at(x.token, hides); }
+    if x.tag == N_NAME && x.flags & 1 == 0 {
+        if same_name(x.token, name) {
+            ctx.nodes[n] = Node { tag: N_STRING, token: synthetic_token(TK_STRING, ctx.tokens[field_token].text, x.token, 0), ns: x.ns };
+            return;
+        }
+        if same_name(x.token, accessor) || (reads && same_name(x.token, the_token(read))) { error_at(x.token, str("const for binding ", ctx.tokens[x.token].text, " is not a value")); }
+    }
+    if x.tag == N_TYPE && reads && same_name(x.token, the_token(read)) && x.first.past == 0 {
+        ctx.nodes[n] = Node { tag: N_TYPE, token: x.token, ns: x.ns, flags: TYPE_RESOLVED | (x.flags & 16), ty: some_type(ctx.fielddefs[field].ty) };
+        return;
+    }
+    if x.tag == N_CONST_FOR {
+        // Its source sees these bindings, and its body, unless it binds one
+        // of their names again.
+        var e = x.first.past;
+        while e > 0 {
+            let t = ctx.nodes[ctx.edges[e - 1].value].token;
+            if same_name(t, name) || same_name(t, accessor) || (reads && same_name(t, the_token(read))) { error_at(t, hides); }
+            e = ctx.edges[e - 1].next.past;
+        }
+    }
+    if x.tag == N_CALL && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_MEMBER && same_name(ctx.nodes[the_node(x.a)].token, accessor) { error_at(ctx.nodes[the_node(x.a)].token, "const for field accessor is not callable"); }
+    if x.tag == N_MEMBER && same_name(x.token, accessor) {
+        ctx.nodes[n].token = synthetic_token(TK_NAME, ctx.tokens[field_token].text, x.token, 0);
+        ctx.nodes[n].flags |= MEMBER_ACCESSOR;
+        ctx.nodes[n].target = some_type(owner);
+    }
+    if x.tag == N_INIT && x.flags & 1 != 0 && same_name(x.token, accessor) { ctx.nodes[n].token = synthetic_token(TK_NAME, ctx.tokens[field_token].text, x.token, 0); }
+    if (x.tag == N_BREAK || x.tag == N_CONTINUE) && loops == 0 { error_at(x.token, str(if x.tag == N_BREAK { "break" } else { "continue" }, " cannot cross a const for expansion boundary")); }
+    let inner = if x.tag == N_WHILE || x.tag == N_FOR || x.tag == N_LOOP || x.tag == N_EARLY || x.tag == N_FUNCTION { loops + 1 } else { loops };
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 { substitute_field(the_node(sub), name, accessor, read, field, owner, inner); } }
+    var e = x.first.past;
+    while e > 0 { substitute_field(ctx.edges[e - 1].value, name, accessor, read, field, owner, inner); e = ctx.edges[e - 1].next.past; }
 }
 // A constant a const for's list may hold (spec 6.5): a scalar or string
 // literal, a named global constant, an integer constant expression.

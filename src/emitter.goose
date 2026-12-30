@@ -223,6 +223,13 @@ fn c_adapt(v: CValue, target: TypeId) -> const u8[:] {
     if ctx.types[target].kind == T_INTEGER && ctx.types[a.ty].kind == T_FLOAT { return save_text(str("((", c_type(target), ")gg_float_wrap(", a.code, "))")); }
     if numeric(target) { return save_text(str("((", c_type(target), ")(", a.code, "))")); }
     if limited(target) && a.ty != target { let made = c_stored(temporary(target), target); c_limited_copy(a, made); return made.code; }
+    // A string literal makes a fixed byte array of its length (the checker's
+    // require_fit).
+    if ctx.types[target].kind == T_ARRAY && ctx.types[target].flags == 0 && ctx.types[a.ty].kind == T_SLICE {
+        let made = temporary(target);
+        if ctx.types[target].count > 0 { emit(str("  memcpy(", made, ".data, (", c_view(a), ").data, ", ctx.types[target].count, ");\n")); }
+        return made;
+    }
     return a.code;
 }
 // The unsigned C type of a limited array's length field: the smallest that

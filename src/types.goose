@@ -335,6 +335,12 @@ recursive fn constant_integer(n: NodeId) -> u64 {
         }
     }
     let op = ctx.tokens[x.token].text;
+    // A global's `.len`, or a limited array's `.cap`, where its declaration
+    // fixes it (spec 3.3).
+    if x.tag == N_MEMBER && (op == "len" || op == "cap") && x.a.past > 0 && ctx.nodes[the_node(x.a)].tag == N_NAME {
+        let s = lookup(the_node(x.a), global_scope(), 2).past;
+        if s > 0 && ctx.symbols[s - 1].scope == 0 { return global_length((s - 1) as SymbolId, op == "cap", x.token, MaybeSymbol {}); }
+    }
     if x.tag == N_UNARY {
         let v = constant_integer(the_node(x.a));
         if op == "(" { return v; }
@@ -361,6 +367,54 @@ recursive fn constant_integer(n: NodeId) -> u64 {
     return 0;
 }
 
+// The length, or the capacity, a global's declaration fixes (spec 3.3): its
+// written fixed or limited array type's, or that of the array, fill or
+// string literal, or other such global, it is initialized to; a `var`'s
+// where its type fixes it, and through, the global whose length rests on it.
+recursive fn global_length(s: SymbolId, capacity: bool, at: TokenId, through: MaybeSymbol) -> u64 {
+    let name = ctx.tokens[ctx.symbols[s].token].text;
+    let decl = ctx.symbols[s].decl;
+    if decl.past == 0 || ctx.nodes[the_node(decl)].tag != N_BIND { error_at(at, "constant integer expression expected for array size"); }
+    let d = the_node(decl);
+    if ctx.symbols[s].state == 3 { error_at(at, str("cycle in constant initializer: ", name)); }
+    let previous = ctx.symbols[s].state;
+    ctx.symbols[s].state = 3;
+    var result: u64 = 0;
+    var fixed = false;
+    if ctx.nodes[d].a.past > 0 {
+        let t = ctx.nodes[the_node(ctx.nodes[d].a)];
+        if t.tag == N_TYPE_ARRAY && t.b.past > 0 && ctx.nodes[the_node(t.b)].tag != N_TYPE && (t.flags & 15 == 0 || t.flags & 15 == 2) {
+            if t.flags & 15 == 2 && !capacity { error_at(at, "constant integer expression expected for array size"); }
+            result = constant_integer(the_node(t.b)); fixed = true;
+        }
+    }
+    if !fixed && !capacity && ctx.nodes[d].b.past > 0 {
+        let init = the_node(first_child(the_node(ctx.nodes[d].b)));
+        let v = ctx.nodes[init];
+        let var_binding = ctx.nodes[d].flags & 1 != 0;
+        if v.tag == N_ARRAY { result = child_count(init) as u64; fixed = true; }
+        else if v.tag == N_FILL && v.b.past > 0 { result = constant_integer(the_node(v.b)); fixed = true; }
+        else if v.tag == N_STRING {
+            // A string literal's view, whose length an assignment of a var
+            // may change.
+            if var_binding || through.past > 0 && ctx.nodes[the_node(ctx.symbols[the_symbol(through)].decl)].flags & 1 != 0 { error_at(at, str("the array size relies on ", if through.past > 0 { ctx.tokens[ctx.symbols[the_symbol(through)].token].text } else { name }, " keeping its initializer's length, but ", name, " is a var of type const u8[:], which does not fix it")); }
+            result = ctx.tokens[v.token].text.len as u64; fixed = true;
+        } else if v.tag == N_NAME {
+            let other = lookup(init, global_scope(), 2).past;
+            if other > 0 && ctx.symbols[other - 1].scope == 0 {
+                let od = ctx.symbols[other - 1].decl;
+                // A copy of a var's view relies on its length when copied.
+                if od.past > 0 && ctx.nodes[the_node(od)].flags & 1 != 0 && ctx.nodes[the_node(od)].a.past == 0 && ctx.nodes[the_node(od)].b.past > 0 && ctx.nodes[the_node(first_child(the_node(ctx.nodes[the_node(od)].b)))].tag == N_STRING {
+                    error_at(at, str("the array size relies on ", name, " keeping its initializer's length, which rests on ", ctx.tokens[ctx.symbols[other - 1].token].text, "'s, but ", ctx.tokens[ctx.symbols[other - 1].token].text, " is a var of type const u8[:]"));
+                }
+                result = global_length((other - 1) as SymbolId, false, at, some_symbol(s)); fixed = true;
+            }
+        }
+    }
+    ctx.symbols[s].state = previous;
+    if !fixed { error_at(at, "constant integer expression expected for array size"); }
+    return result;
+}
 // The type of `uN in a` or `uN upto a`. The array may be a field of a global
 // whose own type is being resolved, so it is known by name until its length
 // is read, and is checked once all types are (check_index_types).
@@ -384,6 +438,7 @@ recursive fn resolve_type(n: NodeId, scope: ScopeId) -> TypeId {
 }
 recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) -> TypeId {
     let syntax = ctx.nodes[n];
+    if syntax.tag == N_TYPE && syntax.flags & TYPE_RESOLVED != 0 && syntax.ty.past > 0 { return the_type(syntax.ty); }
     if syntax.flags & TYPE_LINEAR != 0 && syntax.tag != N_TYPE_INDEX { error_at(syntax.token, "not supported by goose-goose yet: linear types"); }
     var resolved = MaybeType {};
     if syntax.tag == N_TYPE {
