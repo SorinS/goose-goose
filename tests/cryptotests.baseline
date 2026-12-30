@@ -6,16 +6,22 @@
 # parse are not listed. go run tests/cryptotests.go -update rewrites it.
 commit 03ddabd368d76d2e12586c453e2400a44a1e9aaf
 
-# 3 files whose last layer is run
+# 4 files whose last layer is run
+run asn1/test/ber.goose
 run bignum/test/kmac_vectors.goose
 run bignum/test/mlkem_arith.goose
 run bignum/test/sha3_sponge.goose
 
-# 9 files whose last layer is c
+# 14 files whose last layer is c
 c bignum/test/aes_mode_kernels.goose
 c bignum/test/camellia_vectors.goose
+c bignum/test/ccm_vectors.goose
+c bignum/test/chacha20_vectors.goose
 c bignum/test/cpu.goose
 c bignum/test/hw_paths.goose
+c bignum/test/keywrap_vectors.goose
+c bignum/test/mlkem_vectors.goose
+c bignum/test/modes_vectors.goose
 c bignum/test/sha256_vectors.goose
 c bignum/test/sym_batch.goose
 c bignum/test/x25519_vectors.goose
@@ -40,9 +46,8 @@ check bignum/tea.goose
 check bignum/twofish.goose
 check crypto.goose
 
-# 149 files whose last layer is parse
+# 143 files whose last layer is parse
 parse asn1.goose
-parse asn1/test/ber.goose
 parse asn1/test/der_reject.goose
 parse asn1/test/der_vectors.goose
 parse bignum.goose
@@ -52,8 +57,6 @@ parse bignum/test/bigint_edge.goose
 parse bignum/test/bigint_vectors.goose
 parse bignum/test/blake2_vectors.goose
 parse bignum/test/brainpool_vectors.goose
-parse bignum/test/ccm_vectors.goose
-parse bignum/test/chacha20_vectors.goose
 parse bignum/test/ct_ops.goose
 parse bignum/test/dsa_vectors.goose
 parse bignum/test/ec_engine.goose
@@ -68,10 +71,7 @@ parse bignum/test/hash_edge.goose
 parse bignum/test/hash_vectors.goose
 parse bignum/test/hpke_vectors.goose
 parse bignum/test/kdf_vectors.goose
-parse bignum/test/keywrap_vectors.goose
 parse bignum/test/mldsa_vectors.goose
-parse bignum/test/mlkem_vectors.goose
-parse bignum/test/modes_vectors.goose
 parse bignum/test/mont_ops.goose
 parse bignum/test/p256_table.goose
 parse bignum/test/rsa_api.goose
