@@ -1609,7 +1609,7 @@ fn optimize_block(b: i64) -> ValueId {
         // A store a later one overwrites, nothing reading it between: none
         // (B2.4).
         let dead = x.op == IR_EFFECT && dead_store(rebuilt(the_value(x.a)));
-        if ((x.op == IR_KEEP && x.uses > 0) || x.op == IR_ARG || x.op == IR_EFFECT) && !dead { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(rebuilt(the_value(x.a))), boolean: x.boolean, index: x.index }); }
+        if ((x.op == IR_KEEP && x.uses > 0) || x.op == IR_ARG || x.op == IR_EFFECT) && !dead { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(rebuilt(the_value(x.a))), boolean: x.boolean, index: x.index, pos: x.pos }); }
         i++;
     }
     for k in 0..(ctx.ir_vars.len - now.flow_vars) {
@@ -1619,7 +1619,7 @@ fn optimize_block(b: i64) -> ValueId {
             ir_value(IrValue { op: IR_KEEP, bits: v.bits, signed: v.signed, a: some_value(block_leaf(k)), boolean: v.boolean, index: k });
         }
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index });
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index, pos: t.pos });
 }
 // The simplified values of a block, first..last, copied after them in the
 // order its roots read them, as `scheduled` orders a function's: the leaves
@@ -1637,7 +1637,7 @@ fn flush_memory_keeps(first: i64, last: i64, done: bool[>..<]&) {
         let x = ctx.ir_values[i];
         if x.op == IR_KEEP && !done[i - first] && exit_mem(x.index) && ctx.ir_values[the_value(x.a)].map.past > 0 {
             done[i - first] = true;
-            ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: ctx.ir_values[the_value(x.a)].map, boolean: x.boolean, index: x.index });
+            ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: ctx.ir_values[the_value(x.a)].map, boolean: x.boolean, index: x.index, pos: x.pos });
         }
         i++;
     }
@@ -1758,7 +1758,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
             let v = placed(the_value(x.a), order);
             // A variable in memory is stored as soon as its value is there,
             // which frees its register.
-            if x.op == IR_KEEP && exit_mem(x.index) && !kept[k - first] { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(v), boolean: x.boolean, index: x.index }); }
+            if x.op == IR_KEEP && exit_mem(x.index) && !kept[k - first] { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: some_value(v), boolean: x.boolean, index: x.index, pos: x.pos }); }
         }
         i++;
     }
@@ -1771,8 +1771,8 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
     while i < last {
         let x = ctx.ir_values[i];
         let memory = x.op == IR_KEEP && exit_mem(x.index);
-        if (x.op == IR_KEEP && !memory) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index }); }
+        if (x.op == IR_KEEP && !memory) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index, pos: x.pos }); }
         i++;
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index });
+    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index, pos: t.pos });
 }
