@@ -229,7 +229,9 @@ fn lookup(n: NodeId, scope: ScopeId, kind: i64) -> MaybeSymbol {
 }
 fn register_symbol(token: TokenId, ns: MaybeToken, kind: i64, decl: MaybeNode, scope: ScopeId, flags: i64) -> SymbolId {
     let previous = find_symbol(token, ns, scope, kind).past;
-    if previous > 0 && !(kind == 3 && ctx.symbols[previous - 1].kind == 3) { error_at(token, "name already declared in this scope"); }
+    // A local may be declared again in its scope, the later hiding the
+    // earlier from then on, as goose has it; functions overload.
+    if previous > 0 && !(kind == 3 && ctx.symbols[previous - 1].kind == 3) && !(kind == 2 && scope != 0) { error_at(token, "name already declared in this scope"); }
     return add_symbol(Symbol { token: token, ns: ns, kind: kind, decl: decl, scope: scope, flags: flags });
 }
 fn register_declarations() {

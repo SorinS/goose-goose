@@ -1151,16 +1151,19 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     if child_count(n) != 1 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: a global binding of several names"); }
     if ctx.nodes[n].b.past > 0 && child_count(the_node(ctx.nodes[n].b)) > 1 { error_at(ctx.nodes[n].token, str("1 name(s) with ", child_count(the_node(ctx.nodes[n].b)), " initializer(s)")); }
     let name = the_node(first_child(n));
-    if scope != 0 { ctx.nodes[name].symbol = some_symbol(register_symbol(ctx.nodes[name].token, ctx.nodes[name].ns, 2, some_node(n), scope, ctx.nodes[n].flags)); }
-    let s = the_symbol(ctx.nodes[name].symbol);
     var written = MaybeType {};
     if ctx.nodes[n].a.past > 0 { written = some_type(resolve_type(the_node(ctx.nodes[n].a), scope)); }
     if ctx.nodes[n].b.past == 0 {
         if written.past == 0 { error_at(ctx.nodes[n].token, "uninitialized variable needs a type"); }
-        ctx.symbols[s].ty = written; return;
+        if scope != 0 { ctx.nodes[name].symbol = some_symbol(register_symbol(ctx.nodes[name].token, ctx.nodes[name].ns, 2, some_node(n), scope, ctx.nodes[n].flags)); }
+        ctx.symbols[the_symbol(ctx.nodes[name].symbol)].ty = written; return;
     }
     let init = the_node(first_child(the_node(ctx.nodes[n].b)));
     let raw = check_expression(init, scope, written);
+    // A local's name is visible from after its initializer on: `let x = x
+    // + 1;` reads the x it hides (spec 4.4).
+    if scope != 0 { ctx.nodes[name].symbol = some_symbol(register_symbol(ctx.nodes[name].token, ctx.nodes[name].ns, 2, some_node(n), scope, ctx.nodes[n].flags)); }
+    let s = the_symbol(ctx.nodes[name].symbol);
     if ctx.types[raw.ty].kind == T_BOTTOM || raw.ty == 0 { error_at(ctx.nodes[init].token, "initializer has no value"); }
     // A binding of a call's several results with one not fixed-size: the
     // names that receive those are recorded as the binding's c, afresh
