@@ -945,6 +945,7 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 	// Not timed one by one (B2.5): main, whose time is the program's (the
 	// whole-program gate's), and a function that runs a statement in C (an
 	// island: a print).
+	declared := len(sigs)
 	var timed []signature
 	for _, sig := range sigs {
 		text, err := os.ReadFile(filepath.Join(sDir, sig.sym+".asm"))
@@ -962,8 +963,8 @@ func prepare(program, work string, code *strings.Builder) (*programBench, error)
 			memory = true
 		}
 	}
-	if len(sigs) != len(files) {
-		return nil, fmt.Errorf("%s: h.c declares %d functions extern, and there are %d .asm files", name, len(sigs), len(files))
+	if declared != len(files) {
+		return nil, fmt.Errorf("%s: h.c declares %d functions extern, and there are %d .asm files", name, declared, len(files))
 	}
 	cText, err := os.ReadFile(cFile)
 	if err != nil {
