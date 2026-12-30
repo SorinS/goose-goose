@@ -4,7 +4,8 @@
 // negative ones, a boolean, a 64-bit constant. A global `var` stays in C
 // (bump, total): its storage is the C's gg_globals, which no form Graken's
 // reader takes reaches ([rel L] only for a table of the file); so does a
-// `let` the checker does not compute (SUM, 40 + 2: derived). main prints a
+// `let` the checker does not compute (SUM, 40 + 2 through a typed global,
+// which folds no further: derived). main prints a
 // checksum.
 // asm: scaled neg_add flagged masked wide_mul mix
 
@@ -14,7 +15,7 @@ let NEG: i16 = -1234;
 let FLAG: bool = true;
 let MASK: u8 = 0xf0;
 let BIG: u64 = 0xff51afd7ed558ccd;
-let SUM: i64 = 40 + 2;
+let SUM: i64 = 40 + (SHIFT as i64 - 11);
 var counter: u64 = 0;
 
 fn scaled(x: u32) -> u32 { return (x * SCALE) >> SHIFT; }
