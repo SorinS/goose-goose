@@ -246,7 +246,7 @@ recursive fn resolve_overload(selected: SymbolId, call: NodeId, scope: ScopeId) 
         while p > 0 && e > 0 {
             let actual = value_of(ctx.edges[e - 1].value);
             let expected = resolve_type(the_node(ctx.nodes[ctx.edges[p - 1].value].a), ctx.symbols[concrete].scope);
-            if !fits(actual, expected) { matches = false; }
+            if !fits(actual, if decl.flags & 2 != 0 { expected } else { parameter_type(actual, expected) }) { matches = false; }
             else {
                 let want = ctx.types[expected];
                 let exact = actual.ty == expected || (want.kind == T_REFERENCE && some_type(decay(actual).ty) == want.element && actual.place.past > 0);

@@ -21,6 +21,7 @@ root struct Compiler {
     shrinks: Shrink[>..] = [],
     held_edges: HeldEdge[>..] = [],
     carried: Carried[>..] = [],
+    live_views: LiveView[>..<] = [],
     global_order: NodeId[>..] = [],
     c_output: u8[>..] = [],
     c_declarations: u8[>..] = [],

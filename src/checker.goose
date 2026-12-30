@@ -43,6 +43,27 @@ struct Specialization {
     called_from_assembly: bool = false,
 }
 struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId, caller: MaybeSpec = MaybeSpec {}, statement: i64 = 0 }
+// What a for loop walks, live for its whole body (spec 5.2, 6.5): its type,
+// what it may view, and the loop's scope.
+struct LiveView { over: NodeId, scope: ScopeId }
+// Whether a view an expression gives may be of root's storage: a branch's
+// either way, a call's result of any view it was given.
+recursive fn may_view(n: NodeId, root: MaybeSymbol) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { return may_view(the_node(x.a), root); }
+    if x.tag == N_IF && x.c.past > 0 { return may_view(the_node(x.b), root) || may_view(the_node(x.c), root); }
+    if x.tag == N_BLOCK && x.a.past > 0 { return may_view(the_node(x.a), root); }
+    if x.tag == N_CALL && x.builtin == 0 {
+        var e = x.first.past;
+        while e > 0 {
+            let a = ctx.edges[e - 1].value;
+            if contains_view(decay(value_of(a)).ty) && may_view(a, root) { return true; }
+            e = ctx.edges[e - 1].next.past;
+        }
+    }
+    let v = value_of(n);
+    return v.root == root || v.held == root;
+}
 // A nonfixed value a by-value parameter takes, built in a temporary of the
 // statement that makes the call (spec 4.1): a call into a recursive cycle
 // in that statement would find it live (spec 7.8).
@@ -185,6 +206,7 @@ fn check_stored_view(v: Value, token: TokenId) {
 }
 fn store_in_array(value: Value, array: Value, scope: ScopeId, token: TokenId) {
     check_stored_view(value, token);
+    check_slot(value, value.ty, array.readonly, token);
     store_lifetime(value, array.root, token);
     if array.inexact && contains_view(value.ty) {
         // A borrowed field's bound is not an identity guarantee. A reference
@@ -213,6 +235,14 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
         if direct_view || held {
             error_at(token, str("shrink may invalidate '", ctx.tokens[s.token].text, "'; this checker conservatively keeps views live to scope exit"));
         }
+    }
+    // The for loops around the shrink walk the views they iterate in place
+    // (an array itself the loop reads the length of again).
+    for w in ctx.live_views {
+        if balanced && at_call { break; }
+        if !scope_contains(w.scope, scope) { continue; }
+        let t = ctx.types[decay(value_of(w.over)).ty];
+        if t.kind == T_SLICE && view_into(t.element, shape) && may_view(w.over, shrunk) { error_at(token, "shrink while a for loop walks a view of the array"); }
     }
     let checking = now.checking_function.past;
     if checking > 0 && ctx.scopes[ctx.symbols[root].scope].function != now.checking_function {
@@ -300,6 +330,24 @@ fn fits_plain(v: Value, target: TypeId) -> bool {
         return true;
     }
     return false;
+}
+// The type a parameter takes an argument at: a slice or reference
+// parameter not declared const takes a read-only argument too, its
+// specialization then read-only (spec 9.5: parameters are generic over
+// constness).
+fn parameter_type(v: Value, expected: TypeId) -> TypeId {
+    let t = ctx.types[expected];
+    if !v.readonly || t.flags & 1 != 0 { return expected; }
+    if t.kind == T_SLICE { return slice_type(the_type(t.element), true); }
+    if t.kind == T_REFERENCE { return reference_type(the_type(t.element), true); }
+    return expected;
+}
+// A slot says what it holds (spec 9.5): a read-only view, which a read-only
+// instantiation may give a writable view's type, is stored only in a slot
+// of a const type, or one that is read-only itself.
+fn check_slot(v: Value, slot: TypeId, slot_readonly: bool, token: TokenId) {
+    let t = ctx.types[slot];
+    if v.readonly && !slot_readonly && (t.kind == T_SLICE || t.kind == T_REFERENCE) && t.flags & 1 == 0 { error_at(token, "storing a read-only view in a slot of a writable type"); }
 }
 fn require_fit(n: NodeId, v: Value, target: TypeId) {
     if !fits(v, target) { error_at(ctx.nodes[n].token, str("incompatible types (type ", v.ty, " kind ", ctx.types[v.ty].kind, " width ", ctx.types[v.ty].bytes, " -> ", target, " kind ", ctx.types[target].kind, " width ", ctx.types[target].bytes, ")")); }
@@ -745,6 +793,7 @@ recursive fn check_construct(n: NodeId, scope: ScopeId) -> Value {
         if defaulted && ctx.fielddefs[f - 1].flags & FIELD_EXPANDING != 0 { error_at(ctx.nodes[n].token, str("the default of field ", ctx.tokens[field.token].text, " leads to this construction, which takes it again")); }
         if defaulted { ctx.fielddefs[f - 1].flags |= FIELD_EXPANDING; }
         let v = check_expression(value, init_scope, some_type(field.ty)); require_fit(value, v, field.ty);
+        check_slot(v, field.ty, ctx.fielddefs[f - 1].flags & 2 != 0, ctx.nodes[value].token);
         if defaulted { ctx.fielddefs[f - 1].flags &= ~FIELD_EXPANDING; }
         let stored = received(v, field.ty);
         check_stored_view(stored, ctx.nodes[value].token);
@@ -897,6 +946,7 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
     if ctx.types[declared].size_class > 0 && (raw.place.past > 0 || ctx.types[raw.ty].kind == T_REFERENCE) { error_at(ctx.nodes[init].token, "nonfixed storage is not copied implicitly; use copy or bind by reference"); }
     if ctx.types[declared].size_class == SIZE_ROOT && (scope != 0 || ctx.nodes[init].tag != N_CONSTRUCT) { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: a root struct other than a global made by a literal"); }
     require_fit(init, v, declared);
+    if written.past > 0 { check_slot(v, declared, syntax_readonly(ctx.nodes[n].a, scope), ctx.nodes[init].token); }
     ctx.symbols[s].ty = some_type(declared); ctx.symbols[s].state = 2; ctx.symbols[s].root = v.root;
     ctx.symbols[s].held = v.held;
     ctx.symbols[s].fields = raw.fields;
@@ -938,6 +988,7 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         let rhs = check_expression(source, scope, some_type(dest.ty));
         if !direct { check_stored_view(received(rhs, dest.ty), x.token); }
         require_fit(source, rhs, dest.ty);
+        check_slot(rhs, dest.ty, dest.readonly, x.token);
         // A view stored in a field or an element is held by what that field
         // or element is part of: the root of the value it is reached from,
         // where the target's own root is what the view it held viewed.
@@ -1043,6 +1094,10 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
             if ctx.types[binding_type].kind != T_REFERENCE { ctx.symbols[s].readonly = true; }
             ctx.symbols[s].held = held_of(value_of(over));
         }
+        // Borrow once: the watermark and restore share a stable reference path.
+        let views = ctx.live_views;
+        let view_mark = views.len;
+        if ctx.nodes[over].tag != N_RANGE && element_type(decay(value_of(over)).ty).past > 0 { views.push(LiveView { over: over, scope: inner }); }
         let counter = x.first.past;
         if counter > 0 {
             let index = ctx.edges[counter - 1].value; let i = register_symbol(ctx.nodes[index].token, MaybeToken {}, 2, some_node(n), inner, 0);
@@ -1050,6 +1105,7 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
         }
         check_expression(the_node(x.c), inner, some_type(void_type()));
         if now.held_revision != revision { check_expression(the_node(x.c), inner, some_type(void_type())); }
+        views.resize(view_mark);
     }
     now.loop_mark = outer_mark;
     now.loop_depth--;
@@ -1150,7 +1206,8 @@ fn check_return(n: MaybeNode, raw: Value, spec: SpecId, token: TokenId) {
     if ctx.types[target].size_class > 0 && place > 0 && !own_local { error_at(token, "returning nonfixed storage by value requires an explicit copy"); }
     let decl = the_node(ctx.symbols[ctx.specializations[spec].symbol].decl);
     if ctx.specializations[spec].in_cycle && ctx.nodes[decl].b.past == 0 && ctx.types[target].kind == T_REFERENCE { error_at(token, "a recursive cycle needs an explicit reference result type"); }
-    if n.past > 0 { require_fit(the_node(n), v, target); }
+    // A result is read-only where a return is (spec 9.5).
+    if n.past > 0 { require_fit(the_node(n), v, parameter_type(v, target)); }
     else if target != 0 { error_at(token, "missing return value"); }
     let root = content_root(received(v, target));
     if contains_view(target) && root.past > 0 && ctx.scopes[ctx.symbols[the_symbol(root)].scope].function == own { error_at(token, "returned reference refers to a local"); }
@@ -1364,7 +1421,9 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         if actual > 0 {
             let arg = ctx.edges[actual - 1].value;
             let v = if call_flags & 512 != 0 || (actual == arguments.past && call_flags & 256 != 0) { value_of(arg) } else { check_expression(arg, caller_scope, some_type(expected)) };
-            require_fit(arg, v, expected);
+            require_fit(arg, v, if ctx.nodes[decl].flags & 2 != 0 { expected } else { parameter_type(v, expected) });
+            // A C function's parameter has exactly its declared constness.
+            if ctx.nodes[decl].flags & 2 != 0 { check_slot(v, expected, false, ctx.nodes[arg].token); }
             if ctx.types[expected].size_class > 0 && v.place.past > 0 { error_at(ctx.nodes[arg].token, "nonfixed value parameter needs a fresh value or explicit copy"); }
             if ctx.types[expected].size_class > 0 { ctx.carried.push(Carried { function: now.checking_function, statement: now.statement, token: ctx.nodes[arg].token }); }
             actual = ctx.edges[actual - 1].next.past;
