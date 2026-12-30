@@ -1177,6 +1177,39 @@ fn combined_loads(bits: i64, signed: bool, mark: i64, add: bool) {
         ctx.ir_terms[i].count = 1;
         i++;
     }
+    // B2.5: two bytes in the other order, the first shifted up by 8 (a
+    // big-endian 16-bit field): one 16-bit load rotated by 8, movzx of a word
+    // and rol ax, 8, as clang and GCC write it (combine's be16 timed 1.10
+    // to 1.12 times their code in latency with two byte loads).
+    if bits < 16 { return; }
+    i = mark;
+    while i < end {
+        let hi = term_piece(ctx.ir_terms[i], add);
+        if hi.load.past == 0 || hi.shift != 8 || ctx.ir_terms[i].count == 0 { i++; continue; }
+        let lh = ctx.ir_values[the_value(hi.load)];
+        if lh.bits != 8 { i++; continue; }
+        var j = mark;
+        while j < end {
+            let lo = term_piece(ctx.ir_terms[j], add);
+            if j != i && lo.load.past > 0 && lo.shift == 0 && ctx.ir_terms[j].count != 0 {
+                let ll = ctx.ir_values[the_value(lo.load)];
+                if ll.bits == 8 && ll.a.past == lh.a.past && ll.b.past == lh.b.past && (ll.b.past == 0 || ll.index == lh.index) && ll.epoch == lh.epoch && (ll.constant as! i64) == (lh.constant as! i64) + 1 {
+                    var wide = lh;
+                    wide.bits = 16; wide.signed = false; wide.seq = if ll.seq < lh.seq { ll.seq } else { lh.seq };
+                    wide.map = MaybeValue {}; wide.uses = 0; wide.user = MaybeValue {};
+                    let load = numbered(wide);
+                    ctx.ir_values[load].seq = wide.seq;
+                    let swapped = operation(IR_ROTL, 16, false, load, some_value(count_constant(8)));
+                    ctx.ir_terms[i].value = converted_to(swapped, bits, signed);
+                    ctx.ir_terms[i].count = 1;
+                    ctx.ir_terms[j].count = 0;
+                    break;
+                }
+            }
+            j++;
+        }
+        i++;
+    }
 }
 // B2.4: whether two loads or stores touch no byte in common, as far as
 // their addresses show: the same base and the same index (or none), their
