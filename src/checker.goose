@@ -875,7 +875,12 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         // Several values are the results' struct, built from them in order;
         // one call gives all of its results (spec 7.1).
         if child_count(n) > 1 { several_results(n, spec, scope); }
-        else if x.first.past > 0 { results_call(the_node(first_child(n))); }
+        else if x.first.past > 0 {
+            // A call returned evaluates nothing after it, as a call
+            // statement does: it may shrink.
+            let call = results_call(the_node(first_child(n)));
+            if call.past > 0 { ctx.nodes[the_node(call)].standalone = true; }
+        }
         let expected_result = ctx.specializations[spec].result;
         let e = first_child(n);
         var result = Value {};
@@ -2124,7 +2129,14 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         } else {
             if !bounded { shrink_array(array, scope, token, false, n, name); }
             if count != 0 { error_at(token, str(name, " takes no arguments")); }
-            if name == "pop" { ctx.nodes[n].builtin = 14; return Value { ty: element }; }
+            // A popped element holds what the elements may: a reference or
+            // a slice among them points where they did (spec 9.2), as one
+            // read by an index does.
+            if name == "pop" {
+                ctx.nodes[n].builtin = 14;
+                let view = ctx.types[element].kind == T_REFERENCE || ctx.types[element].kind == T_SLICE;
+                return Value { ty: element, root: if view { array.held } else { MaybeSymbol {} }, held: array.held, inexact: view };
+            }
             ctx.nodes[n].builtin = 13;
         }
         return Value {};
