@@ -42,14 +42,14 @@
 //     runtime words its errors its own way.
 //   - with -asm, built again the way tests/difftest.go builds its (c):
 //     `stage1 -o h.c -s dir`, the dir/*.asm files assembled by the
-//     assembler (-as, goose-asm by default, make's build/goose-asm: ELF on
-//     Linux x86-64; on macOS only nasm writes the Mach-O, built for x86-64
-//     and run under Rosetta, so with goose-asm this path does not run there)
-//     and linked, run, and judged the same way. Where no function comes out
-//     as assembly, h.c is p.c and nothing more runs. Where the C path
-//     matches and this one does not, that is a backend bug, `asm-differs`,
-//     and fails the run whatever the baseline says. The form of the .asm
-//     files is difftest's to check, against Doppio's allowed list.
+//     assembler (-as, goose-asm by default, make's build/goose-asm; ELF on
+//     Linux x86-64, Mach-O on an Intel Mac, built for x86-64; Apple silicon
+//     runs no x86-64 code, so there -asm auto is none) and linked, run, and
+//     judged the same way. Where no function comes out as assembly, h.c is
+//     p.c and nothing more runs. Where the C path matches and this one does
+//     not, that is a backend bug, `asm-differs`, and fails the run whatever
+//     the baseline says. The form of the .asm files is difftest's to check,
+//     against Doppio's allowed list.
 //
 // Each *.goose file directly in errors/, errors_tc/ and errors_tc/recovery/
 // (whose other subfolders hold imported modules) must be rejected by
@@ -102,8 +102,8 @@ var (
 	cc           = flag.String("cc", envOr("CC", "cc"), "the C compiler")
 	jobs         = flag.Int("j", runtime.NumCPU(), "how many programs run at once")
 	timeout      = flag.Duration("timeout", 30*time.Second, "the limit for each command")
-	asmMode      = flag.String("asm", "auto", "the assembly path: elf, macho, none, or auto for this machine's (none on macOS but with nasm)")
-	assembler    = flag.String("as", "build/goose-asm", "the assembler for the .asm files (goose-asm's binary, or nasm, which alone writes the Mach-O of -asm macho)")
+	asmMode      = flag.String("asm", "auto", "the assembly path: elf, macho, none, or auto for this machine's (none on Apple silicon)")
+	assembler    = flag.String("as", "build/goose-asm", "the assembler for the .asm files (goose-asm's binary, or nasm)")
 	asFlags      = flag.String("asflags", "", "the assembler's format flags (default: -f elf64, or -f macho64 --gprefix _ for -asm macho)")
 	baselineFlag = flag.String("baseline", "tests/goosetests.baseline", "the baseline")
 	update       = flag.Bool("update", false, "rewrite the baseline from this run")
@@ -650,25 +650,17 @@ func assemblerFlags(mode string) []string {
 	return []string{"-f", "elf64"}
 }
 
-// Whether the assembler is nasm: on macOS it alone writes the Mach-O the C
-// links, goose-asm writing ELF.
-func nasmAssembler() bool {
-	return strings.HasPrefix(strings.ToLower(filepath.Base(*assembler)), "nasm")
-}
-
-const machoNote = "goose-asm writes no Mach-O; ASM=nasm (-as nasm) turns the assembly path on"
-
 // The assembly path this machine runs, or "none" and why not.
 func assemblyMode(mode, work string) (string, string) {
-	noMachO := runtime.GOOS == "darwin" && !nasmAssembler()
-	if mode == "none" && noMachO {
-		return mode, machoNote
+	appleSilicon := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+	if mode == "none" && appleSilicon {
+		return mode, "Apple silicon runs no x86-64 code"
 	}
 	if mode != "auto" {
 		return mode, ""
 	}
-	if noMachO {
-		return "none", machoNote
+	if appleSilicon {
+		return "none", "Apple silicon runs no x86-64 code"
 	}
 	if _, err := exec.LookPath(*assembler); err != nil {
 		return "none", fmt.Sprintf("no assembler %s here", *assembler)
@@ -677,8 +669,8 @@ func assemblyMode(mode, work string) (string, string) {
 	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
 		return "elf", ""
 	case runtime.GOOS == "darwin":
-		// Rosetta, and a C compiler that builds for x86-64: a program built
-		// that way must run.
+		// An Intel Mac, and a C compiler that builds for x86-64: a program
+		// built that way must run.
 		dir, err := os.MkdirTemp(work, "probe-")
 		if err != nil {
 			return "none", err.Error()
@@ -692,7 +684,7 @@ func assemblyMode(mode, work string) (string, string) {
 			return "none", "the C compiler does not build for x86-64 here"
 		}
 		if r, err := run(dir, exe); err != nil || r.code != 0 || r.timedOut {
-			return "none", "an x86-64 program does not run here (no Rosetta)"
+			return "none", "an x86-64 program does not run here"
 		}
 		return "macho", ""
 	}

@@ -54,12 +54,12 @@
 // fails the test rather than making it vacuous.
 //
 // (c) needs x86-64: on Linux x86-64 the files are assembled as ELF (`-f
-// elf64`) and linked natively. goose-asm writes no Mach-O, so on macOS (c)
-// runs only with nasm (`-as nasm`, make's ASM=nasm), which assembles them as
-// Mach-O (`-f macho64 --gprefix _`, the leading underscore C symbols have
-// there), linked with -arch x86_64: natively on an Intel Mac, under Rosetta
-// on Apple silicon. Elsewhere, and on macOS with goose-asm, only (a) and (b)
-// run. -asflags replaces the format flags, for another assembler.
+// elf64`) and linked natively; on an Intel Mac as Mach-O (`-f macho64
+// --gprefix _`, the leading underscore C symbols have there; goose-asm
+// writes it since 0.5.0, as nasm does), linked with -arch x86_64. Apple
+// silicon runs no x86-64 code, so there -asm auto is none (-asm macho would
+// run it under Rosetta). Elsewhere only (a) and (b) run. -asflags replaces
+// the format flags, for another assembler.
 //
 // Usage, from the repository's root (`make difftest`):
 //
@@ -90,9 +90,9 @@ var (
 	hostGoose = flag.String("goose", envOr("GOOSE", "goose"), "the host goose")
 	gg        = flag.String("gg", "build/stage1", "the goose-goose compiler")
 	cc        = flag.String("cc", envOr("CC", "cc"), "the C compiler")
-	assembler = flag.String("as", "build/goose-asm", "the assembler for the .asm files (goose-asm's binary, or nasm, which alone writes the Mach-O of -asm macho)")
+	assembler = flag.String("as", "build/goose-asm", "the assembler for the .asm files (goose-asm's binary, or nasm)")
 	asFlags   = flag.String("asflags", "", "the assembler's format flags (default: -f elf64, or -f macho64 --gprefix _ for -asm macho)")
-	asmMode   = flag.String("asm", "auto", "how (c) links its .asm files: elf, macho, none, or auto for this machine's (none on macOS but with nasm)")
+	asmMode   = flag.String("asm", "auto", "how (c) links its .asm files: elf, macho, none, or auto for this machine's (none on Apple silicon)")
 	allowed   = flag.String("allowed", "tests/doppio/allowed-instructions.tsv", "Doppio's allowed-instruction list")
 	showForms = flag.Bool("forms", false, "list the instruction forms the .asm files use")
 	keep      = flag.Bool("keep", false, "keep the work directory")
@@ -1603,24 +1603,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: go run tests/difftest.go [flags] program.goose...")
 		os.Exit(2)
 	}
-	// On macOS only nasm writes the Mach-O the C links; goose-asm writes ELF.
-	noMachO := runtime.GOOS == "darwin" && !strings.HasPrefix(strings.ToLower(filepath.Base(*assembler)), "nasm")
+	appleSilicon := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
 	mode := *asmMode
 	if mode == "auto" {
 		switch {
 		case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
 			mode = "elf"
-		case noMachO:
-			mode = "none"
-		case runtime.GOOS == "darwin":
+		case runtime.GOOS == "darwin" && runtime.GOARCH == "amd64":
 			mode = "macho"
 		default:
 			mode = "none"
-			fmt.Printf("difftest: no x86-64 here (%s/%s): (c) does not run\n", runtime.GOOS, runtime.GOARCH)
+			if !appleSilicon {
+				fmt.Printf("difftest: no x86-64 here (%s/%s): (c) does not run\n", runtime.GOOS, runtime.GOARCH)
+			}
 		}
 	}
-	if mode == "none" && noMachO {
-		fmt.Println("difftest: goose-asm writes no Mach-O, so (c) does not run; ASM=nasm (-as nasm) turns it on")
+	if mode == "none" && appleSilicon {
+		fmt.Println("difftest: Apple silicon runs no x86-64 code, so (c) does not run")
 	}
 	if mode != "elf" && mode != "macho" && mode != "none" {
 		fmt.Fprintf(os.Stderr, "difftest: -asm %s: want auto, elf, macho or none\n", mode)

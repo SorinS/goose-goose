@@ -76,10 +76,10 @@
 //	go run tests/bench.go [-gg build/stage1] [-cc cc] [-as build/goose-asm] [-asflags '-f elf64'] [-asm auto|elf|macho|none] [-runs 4] [-layouts 8] [-rule best] [-target 2ms] [-noise 0.05] [-recheck 3] [-wholeruns 7] [-cpu N] [-report-only] [-code-only] [-override a.asm,b.asm] [-work build/bench] [-tag name] programs...
 //
 // -asm says where the assembly runs: elf, as ELF on x86-64 Linux; macho, as
-// Mach-O on macOS, which only nasm writes (`-as nasm`, make's ASM=nasm), under
-// Rosetta on Apple silicon, where no timing counts; none, where nothing is
-// timed. auto, the default, is elf on x86-64 Linux, and on macOS macho with
-// nasm and none with goose-asm, which writes no Mach-O.
+// Mach-O on an Intel Mac (goose-asm's, or nasm's; on Apple silicon it would
+// run under Rosetta, where no timing counts); none, where nothing is timed.
+// auto, the default, is elf on x86-64 Linux, macho on an Intel Mac, and
+// none on Apple silicon, which runs no x86-64 code.
 //
 // On Linux, -cpu N pins every timed run to that CPU with taskset. The
 // results go to the work directory: <tag>-functions.tsv, <tag>-programs.tsv,
@@ -88,11 +88,12 @@
 // version's disassembly. -code-only writes only the listing and <tag>-insns.tsv, each
 // function's instructions in assembly and in C, and links and times
 // nothing: the comparison of the code alone, in seconds, on any machine
-// whose C compiler writes x86-64. On macOS, for example, `-asm elf -copt
+// whose C compiler writes x86-64. On a Mac, for example, `-asm macho -copt
 // "--target=x86_64-linux-gnu -O2 -isystem $(xcrun --show-sdk-path)/usr/include"`
-// has goose-asm write ELF and Apple's clang the code clang writes on Linux,
-// and `-asm elf -cc x86_64-elf-gcc -copt "-O2 -isystem ..."` has a cross GCC
-// write GCC's (with nasm, -asm macho builds the C with -arch, -macarch).
+// has Apple's clang write the code clang writes on Linux, and `-asm macho
+// -cc x86_64-elf-gcc -macarch= -copt "-O2 -isystem ..."` has a cross GCC
+// write GCC's (-code-only links and runs nothing, so Apple silicon may use
+// it too).
 // -override times hand-written variants of functions in place of the
 // backend's: each file's `; goose-goose: name(` line names the function it
 // replaces.
@@ -120,9 +121,9 @@ var (
 	gg         = flag.String("gg", "build/stage1", "the goose-goose compiler")
 	cc         = flag.String("cc", envOr("CC", "cc"), "the C compiler")
 	copt       = flag.String("copt", "-O2", "the C compiler's optimization flags, for both versions")
-	assembler  = flag.String("as", "build/goose-asm", "the assembler for the .asm files (goose-asm's binary, or nasm, which alone writes the Mach-O of -asm macho)")
+	assembler  = flag.String("as", "build/goose-asm", "the assembler for the .asm files (goose-asm's binary, or nasm)")
 	asFlags    = flag.String("asflags", "", "the assembler's format flags (default: -f elf64, or -f macho64 --gprefix _ for -asm macho)")
-	asmMode    = flag.String("asm", "auto", "where the assembly runs: elf (x86-64 Linux), macho (macOS, with nasm), none (nothing is timed), or auto for this machine's")
+	asmMode    = flag.String("asm", "auto", "where the assembly runs: elf (x86-64 Linux), macho (an Intel Mac), none (nothing is timed), or auto for this machine's (none on Apple silicon)")
 	runs       = flag.Int("runs", 4, "the timed runs of each function, mode and contender in each layout (at least 4), in two passes over the layouts")
 	layouts    = flag.Int("layouts", 0, "the layouts each function is timed in (1 to 8; default 8 on Linux, 1 elsewhere): layout k starts every timed function 16 * (k % 4) bytes past a 64-byte boundary, the C copies linked first for k < 4 and the assembly first from 4 on")
 	ruleFlag   = flag.String("rule", "best", "how a function's layouts make its time on each side: best (each side's best layout median), median (the median of the layouts' medians) or paired (the median of the layouts' ratios)")
@@ -1342,20 +1343,19 @@ func main() {
 		fmt.Fprintln(os.Stderr, "bench: -rule is best, median or paired")
 		os.Exit(2)
 	}
-	// On macOS only nasm writes the Mach-O the C links; goose-asm writes ELF.
-	noMachO := runtime.GOOS == "darwin" && !strings.HasPrefix(strings.ToLower(filepath.Base(*assembler)), "nasm")
 	x86Linux := runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
+	appleSilicon := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
 	mode = *asmMode
 	if mode == "auto" {
 		switch {
 		case x86Linux:
 			mode = "elf"
-		case noMachO:
-			mode = "none"
-		case runtime.GOOS == "darwin":
+		case runtime.GOOS == "darwin" && runtime.GOARCH == "amd64":
 			mode = "macho"
+		case appleSilicon:
+			mode = "none"
 		default:
-			fmt.Fprintf(os.Stderr, "bench: the assembly runs on x86-64 Linux, or on macOS with nasm, not %s/%s\n", runtime.GOOS, runtime.GOARCH)
+			fmt.Fprintf(os.Stderr, "bench: the assembly runs on x86-64 Linux, or on an Intel Mac, not %s/%s\n", runtime.GOOS, runtime.GOARCH)
 			os.Exit(2)
 		}
 	}
@@ -1363,8 +1363,8 @@ func main() {
 	case mode != "elf" && mode != "macho" && mode != "none":
 		fmt.Fprintln(os.Stderr, "bench: -asm is auto, elf, macho or none")
 		os.Exit(2)
-	case mode == "none" && noMachO:
-		fmt.Println("bench: nothing to time: goose-asm writes no Mach-O; ASM=nasm (-as nasm) turns the assembly path on")
+	case mode == "none" && appleSilicon:
+		fmt.Println("bench: nothing to time: Apple silicon runs no x86-64 code")
 		return
 	case mode == "none":
 		fmt.Println("bench: nothing to time (-asm none)")
