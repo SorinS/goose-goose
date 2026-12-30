@@ -2433,12 +2433,6 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     let decl = the_node(ctx.symbols[symbol].decl);
     if ctx.nodes[decl].first.past > 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: generic functions"); }
     if ctx.nodes[decl].flags & FN_REQUIRES != 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: requires"); }
-    var q = ctx.nodes[the_node(ctx.nodes[decl].a)].first.past;
-    while q > 0 {
-        let param = ctx.nodes[ctx.edges[q - 1].value];
-        if param.flags & PARAM_DISTINCT != 0 { error_at(param.token, "not supported by goose-goose yet: distinct parameters"); }
-        q = ctx.edges[q - 1].next.past;
-    }
     let qualifiers = ctx.nodes[decl].flags & FN_UNSUPPORTED;
     if qualifiers != 0 {
         let word = if qualifiers & FN_TRUSTED != 0 { "trusted (linear handles)" } else if qualifiers & FN_CHECKFREE != 0 { "checkfree, which needs goose's bounds-check elimination" } else if qualifiers & FN_EXPORT != 0 { "export" } else { "coroutines" };
@@ -2473,6 +2467,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         }
         p = ctx.edges[p - 1].next.past;
     }
+    check_distinct(symbol, decl, call);
     // A provisional record closes recursion before the body is checked.
     for existing, i in ctx.specializations {
         if existing.symbol == symbol {
@@ -2573,11 +2568,98 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         let tail = check_expression(content, scope, result);
         if ctx.types[tail.ty].kind != T_BOTTOM { check_return(ctx.nodes[content].a, tail, id, ctx.nodes[decl].token); }
         now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement;
+        if has_distinct(decl) { now.visit++; distinct_stores(content, now.visit); }
     }
     if ctx.specializations[id].result.past == 0 { ctx.specializations[id].result = some_type(void_type()); }
     ctx.specializations[id].state = 2;
     ctx.specializations[id].revision = now.view_revision;
     return id;
+}
+// `distinct` parameters (spec 7.1): each holds a reference or a slice; at a
+// call, no other argument may reach what a distinct one does, by goose's
+// roots, nor be, with it, a parameter of the calling function where
+// neither is distinct (the obligation moves to that function's calls).
+fn check_distinct(symbol: SymbolId, decl: NodeId, call: MaybeNode) {
+    if !has_distinct(decl) { return; }
+    let fname = ctx.tokens[ctx.nodes[decl].token].text;
+    let params = the_node(ctx.nodes[decl].a);
+    var q = ctx.nodes[params].first.past;
+    while q > 0 {
+        let param = ctx.edges[q - 1].value;
+        if ctx.nodes[param].flags & PARAM_DISTINCT != 0 && ctx.nodes[param].a.past > 0 && !contains_view(resolve_type(the_node(ctx.nodes[param].a), ctx.symbols[symbol].scope)) { error_at(ctx.nodes[param].token, str("parameter ", ctx.tokens[ctx.nodes[param].token].text, " of ", fname, " is distinct, but its type holds no reference or slice")); }
+        q = ctx.edges[q - 1].next.past;
+    }
+    if call.past == 0 { return; }
+    var qi = ctx.nodes[params].first.past; var ai = ctx.nodes[the_node(call)].first.past;
+    while qi > 0 && ai > 0 {
+        let pi = ctx.edges[qi - 1].value;
+        if ctx.nodes[pi].flags & PARAM_DISTINCT != 0 {
+            var qj = ctx.nodes[params].first.past; var aj = ctx.nodes[the_node(call)].first.past;
+            while qj > 0 && aj > 0 {
+                let pj = ctx.edges[qj - 1].value;
+                if qj != qi {
+                    let a = ctx.edges[ai - 1].value; let b = ctx.edges[aj - 1].value;
+                    let clash = str("parameter ", ctx.tokens[ctx.nodes[pi].token].text, " of ", fname, " is distinct, but this call may hand it the storage of ", ctx.tokens[ctx.nodes[pj].token].text, " too");
+                    let caller_a = caller_parameter(a); let caller_b = caller_parameter(b);
+                    if caller_a.past > 0 && caller_b.past > 0 && caller_a != caller_b && ctx.nodes[the_node(caller_a)].flags & PARAM_DISTINCT == 0 && ctx.nodes[the_node(caller_b)].flags & PARAM_DISTINCT == 0 { error_at(ctx.nodes[the_node(call)].token, str(clash, ": both arguments are parameters of the calling function, and neither is distinct")); }
+                    let va = value_of(a); let vb = value_of(b);
+                    let ra = storage_root(va); let rb = storage_root(vb);
+                    if ra.past > 0 && rb.past > 0 {
+                        if ra == rb { error_at(ctx.nodes[the_node(call)].token, clash); }
+                        if va.inexact || vb.inexact { error_at(ctx.nodes[the_node(call)].token, "not supported by goose-goose yet: a distinct argument this checker cannot tell apart from another"); }
+                    }
+                }
+                qj = ctx.edges[qj - 1].next.past; aj = ctx.edges[aj - 1].next.past;
+            }
+        }
+        qi = ctx.edges[qi - 1].next.past; ai = ctx.edges[ai - 1].next.past;
+    }
+}
+fn has_distinct(decl: NodeId) -> bool {
+    var q = ctx.nodes[the_node(ctx.nodes[decl].a)].first.past;
+    while q > 0 { if ctx.nodes[ctx.edges[q - 1].value].flags & PARAM_DISTINCT != 0 { return true; } q = ctx.edges[q - 1].next.past; }
+    return false;
+}
+// The storage an argument reaches: a view's root, a holder's owner.
+fn storage_root(v: Value) -> MaybeSymbol {
+    let t = ctx.types[decay(v).ty];
+    if t.kind == T_SLICE || ctx.types[v.ty].kind == T_REFERENCE { return v.root; }
+    return v.held;
+}
+// The parameter node of the function being checked an argument names, by
+// itself, or by `&` of it; none for any other argument.
+fn caller_parameter(n: NodeId) -> MaybeNode {
+    var x = ctx.nodes[n];
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "&" { x = ctx.nodes[the_node(x.a)]; }
+    if x.tag != N_NAME || x.symbol.past == 0 { return MaybeNode {}; }
+    let s = ctx.symbols[the_symbol(x.symbol)];
+    if s.scope == 0 || ctx.scopes[s.scope].function != now.checking_function || s.decl.past == 0 || ctx.nodes[the_node(s.decl)].tag != N_PARAM { return MaybeNode {}; }
+    return s.decl;
+}
+// A function of distinct parameters stores no view meanwhile, nor do the
+// functions it calls (spec 7.1: a store may make a distinct argument share
+// storage with another), which this checker does not follow yet.
+recursive fn distinct_stores(n: NodeId, visit: i64) {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNCTION { return; }
+    let refuse = "not supported by goose-goose yet: a store of a view during a call of distinct parameters";
+    if x.tag == N_ASSIGN && x.a.past > 0 && ctx.nodes[the_node(x.a)].ty.past > 0 && contains_view(decay(value_of(the_node(x.a))).ty) { error_at(x.token, refuse); }
+    if x.tag == N_CALL && (x.builtin == 10 || x.builtin == 11) && x.ty.past > 0 && x.a.past > 0 && ctx.nodes[the_node(x.a)].a.past > 0 {
+        let array = decay(value_of(the_node(ctx.nodes[the_node(x.a)].a))).ty;
+        let element = element_type(array);
+        if element.past > 0 && contains_view(the_type(element)) { error_at(x.token, refuse); }
+    }
+    if x.tag == N_CALL && x.callee.past > 0 {
+        let callee = the_spec(x.callee);
+        let body = ctx.specializations[callee].body;
+        if ctx.specializations[callee].visit != visit && body.past > 0 && ctx.specializations[callee].state == 2 {
+            ctx.specializations[callee].visit = visit;
+            distinct_stores(the_node(body), visit);
+        }
+    }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 { distinct_stores(the_node(sub), visit); } }
+    var e = x.first.past;
+    while e > 0 { distinct_stores(ctx.edges[e - 1].value, visit); e = ctx.edges[e - 1].next.past; }
 }
 // A nested function called again after what a variable views or holds has
 // changed is checked again (spec 7.5): what it captures may view more.
