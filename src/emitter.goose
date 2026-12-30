@@ -32,7 +32,108 @@ fn c_name(symbol: SymbolId) -> const u8[:] { return save_text(str("v", symbol));
 fn function_symbol(id: SpecId) -> const u8[:] {
     let name = ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text;
     let clash = name == "eq" || name == "render" || name == "equal_elements" || name == "type" || name == "frame" || name == "island" || name == "embed";
-    return save_text(str("gg_", name, if clash { "_fn_" } else { "_" }, id));
+    return save_text(str("gg_", name, if clash { "_fn_" } else { "_" }, shared(id)));
+}
+// The specialization whose C stands for id's (share_specializations): its
+// own, or that of the first one made whose C is the same.
+fn shared(id: SpecId) -> SpecId {
+    return if id < ctx.share_rep.len { ctx.share_rep[id] } else { id };
+}
+// Specializations of a function made for arguments of other provenance (a
+// reference to another local, a slice of another array) are checked apart,
+// and their C is the same where their calls are of specializations whose
+// C is the same: one C function stands for them all. Their classes are
+// refined from the function's, by those of the calls each body makes, in
+// order, until they hold. A function nested in another, or that another is
+// nested in, one in assembly or called from it, and one a return in a block
+// unwinds through, keeps a class of its own.
+fn share_specializations() {
+    let n = ctx.specializations.len;
+    let calls = ctx.share_calls;
+    let first = ctx.share_first;
+    let class = ctx.share_class;
+    let next = ctx.share_next;
+    let table = ctx.share_table;
+    // Which have children: those whose frames another's names.
+    var parents: bool[>..<] = [];
+    parents.resize(n, false);
+    for spec in ctx.specializations {
+        let parent = symbol_function(spec.symbol).past;
+        if parent > 0 && parent - 1 < parents.len { parents[parent - 1] = true; }
+    }
+    for spec, i in ctx.specializations {
+        first.push(calls.len);
+        let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
+        // A foreign function's are all the same: its C name.
+        let alone = decl.flags & 2 == 0 && (spec.assembly || spec.called_from_assembly || spec.instance || spec.unwinds > 0 || spec.unwind_target || symbol_function(spec.symbol).past > 0 || (i < parents.len && parents[i]) || spec.body.past == 0);
+        class.push(if alone { ctx.symbols.len + i } else { spec.symbol });
+        if !alone && decl.flags & 2 == 0 { share_calls_of(spec.body); }
+        next.push(0);
+    }
+    first.push(calls.len);
+    var size = 1;
+    while size < 2 * n + 2 { size *= 2; }
+    table.resize(size, 0);
+    var classes = -1;
+    loop {
+        for k in size { table[k] = 0; }
+        var count = 0;
+        for i in n {
+            if i + 1 >= first.len || i >= class.len || i >= next.len { break; }
+            var h: u64 = (class[i] as! u64) * 1099511628211;
+            for k in first[i]..first[i + 1] {
+                if k < 0 || k >= calls.len { continue; }
+                let callee = calls[k];
+                if callee >= 0 && callee < class.len { h = (h ^ (class[callee] as! u64)) * 1099511628211; }
+            }
+            var slot = (h % (size as u64)) as i64;
+            var found = false;
+            while slot >= 0 && slot < table.len && table[slot] != 0 {
+                let r = table[slot] - 1;
+                if share_same_key(r, i) && r >= 0 && r < next.len { next[i] = next[r]; found = true; break; }
+                slot = (slot + 1) % size;
+            }
+            if !found && slot >= 0 && slot < table.len { table[slot] = i + 1; next[i] = count; count++; }
+        }
+        for i in n { if i < class.len && i < next.len { class[i] = next[i]; } }
+        if count == classes { break; }
+        classes = count;
+    }
+    // Each stands for itself, or the first one made of its class.
+    let rep = ctx.share_rep;
+    var seen: i64[>..<] = [];
+    seen.resize(n, -1);
+    for spec, i in ctx.specializations {
+        let c = if i < class.len { class[i] } else { -1 };
+        var r = i as SpecId;
+        if c >= 0 && c < seen.len { let earlier = seen[c]; if earlier < 0 { seen[c] = i; } else if earlier < ctx.specializations.len { r = earlier as SpecId; } }
+        rep.push(r);
+    }
+}
+// The specializations a body calls, in order, onto ctx.share_calls: what
+// its C names, but nested functions' bodies and blocks' own, which are not
+// its C.
+recursive fn share_calls_of(part: MaybeNode) {
+    if part.past == 0 { return; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_FUNCTION || x.tag == N_FUNVAL { return; }
+    if x.tag == N_CALL && x.callee.past > 0 && (x.builtin == 0 || x.builtin == BUILTIN_FUNVAL_CALL || x.builtin == BUILTIN_FUNVAL_BINDING) { ctx.share_calls.push(x.callee.past - 1); }
+    share_calls_of(x.a); share_calls_of(x.b); share_calls_of(x.c);
+    var e = x.first.past;
+    while e > 0 { share_calls_of(some_node(ctx.edges[e - 1].value)); e = ctx.edges[e - 1].next.past; }
+}
+// Whether two specializations are alike in their classes and their calls'.
+fn share_same_key(a: i64, b: i64) -> bool {
+    let class = ctx.share_class; let first = ctx.share_first; let calls = ctx.share_calls;
+    if a < 0 || b < 0 || a >= class.len || b >= class.len || a + 1 >= first.len || b + 1 >= first.len { return false; }
+    if class[a] != class[b] || first[a + 1] - first[a] != first[b + 1] - first[b] { return false; }
+    for k in first[a + 1] - first[a] {
+        let ka = first[a] + k; let kb = first[b] + k;
+        if ka < 0 || kb < 0 || ka >= calls.len || kb >= calls.len { return false; }
+        let ca = calls[ka]; let cb = calls[kb];
+        if ca < 0 || cb < 0 || ca >= class.len || cb >= class.len || class[ca] != class[cb] { return false; }
+    }
+    return true;
 }
 // The specialization whose activation holds a symbol, or a function's own.
 fn symbol_function(symbol: SymbolId) -> MaybeSpec { return ctx.scopes[ctx.symbols[symbol].scope].function; }
@@ -853,7 +954,7 @@ fn c_frames() {
     emit(";\n");
     for spec, i in ctx.specializations {
         let id = i as SpecId;
-        if ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)].flags & 2 != 0 { continue; }
+        if ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)].flags & 2 != 0 || shared(id) != id { continue; }
         let parent = symbol_function(spec.symbol).past;
         emit(str("struct gg_frame_", id, " {\n  int64_t base;\n"));
         if parent > 0 { emit(str("  struct gg_frame_", parent - 1, " *parent;\n")); }
@@ -907,7 +1008,7 @@ fn c_result() -> CValue {
 fn emit_function(id: SpecId) {
     let spec = ctx.specializations[id]; let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
     let result = the_type(spec.result);
-    if decl.flags & 2 != 0 || spec.assembly { return; }
+    if decl.flags & 2 != 0 || spec.assembly || shared(id) != id { return; }
     now.c_function = some_spec(id); now.c_slots = spec.c_slots;
     let declaration_start = ctx.c_declarations.len;
     let signature_start = ctx.c_output.len;
@@ -1011,6 +1112,7 @@ fn c_extern_prototypes() {
 }
 fn generate_c() {
     prepare_emission();
+    share_specializations();
     ctx.c_final.append(runtime_source()); ctx.c_final.push('\n');
     // The frame a return in a block leaves to, while the calls in between
     // return (spec 7.6).

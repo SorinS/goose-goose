@@ -25,7 +25,8 @@ fn c_format_prototypes() {
     emit("static void gg_quote(gg_reference out,gg_slice text) { int64_t i; unsigned char c; gg_append(out,\"\\\"\",1,1); for(i=0;i<text.len;i++){c=((unsigned char*)text.data)[i]; if(c=='\\\"'||c=='\\\\'){gg_append(out,\"\\\\\",1,1);gg_append(out,&c,1,1);} else if(c=='\\n')gg_append(out,\"\\\\n\",2,1);else if(c=='\\r')gg_append(out,\"\\\\r\",2,1);else if(c=='\\t')gg_append(out,\"\\\\t\",2,1);else gg_append(out,&c,1,1);}gg_append(out,\"\\\"\",1,1);}\n");
     for t, i in ctx.types {
         let id = i as TypeId;
-        if t.kind == T_VOID || t.kind == T_BOTTOM { continue; }
+        // A function value is never compared or printed.
+        if t.kind == T_VOID || t.kind == T_BOTTOM || t.kind == T_FUNCTION { continue; }
         emit(str("static uint8_t gg_eq_", id, "(", c_type(id), " a, ", c_type(id), " b);\n"));
         emit(str("static uint8_t gg_equal_elements_", id, "(gg_slice a, gg_slice b);\n"));
         emit(str("static void gg_render_", id, "(gg_reference out, ", c_type(id), " *value, int64_t base);\n"));
@@ -34,7 +35,7 @@ fn c_format_prototypes() {
 fn c_format_helpers() {
     for t, i in ctx.types {
         let id = i as TypeId;
-        if t.kind == T_VOID || t.kind == T_BOTTOM { continue; }
+        if t.kind == T_VOID || t.kind == T_BOTTOM || t.kind == T_FUNCTION { continue; }
         // Several results, some not fixed-size, are never compared or
         // printed: they are no value of the program's.
         if tuple_nonfixed(id) {

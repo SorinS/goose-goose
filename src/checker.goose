@@ -61,10 +61,15 @@ struct Specialization {
     // in a block leaves this one (its frame then holds the result).
     unwinds: UnwindEnd = 0 as UnwindEnd,
     unwind_target: bool = false,
+    // The function's specialization made after this one (Symbol's specs).
+    next_same: SpecEnd = 0 as SpecEnd,
+    // The checked calls its body makes, chained by their next_from
+    // (link_calls), once all bodies are checked.
+    calls_from: CallEnd = 0 as CallEnd,
 }
 // The functions a call may unwind to, a list per specialization.
 struct Unwind { target: SpecId, next: UnwindEnd = 0 as UnwindEnd }
-struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId, caller: MaybeSpec = MaybeSpec {}, statement: i64 = 0 }
+struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId, caller: MaybeSpec = MaybeSpec {}, statement: i64 = 0, next_from: CallEnd = 0 as CallEnd }
 // What a for loop walks, live for its whole body (spec 5.2, 6.5): its type,
 // what it may view, and the loop's scope.
 struct LiveView { over: NodeId, scope: ScopeId }
@@ -2864,28 +2869,36 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         p = ctx.edges[p - 1].next.past;
     }
     check_distinct(symbol, decl, call);
+    // What each argument gives its parameter, which a specialization of the
+    // function made for the same is to have (below), in ctx.given, which
+    // nothing checked meanwhile overwrites.
+    let given = given_by(symbol, params, arguments);
     // A provisional record closes recursion before the body is checked.
-    for existing, i in ctx.specializations {
+    // The function's own, in the order they were made.
+    var next_spec = ctx.symbols[symbol].first_spec;
+    while next_spec > 0 {
+        let i = next_spec - 1;
+        next_spec = ctx.specializations[i].next_same;
+        let existing = ctx.specializations[i];
         if existing.symbol == symbol {
             let same_id = i as SpecId;
             var same = true;
             var pe = ctx.nodes[existing.parameters].first.past;
-            var ae = arguments.past;
-            while pe > 0 && ae > 0 {
+            var k = 0;
+            while pe > 0 && k < given && k < ctx.given.len && same {
                 let ps = ctx.symbols[the_symbol(ctx.nodes[ctx.edges[pe - 1].value].symbol)];
-                let pt = the_type(ps.ty);
-                let av = value_of(ctx.edges[ae - 1].value);
-                if ps.growshrink != av.growshrink && !(existing.state == 1 && !av.growshrink) { same = false; }
-                if ctx.types[pt].kind == T_REFERENCE || ctx.types[pt].kind == T_SLICE {
-                    if ps.root != parameter_root(pt, av) { same = false; }
-                    if ctx.types[pt].flags & 1 == 0 && ps.readonly != argument_readonly(pt, ctx.edges[ae - 1].value) { same = false; }
-                } else if contains_view(pt) && ps.held != av.held {
+                let g = ctx.given[k];
+                if ps.growshrink != g.growshrink && !(existing.state == 1 && !g.growshrink) { same = false; }
+                if g.kind == 1 || g.kind == 2 {
+                    if ps.root != g.root { same = false; }
+                    if g.kind == 2 && ps.readonly != g.readonly { same = false; }
+                } else if g.kind == 3 && ps.held != g.held {
                     // A holder passed by value can contain longer-lived views
                     // than the body's conservative bound, including literals.
                     // Array references still retain their storage identity.
-                    if existing.state != 1 || !root_outlives(av.held, ps.held) { same = false; }
+                    if existing.state != 1 || !root_outlives(g.held, ps.held) { same = false; }
                 }
-                pe = ctx.edges[pe - 1].next.past; ae = ctx.edges[ae - 1].next.past;
+                pe = ctx.edges[pe - 1].next.past; k++;
             }
             if existing.state != 1 { if !same { continue; } recheck_nested(same_id); return same_id; }
             if !same { error_at(ctx.nodes[the_node(call)].token, "not supported by goose-goose yet: recursive arguments broaden reference provenance"); }
@@ -2933,6 +2946,10 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     let specialized_params = clone_tree(params);
     ctx.specializations.push(Specialization { symbol: symbol, body: body, scope: scope, result: result, state: 1, parameters: specialized_params, caller: now.checking_function });
     let id = (ctx.specializations.len - 1) as SpecId;
+    let added = ctx.specializations.len as SpecEnd;
+    let last = ctx.symbols[symbol].last_spec;
+    if last > 0 { ctx.specializations[last - 1].next_same = added; } else { ctx.symbols[symbol].first_spec = added; }
+    ctx.symbols[symbol].last_spec = added;
     ctx.scopes[scope].function = some_spec(id);
     p = ctx.nodes[specialized_params].first.past; actual = arguments.past;
     while p > 0 {
@@ -2973,6 +2990,32 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     ctx.specializations[id].state = 2;
     ctx.specializations[id].revision = now.view_revision;
     return id;
+}
+// What a call's arguments give a function's parameters (check_function), in
+// ctx.given from its start: whether each may view a grow-shrink array; for
+// a reference or slice (kind 1, 2 where not const), where it points and
+// whether it is read-only; for a holder by value (3), what it holds. The
+// count of them.
+struct Given { kind: i64, growshrink: bool, root: MaybeSymbol, readonly: bool, held: MaybeSymbol }
+fn given_by(symbol: SymbolId, params: NodeId, arguments: MaybeEdge) -> i64 {
+    var count = 0;
+    var p = ctx.nodes[params].first.past; var a = arguments.past;
+    while p > 0 && a > 0 {
+        let expected = resolve_type(the_node(ctx.nodes[ctx.edges[p - 1].value].a), ctx.symbols[symbol].scope);
+        let arg = ctx.edges[a - 1].value;
+        let v = value_of(arg);
+        let k = ctx.types[expected].kind;
+        var g = Given { kind: 0, growshrink: v.growshrink, root: MaybeSymbol {}, readonly: false, held: MaybeSymbol {} };
+        if k == T_REFERENCE || k == T_SLICE {
+            g.kind = if ctx.types[expected].flags & 1 == 0 { 2 } else { 1 };
+            g.root = parameter_root(expected, v);
+            g.readonly = argument_readonly(expected, arg);
+        } else if contains_view(expected) { g.kind = 3; g.held = v.held; }
+        if count >= 0 && count < ctx.given.len { ctx.given[count] = g; } else { ctx.given.push(g); }
+        count++;
+        p = ctx.edges[p - 1].next.past; a = ctx.edges[a - 1].next.past;
+    }
+    return count;
 }
 // `distinct` parameters (spec 7.1): each holds a reference or a slice; at a
 // call, no other argument may reach what a distinct one does, by goose's
@@ -3150,6 +3193,7 @@ fn check_program() {
     check_index_types();
     // A call is into a recursive cycle where its callee reaches its caller:
     // where both are in one strongly connected component of the calls.
+    link_calls();
     var stack: SpecId[>..<] = [];
     var counter = 0;
     var components = 0;
@@ -3228,10 +3272,10 @@ recursive fn stable_array_path(n: NodeId) -> bool {
 recursive fn strong_connect(v: SpecId, stack: SpecId[>..<]&, counter: i64&, components: i64&) {
     ctx.specializations[v].scc_index = counter; ctx.specializations[v].scc_low = counter; counter++;
     stack.push(v); ctx.specializations[v].scc_on = true;
-    let caller = some_spec(v);
-    for call in ctx.checked_calls {
-        if ctx.scopes[call.scope].function != caller { continue; }
-        let w = call.callee;
+    var c = ctx.specializations[v].calls_from;
+    while c > 0 {
+        let w = ctx.checked_calls[c - 1].callee;
+        c = ctx.checked_calls[c - 1].next_from;
         if ctx.specializations[w].scc_index < 0 {
             strong_connect(w, stack, counter, components);
             if ctx.specializations[w].scc_low < ctx.specializations[v].scc_low { ctx.specializations[v].scc_low = ctx.specializations[w].scc_low; }
@@ -3250,9 +3294,21 @@ recursive fn reaches_function(from: SpecId, target: SpecId, visit: i64) -> bool 
     if from == target { return true; }
     if ctx.specializations[from].visit == visit { return false; }
     ctx.specializations[from].visit = visit;
-    let caller = some_spec(from);
-    for call in ctx.checked_calls { if ctx.scopes[call.scope].function == caller && reaches_function(call.callee, target, visit) { return true; } }
+    var c = ctx.specializations[from].calls_from;
+    while c > 0 {
+        if reaches_function(ctx.checked_calls[c - 1].callee, target, visit) { return true; }
+        c = ctx.checked_calls[c - 1].next_from;
+    }
     return false;
+}
+// Each specialization's checked calls, chained from its calls_from.
+fn link_calls() {
+    for k in ctx.checked_calls.len {
+        let caller = ctx.scopes[ctx.checked_calls[k].scope].function.past;
+        if caller == 0 { continue; }
+        ctx.checked_calls[k].next_from = ctx.specializations[caller - 1].calls_from;
+        ctx.specializations[caller - 1].calls_from = (k + 1) as CallEnd;
+    }
 }
 recursive fn initialization_order(file: SourceId) {
     if ctx.sources[file].visited { return; }

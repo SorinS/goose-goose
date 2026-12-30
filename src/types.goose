@@ -88,6 +88,14 @@ struct Symbol {
     written: MaybeToken = MaybeToken {},
     // The symbol of the same scope added before it (Scope's chain).
     earlier: SymbolEnd = 0 as SymbolEnd,
+    // A function's first and last specializations, which chain the others
+    // in the order they were made (Specialization's next_same), so that a
+    // call looks among its own.
+    first_spec: SpecEnd = 0 as SpecEnd,
+    last_spec: SpecEnd = 0 as SpecEnd,
+    // A global's, the global of its name's bucket added before it
+    // (ctx.global_names), so that a lookup walks the globals of its name's.
+    same_bucket: SymbolEnd = 0 as SymbolEnd,
 }
 
 // The first scope and the first type, which register_declarations makes.
@@ -192,21 +200,47 @@ fn scope_new(parent: MaybeScope, function: MaybeSpec) -> ScopeId {
     return id as ScopeId;
 }
 fn find_symbol(token: TokenId, ns: MaybeToken, scope: ScopeId, kind: i64) -> MaybeSymbol {
-    var i = ctx.scopes[scope].last;
+    var i = first_named(scope, token);
     while i > 0 {
         let s = ctx.symbols[i - 1];
         if (kind == 0 || s.kind == kind) && same_name(s.token, token) && (scope != 0 || same_namespace(s.ns, ns)) { return MaybeSymbol { i }; }
-        i = s.earlier;
+        i = if scope == 0 { s.same_bucket } else { s.earlier };
     }
     return MaybeSymbol {};
+}
+// The global scope's symbols are bucketed by their names' hashes too: a
+// lookup there walks the bucket of its name, the latest first, as its scope's
+// chain would those of the name.
+const NAME_BUCKETS = 65536;
+fn name_bucket(text: const u8[:]) -> i64 {
+    var h: u64 = 2166136261;
+    for c in text { h = (h ^ c) * 16777619; }
+    return (h & 65535) as i64;
+}
+// Where a walk of a scope's symbols of a name begins (find_symbol), the
+// next by `earlier`, or in the global scope by `same_bucket`.
+fn first_named(scope: ScopeId, token: TokenId) -> SymbolEnd {
+    if scope != 0 { return ctx.scopes[scope].last; }
+    let b = name_bucket(ctx.tokens[token].text);
+    if b >= 0 && b < ctx.global_names.len { return ctx.global_names[b]; }
+    return 0 as SymbolEnd;
+}
+fn next_named(scope: ScopeId, s: SymbolId) -> SymbolEnd {
+    return if scope == 0 { ctx.symbols[s].same_bucket } else { ctx.symbols[s].earlier };
 }
 // A symbol added to the table and to its scope's chain.
 fn add_symbol(symbol: Symbol) -> SymbolId {
     var s = symbol;
     s.earlier = ctx.scopes[symbol.scope].last;
+    let b = name_bucket(ctx.tokens[symbol.token].text);
+    if symbol.scope == 0 {
+        while ctx.global_names.len < NAME_BUCKETS { ctx.global_names.push(0 as SymbolEnd); }
+        if b >= 0 && b < ctx.global_names.len { s.same_bucket = ctx.global_names[b]; }
+    }
     ctx.symbols.push(s);
     let added = ctx.symbols.len as SymbolEnd;
     ctx.scopes[symbol.scope].last = added;
+    if symbol.scope == 0 && b >= 0 && b < ctx.global_names.len { ctx.global_names[b] = added; }
     return (added - 1) as SymbolId;
 }
 fn lookup(n: NodeId, scope: ScopeId, kind: i64) -> MaybeSymbol {

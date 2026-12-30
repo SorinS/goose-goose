@@ -249,8 +249,9 @@ recursive fn resolve_overload(selected: SymbolId, call: NodeId, scope: ScopeId) 
     // The overloads are the selected symbol's scope's, walked by its chain.
     let limit = ctx.symbols.len;
     var count = 0;
-    var c = ctx.scopes[ctx.symbols[selected].scope].last;
-    while c > 0 { if overload_member((c - 1) as SymbolId, selected) { count++; } c = ctx.symbols[c - 1].earlier; }
+    let home = ctx.symbols[selected].scope;
+    var c = first_named(home, ctx.symbols[selected].token);
+    while c > 0 { if overload_member((c - 1) as SymbolId, selected) { count++; } c = next_named(home, (c - 1) as SymbolId); }
     if count == 1 { return the_symbol(specialize_signature(selected, call, scope, false)); }
     let arguments = ctx.nodes[call].first; let call_flags = ctx.nodes[call].flags;
     var e = arguments.past;
@@ -260,10 +261,10 @@ recursive fn resolve_overload(selected: SymbolId, call: NodeId, scope: ScopeId) 
     }
     ctx.nodes[call].flags |= 512;
     var best = MaybeSymbol {}; var best_tier = 3; var ambiguous = false;
-    var next = ctx.scopes[ctx.symbols[selected].scope].last;
+    var next = first_named(home, ctx.symbols[selected].token);
     while next > 0 {
         let candidate = (next - 1) as SymbolId;
-        next = ctx.symbols[candidate].earlier;
+        next = next_named(home, candidate);
         if candidate >= limit || !overload_member(candidate, selected) { continue; }
         let original = ctx.nodes[the_node(ctx.symbols[candidate].decl)];
         if !arity_fits(the_node(original.a), call) { continue; }

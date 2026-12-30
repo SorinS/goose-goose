@@ -15,12 +15,24 @@ root struct Compiler {
     fielddefs: Field[>..] = [],
     scopes: Scope[>..] = [],
     symbols: Symbol[>..] = [],
+    global_names: SymbolEnd[>..] = [],
     function_instances: FunctionInstance[>..] = [],
     specializations: Specialization[>..] = [],
     checked_calls: CheckedCall[>..] = [],
     unwinds: Unwind[>..] = [],
     // The specializations whose bodies are being checked, innermost last.
     check_stack: SpecId[>..] = [],
+    // What a call's arguments give the parameters (check_function's given_by).
+    given: Given[>..] = [],
+    // share_specializations's: the calls of each body, where each body's
+    // begin, the classes, a table of them, and the specialization whose C
+    // stands for each.
+    share_calls: i64[>..<] = [],
+    share_first: i64[>..<] = [],
+    share_class: i64[>..<] = [],
+    share_next: i64[>..<] = [],
+    share_table: i64[>..<] = [],
+    share_rep: SpecId[>..<] = [],
     shrinks: Shrink[>..] = [],
     held_edges: HeldEdge[>..] = [],
     carried: Carried[>..] = [],
@@ -136,6 +148,7 @@ type SpecEnd = u32 upto ctx.specializations;
 type ShrinkEnd = u32 upto ctx.shrinks;
 type ValueEnd = u32 upto ctx.ir_values;
 type UnwindEnd = u32 upto ctx.unwinds;
+type CallEnd = u32 upto ctx.checked_calls;
 struct MaybeToken { past: TokenEnd = 0 as TokenEnd }
 struct MaybeNode { past: NodeEnd = 0 as NodeEnd }
 struct MaybeEdge { past: EdgeEnd = 0 as EdgeEnd }
