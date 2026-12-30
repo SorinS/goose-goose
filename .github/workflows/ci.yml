@@ -1,7 +1,9 @@
 # goose-goose's bootstrap on Linux x86-64 and macOS arm64, with goose's
 # v2026.6 release (checked against its SHA256SUMS) as the host compiler, and
 # on Linux the differential test of the assembly backend, whose NASM files
-# nasm assembles and run there natively. goosetests runs goose's own test
+# goose-asm assembles (make builds v0.4.0 from its tag; nasm stays installed
+# for ASM=nasm), with line tables and unwind information, and run there
+# natively. goosetests runs goose's own test
 # suite through stage 1, at the goose commit tests/goosetests.baseline was
 # made against; on macOS its assembly path runs only where Rosetta does,
 # which it finds out itself. make bench runs on Linux in report-only mode,
