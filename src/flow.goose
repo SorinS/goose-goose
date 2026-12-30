@@ -2146,15 +2146,36 @@ fn flow_needs_cl() -> bool {
 // staying in C.
 fn flow_color(cl: bool) -> bool {
     let count = ctx.ir_vars.len - now.flow_vars;
-    // The variables live across a call, and whether any division is left.
+    // The variables live across a call, and (B2.5) those live across a
+    // division, which writes rax and rdx: live out of a block that divides,
+    // or read in it after its first division. One read only before (the
+    // dividend, last read there) may live in rax or rdx: tests/b5/
+    // inline_panic's index_first moved its dividend twice, out of rdx into
+    // another register and then into eax, where clang moves it once.
     var across = VarSet {};
-    var divides = false;
+    var divided = VarSet {};
     for b in now.flow_blocks..ctx.ir_blocks.len {
         let blk = ctx.ir_blocks[b];
         if !blk.reached { continue; }
         if ctx.ir_values[blk.last].op == IR_CALL && blk.target >= 0 { across = vs_union(across, ctx.ir_blocks[blk.target].live_in); }
+        var first_div = -1;
         var i = blk.first;
-        while i <= blk.last { let op = ctx.ir_values[i].op; if op == IR_UDIV || op == IR_UMOD { divides = true; } i++; }
+        while i <= blk.last { let op = ctx.ir_values[i].op; if (op == IR_UDIV || op == IR_UMOD) && first_div < 0 { first_div = i; } i++; }
+        if first_div < 0 { continue; }
+        divided = vs_union(divided, blk.live_out);
+        i = first_div;
+        while i <= blk.last {
+            let x = ctx.ir_values[i];
+            // A result no later block reads is no read (an inlined callee's
+            // parameters kept at the block's end).
+            if x.op == IR_KEEP && i < blk.last && !live_out_of(b, now.flow_vars + x.index) { i++; continue; }
+            for o in [x.a, x.b, x.c] {
+                if o.past == 0 { continue; }
+                let g = ctx.ir_values[the_value(o)];
+                if g.op == IR_GET && (i > first_div || the_value(o) as i64 > first_div) { divided = vs_with(divided, now.flow_vars + g.index); }
+            }
+            i++;
+        }
     }
     now.flow_slots = 0;
     // The order the variables take registers in: their own, unless more of
@@ -2318,7 +2339,7 @@ fn flow_color(cl: bool) -> bool {
             var barred = 0;
             if cl { barred |= 1 << RCX; }
             if vs_has(across, v) { barred |= (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << RSI) | (1 << RDI) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11); }
-            if divides { barred |= (1 << RAX) | (1 << RDX); }
+            if vs_has(divided, v) { barred |= (1 << RAX) | (1 << RDX); }
             var pick = -1;
             // The registers soft conflicts leave first, then any.
             for pass in 2 {
