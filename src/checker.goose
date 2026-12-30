@@ -1241,6 +1241,105 @@ fn whole_use_error(at: TokenId, place: SymbolId, used: SymbolId, through: MaybeS
     if used == place { error_at(at, str("cannot use ", array, " in the value assigned to ", array, ": ", after)); }
     error_at(at, str("cannot use ", name, " in the value assigned to ", array, ": ", name, " may refer to ", array, ", and ", after));
 }
+// A value not fixed-size that a call or a copy makes, appended to a
+// resizable array, is built in that array (spec 4.2): nothing in the value
+// may grow, shrink or assign the array, nor any function it calls. The
+// array is a variable's: a local's, which only a nested function can name
+// besides the value; or a global's, or one a reference reaches, which may
+// be any array of its type that a function can name (wide).
+fn check_appended_construction(receiver: NodeId, array: Value, value: NodeId) {
+    if ctx.nodes[receiver].tag != N_NAME || array.root.past == 0 { error_at(ctx.nodes[value].token, "not supported by goose-goose yet: a constructed array appended to an array other than a variable's"); }
+    let place = the_symbol(array.root);
+    let decl = ctx.symbols[place].decl;
+    let wide = ctx.symbols[place].scope == 0 || array.inexact || (decl.past > 0 && ctx.nodes[the_node(decl)].tag == N_PARAM && ctx.types[symbol_type(place)].kind == T_REFERENCE);
+    now.visit++;
+    construction_uses(value, place, array.ty, wide, now.visit, MaybeSpec {}, receiver);
+}
+// What in a value appended to an array may change it (check_appended_
+// construction): a growth or a shrink of it by a builtin, in goose's words;
+// any other use of it, or of what may refer to it, by the value or by a
+// function it calls (through), is not supported yet, but reads: its length
+// or capacity, an element or a slice of it read, a loop over it, printing
+// it, passing it to a slice parameter.
+recursive fn construction_uses(n: NodeId, place: SymbolId, ty: TypeId, wide: bool, visit: i64, through: MaybeSpec, receiver: NodeId) {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNCTION { return; }
+    if x.tag == N_CALL && through.past == 0 && ((x.builtin >= 10 && x.builtin <= 14) || x.builtin == 22) {
+        let target = if x.builtin == 22 { first_child(n) } else { ctx.nodes[the_node(x.a)].a };
+        if target.past > 0 && names_array(the_node(target), place, ty, false) { construction_error(x.token, x.builtin, the_node(target), receiver); }
+    }
+    if x.tag == N_NAME && names_array(n, place, ty, wide) {
+        let what = if through.past > 0 { "a function called in the value appended to an array that may use the array" } else { "a value appended to an array that uses the array" };
+        error_at(x.token, str("not supported by goose-goose yet: ", what));
+    }
+    // Reads of it.
+    let read = x.a.past > 0 && names_array(the_node(x.a), place, ty, wide);
+    if x.tag == N_MEMBER && read && (ctx.tokens[x.token].text == "len" || ctx.tokens[x.token].text == "cap") { return; }
+    if (x.tag == N_INDEX || x.tag == N_SLICE) && read {
+        if x.b.past > 0 { construction_uses(the_node(x.b), place, ty, wide, visit, through, receiver); }
+        if x.c.past > 0 { construction_uses(the_node(x.c), place, ty, wide, visit, through, receiver); }
+        return;
+    }
+    if x.tag == N_FOR && x.b.past > 0 && names_array(the_node(x.b), place, ty, wide) {
+        if x.c.past > 0 { construction_uses(the_node(x.c), place, ty, wide, visit, through, receiver); }
+        return;
+    }
+    var params = MaybeEdge {};
+    if x.tag == N_CALL && x.callee.past > 0 {
+        let callee = the_spec(x.callee);
+        params = ctx.nodes[ctx.specializations[callee].parameters].first;
+        let by = if through.past > 0 { through } else { x.callee };
+        let nested = ctx.symbols[ctx.specializations[callee].symbol].scope != 0;
+        if (wide || nested) && ctx.specializations[callee].state == 1 { error_at(x.token, "not supported by goose-goose yet: a value appended to an array that calls into a recursive cycle still being checked"); }
+        let body = ctx.specializations[callee].body;
+        if (wide || nested) && ctx.specializations[callee].visit != visit && body.past > 0 {
+            ctx.specializations[callee].visit = visit;
+            construction_uses(the_node(body), place, ty, wide, visit, by, receiver);
+        }
+    }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 { construction_uses(the_node(sub), place, ty, wide, visit, through, receiver); } }
+    var e = x.first.past;
+    var first = true;
+    while e > 0 {
+        let arg = ctx.edges[e - 1].value;
+        // An argument a slice parameter takes, or one printed (not the
+        // builder format writes), is read.
+        var reads = false;
+        let p = params.past;
+        if p > 0 { reads = ctx.types[symbol_type(the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol))].kind == T_SLICE; params = ctx.edges[p - 1].next; }
+        if x.tag == N_CALL && (x.builtin == 20 || x.builtin == 21 || (x.builtin == 22 && !first)) { reads = true; }
+        if !(reads && names_array(arg, place, ty, wide)) { construction_uses(arg, place, ty, wide, visit, through, receiver); }
+        first = false;
+        e = ctx.edges[e - 1].next.past;
+    }
+}
+// Whether a node is a variable that may be the array place names, or
+// refer to it (may_name_array).
+fn names_array(n: NodeId, place: SymbolId, ty: TypeId, wide: bool) -> bool {
+    return ctx.nodes[n].tag == N_NAME && ctx.nodes[n].symbol.past > 0 && may_name_array(the_symbol(ctx.nodes[n].symbol), place, ty, wide);
+}
+// Whether a variable may be the array place names, or refer to it: the
+// array itself, a reference rooted there, a holder of what refers there;
+// where the array may be any of its type, a global of that type or any
+// reference to one.
+fn may_name_array(s: SymbolId, place: SymbolId, ty: TypeId, wide: bool) -> bool {
+    if s == place { return true; }
+    if ctx.symbols[s].kind != 2 || ctx.symbols[s].ty.past == 0 { return false; }
+    let t = symbol_type(s);
+    if ctx.types[t].kind == T_REFERENCE && ctx.symbols[s].root == some_symbol(place) { return true; }
+    if ctx.symbols[s].held == some_symbol(place) && contains_view(t) { return true; }
+    if !wide { return false; }
+    return (ctx.symbols[s].scope == 0 && t == ty) || (ctx.types[t].kind == T_REFERENCE && ctx.types[t].element == some_type(ty));
+}
+// goose's words for a builtin that grows or shrinks the array a value is
+// being built in, by its own name.
+fn construction_error(at: TokenId, builtin: i64, target: NodeId, receiver: NodeId) {
+    let name = ctx.tokens[ctx.nodes[target].token].text;
+    let into = ctx.tokens[ctx.nodes[receiver].token].text;
+    let action = if builtin == 10 { str("push into ", name) } else if builtin == 11 { str("append to ", name) } else if builtin == 12 { str("resize ", name) } else if builtin == 13 { str("clear ", name) } else if builtin == 14 { str("pop ", name) } else { str("format into ", name) };
+    let effect = if builtin == 10 || builtin == 11 || builtin == 22 { "the growth would land inside it" } else { "the shrink would free the storage it is built in" };
+    error_at(at, str("cannot ", action, ": the run appended to ", into, " is still under construction, and ", effect, " (§1.3)"));
+}
 // A variable of the function being checked, declared in its body.
 fn own_local(root: MaybeSymbol) -> bool {
     if root.past == 0 || now.checking_function.past == 0 { return false; }
@@ -1487,7 +1586,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
             if count != 1 { error_at(token, "append takes one array or slice"); }
             let arg = the_node(first_child(n)); let v = decay(check_expression(arg, scope, array_type(element, 3, -1)));
             if element_type(v.ty) != some_type(element) { error_at(ctx.nodes[arg].token, "append element type mismatch"); }
-            if ctx.types[v.ty].size_class == 2 && v.place.past == 0 && !bounded { error_at(ctx.nodes[arg].token, "not supported by goose-goose yet: constructed append result analysis"); }
+            if ctx.types[v.ty].size_class > 0 && v.place.past == 0 && !bounded { check_appended_construction(the_node(ctx.nodes[callee].a), array, arg); }
             store_in_array(Value { ty: element, root: v.held, held: v.held }, array, scope, token); ctx.nodes[n].builtin = 11;
         } else if name == "resize" {
             if count < 1 || count > 2 { error_at(token, "resize takes a length and optional fill"); }

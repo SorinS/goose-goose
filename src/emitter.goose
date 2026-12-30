@@ -444,7 +444,13 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
             return CValue { code: save_text(str("((", c_type(element), " *)(", array.code, ").base) + (", array.code, ").len - 1")), ty: ty };
         }
         if builtin == 11 {
-            let v = snapshot(c_expression(the_node(arg))); let view = c_view(v);
+            // A non-fixed value made for the append (spec 4.2) is built in
+            // an array of its own, emptied first, then added.
+            var v = no_c_value();
+            let made = decay(value_of(the_node(arg)));
+            if stacked(made.ty) && made.place.past == 0 { v = c_array_temp(made.ty); c_open_array(v); c_into(the_node(arg), v); }
+            else { v = snapshot(c_expression(the_node(arg))); }
+            let view = c_view(v);
             emit(str("  gg_append(", ref, ", (", view, ").data, (", view, ").len, sizeof(", c_type(element), "));\n"));
         } else if builtin == 12 {
             let count = snapshot(c_decay(c_expression(the_node(arg))));
