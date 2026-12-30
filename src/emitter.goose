@@ -257,10 +257,12 @@ fn c_literal(s: const u8[:]) -> const u8[:] {
     }
     result.push('"'); return save_text(result);
 }
+// A temporary array, alone on a stack of its own, opened empty each time
+// it is made: a loop's next turn makes it again over what the last left.
 fn c_array_temp(ty: TypeId) -> CValue {
     let name = temporary(ty); let slot = now.c_slots; now.c_slots++;
     let stack = save_text(str("gg_get_stack(frame.base + ", slot, ")"));
-    emit(str("  ", name, ".base = ", stack, "->base + ", stack, "->top; ", name, ".len = 0;\n"));
+    emit(str("  ", stack, "->top = 0; ", name, ".base = ", stack, "->base; ", name, ".len = 0;\n"));
     return CValue { code: name, ty: ty, address: save_text(str("&", name)), stack: stack };
 }
 
