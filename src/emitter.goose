@@ -429,6 +429,8 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         if builtin == 22 { return no_c_value(); }
         return out;
     }
+    // embed_file: the file's bytes, static data of their own (generate_c).
+    if builtin == 28 { return CValue { code: save_text(str("gg_view((void *)gg_embed_", x.bits, ", ", ctx.embeds[x.bits].data.len, ")")), ty: ty }; }
     if builtin == 27 {
         let name = temporary(ty); emit(str("  memset(&", name, ", 0, sizeof(", name, "));\n"));
         return CValue { code: name, ty: ty, address: save_text(str("&", name)) };
@@ -778,6 +780,13 @@ fn generate_c() {
     if now.asm_helpers & (1 << HELPER_DIVISION_BY_ZERO) != 0 { ctx.c_final.append("void gg_asm_division_by_zero(void) { gg_fail(\"division by zero\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_INDEX) != 0 { ctx.c_final.append("void gg_asm_index_out_of_bounds(void) { gg_fail(\"array index out of bounds\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_SLICE) != 0 { ctx.c_final.append("void gg_asm_slice_out_of_bounds(void) { gg_fail(\"slice out of bounds\"); }\n"); }
+    // The files embed_file reads, each once.
+    for e, k in ctx.embeds {
+        format(ctx.c_final, "static const unsigned char gg_embed_", k, "[", if e.data.len > 0 { e.data.len } else { 1 }, "] = {");
+        for c, i in e.data { if i % 32 == 0 { ctx.c_final.push('\n'); } format(ctx.c_final, c, ","); }
+        if e.data.len == 0 { ctx.c_final.push('0'); }
+        ctx.c_final.append("};\n");
+    }
     let type_start = ctx.c_output.len;
     for t, i in ctx.types { emit_type(i as TypeId); }
     c_format_helpers(); c_frames(); ctx.c_final.append(ctx.c_output[type_start..]);

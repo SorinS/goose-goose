@@ -64,6 +64,9 @@ recursive fn may_view(n: NodeId, root: MaybeSymbol) -> bool {
     let v = value_of(n);
     return v.root == root || v.held == root;
 }
+// A file embed_file reads when the program is compiled (spec 12), once
+// whatever calls name it: its path, as read, and its bytes.
+struct Embed { path: const u8[:], data: const u8[:] }
 // A nonfixed value a by-value parameter takes, built in a temporary of the
 // statement that makes the call (spec 4.1): a call into a recursive cycle
 // in that statement would find it live (spec 7.8).
@@ -1348,6 +1351,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         return check_call(n, scope);
     }
     let found = lookup(callee, scope, 3);
+    if found.past == 0 && !member && name == "embed_file" { return check_embed(n, scope); }
     if found.past == 0 {
         // goose's builtins (src/builtins.h) that goose-goose lacks.
         for builtin in ["hardware_threads", "thread_spawn", "thread_spawn_contained", "thread_wait", "qput", "qget", "qpoll", "qlimit", "move_from", "to_bytes", "bytes_of", "from_bytes", "embed_shader", "embed_file", "src_file", "src_line", "index_of", "range_index", "check_length", "chunk", "chunk_at", "pop_n", "alloc_index", "alloc_ref", "free", "alloc_slice", "realloc_slice", "free_slice", "take", "replace", "resume", "result"] {
@@ -1365,6 +1369,42 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     ctx.nodes[n].callee = some_spec(id);
     let spec = ctx.specializations[id];
     return Value { ty: the_type(spec.result), root: spec.result_root, readonly: spec.result_readonly, growshrink: spec.result_growshrink, inexact: spec.result_inexact, held: spec.result_root, fields: spec.result_fields };
+}
+// `embed_file(path)` (spec 12): the bytes of a file, read now, relative to
+// the file of the call, a view of static data. The path is a string
+// literal, or a `let` or `const` global initialized with one. The value's
+// bits are the file's place among ctx.embeds.
+fn check_embed(n: NodeId, scope: ScopeId) -> Value {
+    let token = ctx.nodes[n].token;
+    let count = child_count(n);
+    if count != 1 { error_at(token, str("embed_file takes 1 argument(s), ", count, " given")); }
+    let arg = the_node(first_child(n));
+    var literal = MaybeNode {};
+    if ctx.nodes[arg].tag == N_STRING { literal = some_node(arg); }
+    else if ctx.nodes[arg].tag == N_NAME {
+        let s = lookup(arg, scope, 2).past;
+        if s > 0 && ctx.symbols[s - 1].scope == 0 && ctx.symbols[s - 1].flags & 1 == 0 {
+            let values = ctx.nodes[the_node(ctx.symbols[s - 1].decl)].b;
+            if values.past > 0 && child_count(the_node(values)) == 1 {
+                let value = the_node(first_child(the_node(values)));
+                if ctx.nodes[value].tag == N_STRING { literal = some_node(value); }
+            }
+        }
+    }
+    if literal.past == 0 { error_at(ctx.nodes[arg].token, "embed_file takes a string literal, or a let or const global initialized with one"); }
+    let text = ctx.tokens[ctx.nodes[the_node(literal)].token].text;
+    let base = if is_absolute_source(text) { "" } else { directory(ctx.sources[ctx.tokens[token].file].path) };
+    let path = normalized(str(base, text));
+    var index = ctx.embeds.len;
+    for e, i in ctx.embeds { if e.path == path { index = i; } }
+    if index == ctx.embeds.len {
+        let name = own_text(path);
+        let begin = ctx.text_storage.len;
+        if !read_file(name, ctx.text_storage) { error_at(token, str("embed_file: cannot open ", text)); }
+        ctx.embeds.push(Embed { path: name, data: ctx.text_storage[begin..] });
+    }
+    ctx.nodes[n].builtin = 28;
+    return Value { ty: slice_type(byte_type(), true), readonly: true, bits: index as u64 };
 }
 // Whether rendering a type reaches a struct that a `format(out, value)` of
 // the program names as its second parameter's type (by name: refusing a
