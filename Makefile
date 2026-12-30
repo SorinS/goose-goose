@@ -18,14 +18,16 @@
 #
 # The backend writes NASM text, which ASM assembles: goose-asm, the default
 # everywhere (GOOSE_ASM, its binary, by default build/goose-asm, which make
-# builds from goose-asm's GOOSE_ASM_VERSION, v0.4.0, cloned from
-# GOOSE_ASM_GIT), as ELF, with DWARF line tables (-g -F dwarf) and unwind
-# information (--cfi). goose-asm writes no Mach-O, so on macOS difftest and
-# goosetests take the C path alone (-asm none) and bench times nothing.
-# ASM=nasm (NASM, its binary) is the opt-in way to the x86-64 Mach-O path,
-# on an Intel Mac or under Rosetta, where the C links it for x86-64 and
-# global symbols take a leading underscore; on Linux nasm writes ELF,
-# without unwind information. ASM_FLAGS overrides the flags.
+# builds from goose-asm's GOOSE_ASM_VERSION, v0.5.0, cloned from
+# GOOSE_ASM_GIT), with DWARF line tables (-g -F dwarf) and unwind
+# information (--cfi): as ELF on Linux, and on an Intel Mac as Mach-O (-asm
+# macho), where global symbols take a leading underscore and the C links it
+# for x86-64. Apple silicon runs no x86-64 code: there difftest and
+# goosetests take the C path alone (-asm none), bench times nothing and no
+# assembler is built; its own assembly comes with the AArch64 backend.
+# ASM=nasm (NASM, its binary) is an opt-in on either Mac (on Apple silicon
+# it runs under Rosetta), writing the same objects without unwind
+# information; nothing needs it. ASM_FLAGS overrides the flags.
 # The tests' and the bench's builds pass goose-goose GG_LINES (default
 # --lines: nasm's %line before each Goose line's instructions, the source
 # named as make names it, relative to this directory), so that the line
@@ -42,7 +44,7 @@ GOOSE_CRYPTO ?= ../goose-crypto.git
 # it cannot find.
 GOOSE_STDLIB ?= $(shell dir=$$(mktemp -d 2>/dev/null) && printf 'import goose_goose_probe;\nfn main() {}\n' > "$$dir/p.goose" && "$(GOOSE)" check "$$dir/p.goose" 2>&1 | sed -n 's|^ *\(.*\)/goose_goose_probe\.goose$$|\1|p' | while read d; do if [ -f "$$d/std.goose" ]; then echo "$$d"; fi; done | tail -n 1; rm -rf "$$dir")
 NASM  ?= nasm
-GOOSE_ASM_VERSION ?= v0.4.0
+GOOSE_ASM_VERSION ?= v0.5.0
 GOOSE_ASM_GIT ?= https://github.com/SorinS/goose-asm.git
 GOOSE_ASM ?= $(BUILD)/goose-asm
 GG_LINES ?= --lines
@@ -66,7 +68,11 @@ ASM ?= goose-asm
 ifeq ($(ASM),goose-asm)
 ASSEMBLER := $(GOOSE_ASM)
 ASM_DEP   := $(filter $(BUILD)/goose-asm,$(GOOSE_ASM))
+ifeq ($(shell uname -s),Darwin)
+ASM_FLAGS ?= -f macho64 --gprefix _ -g -F dwarf --cfi
+else
 ASM_FLAGS ?= -f elf64 -g -F dwarf --cfi
+endif
 else ifeq ($(ASM),nasm)
 ASSEMBLER := $(NASM)
 ASM_DEP   :=
@@ -79,12 +85,15 @@ else
 $(error ASM=$(ASM): use goose-asm or nasm)
 endif
 ASM_ARGS := -as "$(ASSEMBLER)" -asflags "$(ASM_FLAGS)"
-# goose-asm writes no Mach-O: on macOS the tests take the C path alone, and
-# nothing is assembled, or built to assemble.
+# On macOS the objects are Mach-O, linked for x86-64; Apple silicon runs no
+# x86-64 code, so there goose-asm's default is the C path alone, and nothing
+# is assembled, or built to assemble.
 ifeq ($(shell uname -s),Darwin)
-ifeq ($(ASM),goose-asm)
+ifeq ($(ASM)-$(shell uname -m),goose-asm-arm64)
 ASM_DEP   :=
 ASM_ARGS  := -asm none
+else
+ASM_ARGS  += -asm macho
 endif
 endif
 
