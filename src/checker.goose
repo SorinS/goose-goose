@@ -201,7 +201,7 @@ recursive fn holds_by_value(outer: TypeId, inner: TypeId, depth: i64) -> bool {
 fn views_grow_shrink(ty: TypeId, root: MaybeSymbol) -> bool {
     if root.past == 0 || !contains_view(ty) { return false; }
     let owner = ctx.types[decay(Value { ty: symbol_type(the_symbol(root)) }).ty];
-    return owner.kind == T_ARRAY && owner.flags == 4 && holds_view_of(ty, owner.element);
+    return owner.kind == T_ARRAY && owner.flags == 4 && (holds_view_of(ty, owner.element) || holds_view_of(ty, some_type(byte_type())));
 }
 fn check_stored_view(v: Value, token: TokenId) {
     if v.growshrink { error_at(token, "a value that may refer into a grow-shrink array cannot be stored in a container"); }
@@ -230,11 +230,15 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
         // A view's own target is its root, exactly unless merged; what a
         // holder or a view's target holds is bounded by its held owner.
         let view = ctx.types[ty].kind == T_SLICE || ctx.types[ty].kind == T_REFERENCE;
-        let direct_view = view && view_into(ctx.types[ty].element, shape) && (s.root == shrunk || (s.inexact && root_depth(s.root) >= root_depth(shrunk)));
+        // A byte view (bytes_of) may be of any element's storage: rooted at
+        // the array exactly, it counts whatever the elements are (not where
+        // the root is a root struct, whose fields are apart).
+        let bytes = if ctx.types[symbol_type(root)].size_class == SIZE_ROOT { MaybeType {} } else { some_type(byte_type()) };
+        let direct_view = view && (view_into(ctx.types[ty].element, shape) || (ctx.types[ty].element == bytes && s.root == shrunk)) && (s.root == shrunk || (s.inexact && root_depth(s.root) >= root_depth(shrunk)));
         // A `let` reference, or a `let` slice of a const type, points where
         // its binding said for good (spec 5.1): nothing writes its slot.
         let settled = view && s.flags & 1 == 0 && (ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].flags & 1 != 0);
-        let held = !settled && s.held.past > 0 && root_depth(s.held) >= root_depth(shrunk) && holds_view_of(ty, shape);
+        let held = !settled && s.held.past > 0 && ((root_depth(s.held) >= root_depth(shrunk) && holds_view_of(ty, shape)) || (s.held == shrunk && holds_view_of(ty, bytes)));
         if direct_view || held {
             error_at(token, str("shrink may invalidate '", ctx.tokens[s.token].text, "'; this checker conservatively keeps views live to scope exit"));
         }
@@ -1312,6 +1316,17 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         if name == "str" { ctx.nodes[n].builtin = 21; return Value { ty: text_type() }; }
         if name == "print" { ctx.nodes[n].builtin = 20; } else { ctx.nodes[n].builtin = 22; }
         return Value {};
+    }
+    // bytes_of(a) (spec 12): the element region of an array or slice of
+    // fixed-size elements as bytes, a view never writable.
+    if !member && name == "bytes_of" && lookup(callee, scope, 3).past == 0 {
+        if child_count(n) != 1 { error_at(token, str("bytes_of takes 1 argument(s), ", child_count(n), " given")); }
+        let arg = the_node(first_child(n));
+        let v = decay(check_expression(arg, scope, MaybeType {}));
+        let element = element_type(v.ty);
+        if element.past == 0 || ctx.types[the_type(element)].size_class != 0 { error_at(ctx.nodes[arg].token, "bytes_of takes an array or slice of fixed-size elements"); }
+        ctx.nodes[n].builtin = 29;
+        return Value { ty: slice_type(byte_type(), true), root: v.root, readonly: true, inexact: v.inexact, held: v.held };
     }
     if !member && (name == "assert" || name == "abort" || name == "exit" || name == "copy" || name == "default") {
         if name == "default" {

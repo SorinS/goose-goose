@@ -429,6 +429,13 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         if builtin == 22 { return no_c_value(); }
         return out;
     }
+    // bytes_of: the element region, as bytes.
+    if builtin == 29 {
+        let arg = c_expression(the_node(first_child(n)));
+        let view = raw_temporary("gg_slice");
+        emit(str("  ", view, " = ", c_view(arg), ";\n"));
+        return CValue { code: save_text(str("gg_view(", view, ".data, ", view, ".len * (int64_t)sizeof(", c_type(the_type(element_type(decay(value_of(the_node(first_child(n)))).ty))), "))")), ty: ty };
+    }
     // embed_file: the file's bytes, static data of their own (generate_c).
     if builtin == 28 { return CValue { code: save_text(str("gg_view((void *)gg_embed_", x.bits, ", ", ctx.embeds[x.bits].data.len, ")")), ty: ty }; }
     if builtin == 27 {
