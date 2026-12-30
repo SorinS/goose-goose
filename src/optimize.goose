@@ -524,6 +524,30 @@ recursive fn bit_form(v: ValueId, bits: i64, signed: bool) -> BitForm {
     let x = ctx.ir_values[v];
     let mask = width_mask(bits);
     if x.op == IR_CONST { return BitForm { ok: true, b: x.constant & mask }; }
+    // B2.5: a value narrowed and widened again with zeros is its low bits;
+    // a value shifted left by k whose form's base is a right shift by k is
+    // the bits of what that shifted, from k up (which of the right shift's
+    // bits come from above the width the left shift drops). So fields
+    // packed back from one value's own bits are that value: memcalls'
+    // quad_of, whose first eightbyte, a as! u16 | ((a >> 16) as! u16) << 16 |
+    // ((a >> 32) as! u32) << 32, clang sees is a.
+    if x.op == IR_CONVERT && !x.signed && x.bits == bits && x.a.past > 0 {
+        let y = ctx.ir_values[the_value(x.a)];
+        if y.op == IR_CONVERT && y.bits < bits && y.a.past > 0 && ctx.ir_values[the_value(y.a)].bits == bits && ctx.ir_values[the_value(y.a)].signed == signed {
+            let f = bit_form(the_value(y.a), bits, signed);
+            if f.ok && f.base.past > 0 { let low = width_mask(y.bits); return BitForm { ok: true, base: f.base, a: f.a & low, b: f.b & low, operations: f.operations }; }
+        }
+    }
+    if x.op == IR_SHL && x.bits == bits && x.signed == signed && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op == IR_CONST {
+        let k = ctx.ir_values[the_value(x.b)].constant & ((bits - 1) as u64);
+        let f = bit_form(the_value(x.a), bits, signed);
+        if k > 0 && f.ok && f.base.past > 0 {
+            let r = ctx.ir_values[the_value(f.base)];
+            if r.op == IR_SHR && r.bits == bits && r.b.past > 0 && ctx.ir_values[the_value(r.b)].op == IR_CONST && (ctx.ir_values[the_value(r.b)].constant & ((bits - 1) as u64)) == k && r.a.past > 0 {
+                return BitForm { ok: true, base: r.a, a: (f.a << k) & mask, b: (f.b << k) & mask, operations: f.operations + 1 };
+            }
+        }
+    }
     let logic = x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR || x.op == IR_NOT;
     if !logic || x.bits != bits || x.signed != signed {
         // Anything else as rebuilt, which may be a constant (-c is).
