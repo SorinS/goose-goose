@@ -467,6 +467,42 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
     ctx.types[id].bytes = offset; ctx.types[id].state = 2;
     return id;
 }
+// A function's several results (spec 7.1), to the checker and the backends
+// a struct of one field for each, r0, r1, ..., in order: one type for each
+// list of result types. Goose has no tuple type, and no source names one.
+const STRUCT_TUPLE = 1;
+fn is_tuple(ty: TypeId) -> bool { return ctx.types[ty].kind == T_STRUCT && ctx.types[ty].flags & STRUCT_TUPLE != 0; }
+fn tuple_type(results: MaybeTypeEdge, at: TokenId) -> TypeId {
+    for t, i in ctx.types { if t.kind == T_STRUCT && t.flags & STRUCT_TUPLE != 0 && same_type_arguments(t.arguments, results) { return i as TypeId; } }
+    let place = ctx.tokens[at];
+    ctx.tokens.push(Token { kind: TK_NAME, text: "results", file: place.file, offset: place.offset, line: place.line, column: place.column });
+    let decl = node(N_STRUCT, (ctx.tokens.len - 1) as TokenId);
+    ctx.types.push(Type { kind: T_STRUCT, flags: STRUCT_TUPLE, decl: some_node(decl), state: 2, arguments: results });
+    let id = (ctx.types.len - 1) as TypeId;
+    var bytes = 0;
+    var k = 0;
+    var last = 0 as FieldEnd;
+    var e = results.past;
+    while e > 0 {
+        let ty = ctx.type_edges[e - 1].value;
+        ctx.tokens.push(Token { kind: TK_NAME, text: own_text(str("r", k)), file: place.file, offset: place.offset, line: place.line, column: place.column });
+        ctx.fielddefs.push(Field { token: (ctx.tokens.len - 1) as TokenId, ty: ty, initializer: MaybeNode {}, flags: 0, slot: 0 });
+        let added = ctx.fielddefs.len as FieldEnd;
+        if last > 0 { ctx.fielddefs[last - 1].next.past = added; } else { ctx.types[id].first.past = added; }
+        last = added;
+        bytes += ctx.types[ty].bytes;
+        k++;
+        e = ctx.type_edges[e - 1].next.past;
+    }
+    ctx.types[id].bytes = bytes;
+    return id;
+}
+fn tuple_count(ty: TypeId) -> i64 {
+    var count = 0;
+    var f = ctx.types[ty].first.past;
+    while f > 0 { count++; f = ctx.fielddefs[f - 1].next.past; }
+    return count;
+}
 fn find_field(ty: TypeId, token: TokenId) -> MaybeField {
     var f = ctx.types[ty].first.past;
     while f > 0 { if same_name(ctx.fielddefs[f - 1].token, token) { return MaybeField { f }; } f = ctx.fielddefs[f - 1].next.past; }

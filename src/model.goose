@@ -128,6 +128,9 @@ const CONSTRUCT_REST = 1;
 // a zeroed default<T>() of its type: neither names it.
 const CONSTRUCT_TYPED = 2;
 const CALL_TYPED_DEFAULT = 1024;
+// A call whose several results all go where it is (a `let` or assignment
+// of several names, a return, a statement), not only its first (spec 7.1).
+const CALL_RESULTS = 4096;
 // Flags of a field besides 1 (let) and 2 (const): its declared default is
 // being checked in a construction.
 const FIELD_EXPANDING = 4;
@@ -164,6 +167,9 @@ struct Node {
     fields: MaybeEdge = MaybeEdge {},
     standalone: bool = false,
     complemented: bool = false,
+    // Checked already, its value annotated: a node the checker moves into
+    // a form it makes (a call's first result, results forwarded).
+    checked: bool = false,
 }
 // A cell of a list of nodes, and one of a list of type arguments. A field
 // or a shrink is in one list only, and holds its own link.

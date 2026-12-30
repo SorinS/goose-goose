@@ -364,6 +364,7 @@ fn child_count(n: NodeId) -> i64 {
 }
 
 recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) -> Value {
+    if ctx.nodes[n].checked { return value_of(n); }
     let x = ctx.nodes[n];
     let tag = x.tag;
     var v = Value {};
@@ -473,7 +474,20 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     } else if tag == N_ARRAY || tag == N_FILL || tag == N_LIMITED { v = check_array(n, scope, expected); }
     else if tag == N_CONSTRUCT { v = check_construct(n, scope); }
     else if tag == N_CALL && x.flags & CALL_TYPED_DEFAULT != 0 { v.ty = the_type(x.ty); }
-    else if tag == N_CALL { v = check_call(n, scope); }
+    else if tag == N_CALL {
+        v = check_call(n, scope);
+        // Of several results a value takes the first (spec 7.1): the call,
+        // checked, moves under a member access of its first field.
+        if is_tuple(v.ty) && ctx.nodes[n].flags & CALL_RESULTS == 0 {
+            let call = node(N_CALL, x.token);
+            ctx.nodes[call] = ctx.nodes[n];
+            var made = temporary_value(call, v, scope);
+            if views_grow_shrink(made.ty, content_root(made)) { made.growshrink = true; }
+            annotate(call, made); ctx.nodes[call].checked = true;
+            ctx.nodes[n] = Node { tag: N_MEMBER, token: ctx.fielddefs[the_field(ctx.types[v.ty].first)].token, a: some_node(call), ns: x.ns };
+            return check_expression(n, scope, expected);
+        }
+    }
     else if tag == N_BLOCK { v = check_block(n, scope, expected); }
     else if tag == N_IF {
         let c = decay(check_expression(the_node(x.a), scope, MaybeType {})); require_fit(the_node(x.a), c, boolean_type());
@@ -506,18 +520,31 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_RETURN {
         if now.checking_function.past == 0 { error_at(x.token, "return outside a function"); }
         if x.a.past > 0 { error_at(x.token, "not supported by goose-goose yet: long-distance returns"); }
-        let expected_result = ctx.specializations[the_spec(now.checking_function)].result;
+        let spec = the_spec(now.checking_function);
+        // Several values are the results' struct, built from them in order;
+        // one call gives all of its results (spec 7.1).
+        if child_count(n) > 1 { several_results(n, spec, scope); }
+        else if x.first.past > 0 { results_call(the_node(first_child(n))); }
+        let expected_result = ctx.specializations[spec].result;
         let e = first_child(n);
-        if child_count(n) > 1 { error_at(x.token, "not supported by goose-goose yet: multiple results"); }
         var result = Value {};
-        if e.past > 0 { result = check_expression(the_node(e), scope, expected_result); }
-        check_return(e, result, the_spec(now.checking_function), x.token);
+        if e.past > 0 {
+            result = check_expression(the_node(e), scope, expected_result);
+            if expected_result.past > 0 && is_tuple(decay(result).ty) && is_tuple(the_type(expected_result)) && decay(result).ty != the_type(expected_result) && tuple_count(decay(result).ty) == tuple_count(the_type(expected_result)) {
+                result = forwarded_results(the_node(e), the_type(expected_result), scope);
+            }
+        }
+        check_return(e, result, spec, x.token);
         v.ty = bottom_type();
     } else if tag == N_BREAK || tag == N_CONTINUE {
         if now.loop_depth == 0 { error_at(x.token, "loop exit outside a loop or block"); }
         if x.first.past > 0 { error_at(x.token, "not supported by goose-goose yet: value-producing break"); }
         v.ty = bottom_type();
-    } else if tag == N_EXPR_STMT { let inner = check_expression(the_node(x.a), scope, MaybeType {}); if ctx.types[inner.ty].kind == T_BOTTOM { v = inner; } }
+    } else if tag == N_EXPR_STMT {
+        // A call statement discards all of its results.
+        results_call(the_node(x.a));
+        let inner = check_expression(the_node(x.a), scope, MaybeType {}); if ctx.types[inner.ty].kind == T_BOTTOM { v = inner; }
+    }
     else if tag == N_BIND { check_binding(n, scope); }
     else if tag == N_ASSIGN { check_assignment(n, scope); }
     else if tag == N_DEFER { error_at(x.token, "not supported by goose-goose yet: defer"); }
@@ -541,15 +568,31 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         }
         v.place = MaybeSymbol {};
     }
-    if (tag == N_ARRAY || tag == N_FILL || tag == N_CONSTRUCT || tag == N_CALL || tag == N_IF || (tag == N_BLOCK && !function_body)) && (ctx.types[v.ty].kind == T_ARRAY || ctx.types[v.ty].kind == T_STRUCT) && v.place.past == 0 {
-        let temporary_scope = scope_new(some_scope(scope), now.checking_function);
-        ctx.symbols.push(Symbol { token: x.token, ns: MaybeToken {}, kind: 4, decl: some_node(n), scope: temporary_scope, ty: some_type(v.ty), state: 2 });
-        v.root = MaybeSymbol { ctx.symbols.len as SymbolEnd };
-        if tag != N_CALL || ctx.nodes[n].builtin == 27 { v.readonly = true; }
-    }
+    if tag == N_ARRAY || tag == N_FILL || tag == N_CONSTRUCT || tag == N_CALL || tag == N_IF || (tag == N_BLOCK && !function_body) { v = temporary_value(n, v, scope); }
     if views_grow_shrink(v.ty, content_root(v)) { v.growshrink = true; }
     return annotate(n, v);
 }
+// An array or struct a constructing expression makes in no place of its
+// own is a temporary, which what refers into it may not outlive.
+fn temporary_value(n: NodeId, value: Value, scope: ScopeId) -> Value {
+    var v = value;
+    if (ctx.types[v.ty].kind != T_ARRAY && ctx.types[v.ty].kind != T_STRUCT) || v.place.past > 0 { return v; }
+    let temporary_scope = scope_new(some_scope(scope), now.checking_function);
+    ctx.symbols.push(Symbol { token: ctx.nodes[n].token, ns: MaybeToken {}, kind: 4, decl: some_node(n), scope: temporary_scope, ty: some_type(v.ty), state: 2 });
+    v.root = MaybeSymbol { ctx.symbols.len as SymbolEnd };
+    if ctx.nodes[n].tag != N_CALL || ctx.nodes[n].builtin == 27 { v.readonly = true; }
+    return v;
+}
+// The call an expression is, in parentheses or not, marked to keep all of
+// its results; none where it is no call.
+recursive fn results_call(n: NodeId) -> MaybeNode {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { return results_call(the_node(x.a)); }
+    if x.tag != N_CALL { return MaybeNode {}; }
+    ctx.nodes[n].flags |= CALL_RESULTS;
+    return some_node(n);
+}
+
 // An if (in parentheses or not) whose value an operand is.
 recursive fn constant_choice(n: NodeId) -> bool {
     let x = ctx.nodes[n];
@@ -723,7 +766,9 @@ recursive fn check_block(n: NodeId, parent: ScopeId, expected: MaybeType) -> Val
     var terminated = false;
     while e > 0 {
         now.statement++;
+        let wanted = expand_results(n, the_edge(MaybeEdge { e }));
         let statement = check_expression(ctx.edges[e - 1].value, scope, MaybeType {});
+        if wanted != 0 { check_results_count(ctx.edges[e - 1].value, wanted); }
         if ctx.types[statement.ty].kind == T_BOTTOM { terminated = true; }
         e = ctx.edges[e - 1].next.past;
     }
@@ -735,8 +780,101 @@ recursive fn check_block(n: NodeId, parent: ScopeId, expected: MaybeType) -> Val
     if contains_view(result.ty) && root > 0 && scope_contains(scope, ctx.symbols[root - 1].scope) { error_at(ctx.nodes[n].token, "block result refers to a local or temporary that has ended"); }
     return result;
 }
+// A statement of several names or targets, which check_block calls on each
+// before checking it (spec 7.1): `let a, b = f();` and `x, y[i] = f();`
+// are `let #r = f();` and a `let a = #r.r0;` or `x = #r.r0;` for each, in
+// order, after it in block n; `let a, b = e1, e2;` is `let a = e1; let b
+// = e2;`, each value seeing the names before it, as goose has it. The
+// number of results that `#r`'s call must give, negative for targets, 0
+// where the statement is neither.
+fn expand_results(n: NodeId, edge: EdgeId) -> i64 {
+    let s = ctx.edges[edge].value;
+    let x = ctx.nodes[s];
+    let multi = x.tag == N_MULTI_ASSIGN;
+    if !multi && !(x.tag == N_BIND && child_count(s) > 1) { return 0; }
+    let count = child_count(s);
+    var after = edge;
+    if !multi && (x.b.past == 0 || child_count(the_node(x.b)) > 1) {
+        // As many values as names, one each, or none (a typed `var`).
+        let values = if x.b.past > 0 { child_count(the_node(x.b)) } else { 0 };
+        if x.b.past > 0 && values != count { error_at(x.token, str(count, " name(s) with ", values, " initializer(s)")); }
+        let first_name = x.first.past;
+        var e = ctx.edges[first_name - 1].next.past;
+        ctx.edges[first_name - 1].next = MaybeEdge {}; ctx.nodes[s].last = MaybeEdge { first_name };
+        var v = 0 as EdgeEnd;
+        if x.b.past > 0 {
+            let first_value = ctx.nodes[the_node(x.b)].first.past;
+            v = ctx.edges[first_value - 1].next.past;
+            ctx.edges[first_value - 1].next = MaybeEdge {}; ctx.nodes[the_node(x.b)].last = MaybeEdge { first_value };
+        }
+        while e > 0 {
+            let name = ctx.edges[e - 1].value;
+            let bind = node(N_BIND, ctx.nodes[name].token);
+            ctx.nodes[bind].flags = x.flags; ctx.nodes[bind].a = x.a; ctx.nodes[bind].ns = x.ns;
+            child(bind, name);
+            if v > 0 {
+                let one = node(N_BLOCK, ctx.nodes[ctx.edges[v - 1].value].token); child(one, ctx.edges[v - 1].value); ctx.nodes[bind].b = some_node(one);
+                v = ctx.edges[v - 1].next.past;
+            }
+            after = insert_after(n, after, bind);
+            e = ctx.edges[e - 1].next.past;
+        }
+        return 0;
+    }
+    let call = if multi { the_node(x.a) } else { the_node(first_child(the_node(x.b))) };
+    results_call(call);
+    let at = x.token;
+    let name = results_name(at);
+    // The statement becomes `let #r = f();`, its targets after it.
+    let bind = node(N_BIND, at);
+    child(bind, node(N_NAME, name));
+    let values = node(N_BLOCK, at); child(values, call); ctx.nodes[bind].b = some_node(values);
+    ctx.nodes[s] = ctx.nodes[bind];
+    var k = 0;
+    var e = x.first.past;
+    while e > 0 {
+        let target = ctx.edges[e - 1].value;
+        let member = node(N_MEMBER, synthetic_token(TK_NAME, own_text(str("r", k)), ctx.nodes[target].token, 0));
+        ctx.nodes[member].a = some_node(node(N_NAME, name));
+        var each = target;
+        if multi {
+            each = node(N_ASSIGN, synthetic_token(TK_PUNCT, "=", ctx.nodes[target].token, 0));
+            ctx.nodes[each].a = some_node(target); ctx.nodes[each].b = some_node(member);
+        } else {
+            each = node(N_BIND, ctx.nodes[target].token);
+            ctx.nodes[each].flags = x.flags; ctx.nodes[each].a = x.a; ctx.nodes[each].ns = x.ns;
+            child(each, target);
+            let one = node(N_BLOCK, at); child(one, member); ctx.nodes[each].b = some_node(one);
+        }
+        after = insert_after(n, after, each);
+        k++; e = ctx.edges[e - 1].next.past;
+    }
+    return if multi { 0 - count } else { count };
+}
+// A statement after the edge of block n: its new edge.
+fn insert_after(n: NodeId, edge: EdgeId, value: NodeId) -> EdgeId {
+    ctx.edges.push(Edge { value: value, next: ctx.edges[edge].next });
+    let added = ctx.edges.len as EdgeEnd;
+    ctx.edges[edge].next = MaybeEdge { added };
+    if ctx.nodes[n].last.past == edge + 1 { ctx.nodes[n].last = MaybeEdge { added }; }
+    return (added - 1) as EdgeId;
+}
+// `#r`'s call, checked: as many results as names or targets (spec 7.1).
+// The members of `#r` take their fields then.
+fn check_results_count(bind: NodeId, wanted: i64) {
+    let what = if wanted < 0 { "targets" } else { "names" };
+    let count = if wanted < 0 { 0 - wanted } else { wanted };
+    let init = the_node(first_child(the_node(ctx.nodes[bind].b)));
+    let ty = decay(value_of(init)).ty;
+    var inner = init;
+    while ctx.nodes[inner].tag == N_UNARY && ctx.tokens[ctx.nodes[inner].token].text == "(" && ctx.nodes[inner].a.past > 0 { inner = the_node(ctx.nodes[inner].a); }
+    let given = if is_tuple(ty) { tuple_count(ty) } else { 1 };
+    if ctx.nodes[inner].tag != N_CALL { error_at(ctx.nodes[bind].token, str(count, " ", what, " need that many values")); }
+    if given != count { error_at(ctx.nodes[bind].token, str(count, " ", what, " need that many values, and the call gives ", given)); }
+}
 recursive fn check_binding(n: NodeId, scope: ScopeId) {
-    if child_count(n) != 1 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: multiple bindings"); }
+    if child_count(n) != 1 { error_at(ctx.nodes[n].token, "not supported by goose-goose yet: a global binding of several names"); }
+    if ctx.nodes[n].b.past > 0 && child_count(the_node(ctx.nodes[n].b)) > 1 { error_at(ctx.nodes[n].token, str("1 name(s) with ", child_count(the_node(ctx.nodes[n].b)), " initializer(s)")); }
     let name = the_node(first_child(n));
     if scope != 0 { ctx.nodes[name].symbol = some_symbol(register_symbol(ctx.nodes[name].token, ctx.nodes[name].ns, 2, some_node(n), scope, ctx.nodes[n].flags)); }
     let s = the_symbol(ctx.nodes[name].symbol);
@@ -915,6 +1053,71 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     now.loop_depth--;
     return Value {};
 }
+// `return a, b, ...` (spec 7.1): its values, the results' struct built
+// from them, its type the function's, or theirs where its result is
+// inferred.
+recursive fn several_results(n: NodeId, spec: SpecId, scope: ScopeId) {
+    let count = child_count(n);
+    let declared = ctx.specializations[spec].result;
+    var ty = MaybeType {};
+    if declared.past > 0 {
+        let wanted = if is_tuple(the_type(declared)) { tuple_count(the_type(declared)) } else if the_type(declared) == void_type() { 0 } else { 1 };
+        if wanted != count { error_at(ctx.nodes[n].token, str("returning ", count, " value(s), function ", ctx.tokens[ctx.symbols[ctx.specializations[spec].symbol].token].text, " has ", wanted)); }
+        ty = declared;
+    } else {
+        var types = MaybeTypeEdge {}; var last = 0 as TypeEdgeEnd;
+        var e = ctx.nodes[n].first.past;
+        while e > 0 {
+            let value = ctx.edges[e - 1].value;
+            let t = decay(check_expression(value, scope, MaybeType {})).ty;
+            ctx.nodes[value].checked = true;
+            if ctx.types[t].size_class != 0 || ctx.types[t].kind == T_BOTTOM || t == void_type() { error_at(ctx.nodes[value].token, "not supported by goose-goose yet: an inferred result of several values, one of them not fixed-size"); }
+            ctx.type_edges.push(TypeEdge { value: t });
+            let added = ctx.type_edges.len as TypeEdgeEnd;
+            if last > 0 { ctx.type_edges[last - 1].next.past = added; } else { types.past = added; } last = added;
+            e = ctx.edges[e - 1].next.past;
+        }
+        ty = some_type(tuple_type(types, ctx.nodes[n].token));
+    }
+    let made = node(N_CONSTRUCT, ctx.nodes[n].token);
+    ctx.nodes[made].flags = CONSTRUCT_TYPED; ctx.nodes[made].ty = ty;
+    var e = ctx.nodes[n].first.past;
+    while e > 0 {
+        let item = node(N_INIT, ctx.nodes[ctx.edges[e - 1].value].token);
+        ctx.nodes[item].a = some_node(ctx.edges[e - 1].value);
+        child(made, item);
+        e = ctx.edges[e - 1].next.past;
+    }
+    ctx.nodes[n].first = MaybeEdge {}; ctx.nodes[n].last = MaybeEdge {};
+    child(n, made);
+}
+// `return f()` of results of other types than the function's: each adapts
+// to its own (spec 7.1), as `{ let r = f(); results { r.r0, r.r1, ... } }`.
+recursive fn forwarded_results(value: NodeId, target: TypeId, scope: ScopeId) -> Value {
+    let moved = node(ctx.nodes[value].tag, ctx.nodes[value].token);
+    ctx.nodes[moved] = ctx.nodes[value]; ctx.nodes[moved].checked = true;
+    let at = ctx.nodes[value].token;
+    let name = results_name(at);
+    let bind = node(N_BIND, at);
+    let bound = node(N_NAME, name); child(bind, bound);
+    let values = node(N_BLOCK, at); child(values, moved); ctx.nodes[bind].b = some_node(values);
+    let made = node(N_CONSTRUCT, at);
+    ctx.nodes[made].flags = CONSTRUCT_TYPED; ctx.nodes[made].ty = some_type(target);
+    var f = ctx.types[decay(value_of(moved)).ty].first.past;
+    while f > 0 {
+        let item = node(N_INIT, at);
+        let member = node(N_MEMBER, ctx.fielddefs[f - 1].token);
+        ctx.nodes[member].a = some_node(node(N_NAME, name));
+        ctx.nodes[item].a = some_node(member);
+        child(made, item);
+        f = ctx.fielddefs[f - 1].next.past;
+    }
+    ctx.nodes[value] = Node { tag: N_BLOCK, token: at, a: some_node(made) };
+    child(value, bind);
+    return check_expression(value, scope, some_type(target));
+}
+// A name the checker gives a call's results, which no source can write.
+fn results_name(at: TokenId) -> TokenId { return synthetic_token(TK_NAME, own_text(str("#results", ctx.nodes.len)), at, 0); }
 // What the elements of an iterated array or slice may refer into: a slice's
 // root where they are views, else what the array holds.
 fn held_of(v: Value) -> MaybeSymbol {
@@ -924,6 +1127,13 @@ fn held_of(v: Value) -> MaybeSymbol {
 }
 fn check_return(n: MaybeNode, raw: Value, spec: SpecId, token: TokenId) {
     var v = raw;
+    // As many values as the function has results (spec 7.1).
+    let declared = ctx.specializations[spec].result;
+    if n.past > 0 && declared.past > 0 && the_type(declared) != void_type() {
+        let given = if is_tuple(decay(v).ty) { tuple_count(decay(v).ty) } else { 1 };
+        let wanted = if is_tuple(the_type(declared)) { tuple_count(the_type(declared)) } else { 1 };
+        if given != wanted { error_at(token, str("returning ", given, " value(s), function ", ctx.tokens[ctx.symbols[ctx.specializations[spec].symbol].token].text, " has ", wanted)); }
+    }
     let place = v.place.past; let own = some_spec(spec);
     let own_local = place > 0 && ctx.scopes[ctx.symbols[place - 1].scope].function == own && ctx.types[symbol_type((place - 1) as SymbolId)].kind != T_REFERENCE;
     if ctx.specializations[spec].result.past == 0 {
@@ -1204,8 +1414,21 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
     var result = MaybeType {};
     if ctx.nodes[decl].b.past > 0 {
         let results = the_node(ctx.nodes[decl].b);
-        if child_count(results) > 1 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: multiple return values"); }
-        result = some_type(resolve_type(the_node(first_child(results)), ctx.symbols[symbol].scope));
+        if child_count(results) > 1 {
+            // Several results: a struct of them (tuple_type).
+            if ctx.nodes[decl].flags & 2 != 0 { error_at(ctx.nodes[decl].token, "not supported by goose-goose yet: an extern function of several results"); }
+            var types = MaybeTypeEdge {}; var last = 0 as TypeEdgeEnd;
+            var e = ctx.nodes[results].first.past;
+            while e > 0 {
+                let t = resolve_type(ctx.edges[e - 1].value, ctx.symbols[symbol].scope);
+                if ctx.types[t].size_class != 0 { error_at(ctx.nodes[ctx.edges[e - 1].value].token, "not supported by goose-goose yet: several results, one of them not fixed-size (each such result is built where it goes)"); }
+                ctx.type_edges.push(TypeEdge { value: t });
+                let added = ctx.type_edges.len as TypeEdgeEnd;
+                if last > 0 { ctx.type_edges[last - 1].next.past = added; } else { types.past = added; } last = added;
+                e = ctx.edges[e - 1].next.past;
+            }
+            result = some_type(tuple_type(types, ctx.nodes[decl].token));
+        } else { result = some_type(resolve_type(the_node(first_child(results)), ctx.symbols[symbol].scope)); }
     }
     let scope = scope_new(some_scope(ctx.symbols[symbol].scope), MaybeSpec {});
     if ctx.scopes[scope].depth <= ctx.scopes[caller_scope].depth { ctx.scopes[scope].depth = ctx.scopes[caller_scope].depth + 1; }
