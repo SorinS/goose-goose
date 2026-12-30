@@ -256,6 +256,7 @@ fn flow_open() -> bool { return now.flow_block >= 0; }
 // Starts block b: no variable has a value in it yet. An inlined body's
 // return that left its block open first jumps to the code after the call.
 fn flow_start(b: i64) {
+    let fv = now.flow_vars;
     let open = ctx.flow_inlines.len;
     if open > 0 && ctx.flow_inlines[open - 1].pending >= 0 {
         let p = ctx.flow_inlines[open - 1].pending;
@@ -265,16 +266,17 @@ fn flow_start(b: i64) {
     }
     ctx.ir_blocks[b].first = ctx.ir_values.len;
     now.flow_block = b;
-    for v in now.flow_vars..ctx.ir_vars.len { ctx.ir_vars[v].current = MaybeValue {}; ctx.ir_vars[v].dirty = false; ctx.ir_vars[v].leaf = MaybeValue {}; }
+    for v in fv..ctx.ir_vars.len { ctx.ir_vars[v].current = MaybeValue {}; ctx.ir_vars[v].dirty = false; ctx.ir_vars[v].leaf = MaybeValue {}; }
 }
 // Ends the open block with its results and the terminator `op` (IR_JUMP to
 // target, IR_BRANCH on a to target or other, IR_RETURN of a).
 fn flow_end(op: i64, a: MaybeValue, target: i64, other: i64) {
+    let fv = now.flow_vars;
     let b = now.flow_block;
     if b < 0 { return; }
-    for v in now.flow_vars..ctx.ir_vars.len {
+    for v in fv..ctx.ir_vars.len {
         let x = ctx.ir_vars[v];
-        if x.dirty && x.current.past > 0 { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: x.current, boolean: x.boolean, index: v - now.flow_vars }); }
+        if x.dirty && x.current.past > 0 { ir_value(IrValue { op: IR_KEEP, bits: x.bits, signed: x.signed, a: x.current, boolean: x.boolean, index: v - fv }); }
     }
     var bits = 0; var signed = false;
     if a.past > 0 { bits = ctx.ir_values[the_value(a)].bits; signed = ctx.ir_values[the_value(a)].signed; }
@@ -472,9 +474,10 @@ fn flow_signed_division(n: NodeId) -> bool {
 // reader: a constant is made again after it, the value a variable holds is
 // read again from it, and anything else is kept in a hidden variable.
 fn flow_carry(v: ValueId) -> FlowCarry {
+    let fv = now.flow_vars;
     let x = ctx.ir_values[v];
     if x.op == IR_CONST { return FlowCarry { constant: x.constant, bits: x.bits, signed: x.signed, boolean: x.boolean }; }
-    for k in now.flow_vars..ctx.ir_vars.len { if ctx.ir_vars[k].current.past == some_value(v).past { return FlowCarry { variable: k }; } }
+    for k in fv..ctx.ir_vars.len { if ctx.ir_vars[k].current.past == some_value(v).past { return FlowCarry { variable: k }; } }
     let h = flow_hidden(x.bits, x.signed);
     ctx.ir_vars[h].boolean = x.boolean;
     flow_write(h, v);
@@ -1081,6 +1084,7 @@ recursive fn flow_into(n: NodeId, dest: i64) {
 // select, x = c ? x_then : x_else, the arms computed in turn on what they
 // read. False where it is not that.
 fn flow_assign_select(n: NodeId) -> bool {
+    let fv = now.flow_vars;
     let x = ctx.nodes[n];
     if !flow_pure(the_node(x.a)) { return false; }
     let a = flow_arm_cost(x.b);
@@ -1094,17 +1098,17 @@ fn flow_assign_select(n: NodeId) -> bool {
     // assigns is its value after the arm.
     let count = ctx.ir_vars.len;
     let before = ctx.flow_arm.len;
-    for v in now.flow_vars..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].dirty }); ctx.ir_vars[v].written = false; }
+    for v in fv..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].dirty }); ctx.ir_vars[v].written = false; }
     let ran = flow_arm_run(x.b);
     if !ran { flow_fail(); return true; }
     // What the then arm assigned, and the variables as they were for the
     // else arm (what an arm only read stays read).
     let then_mark = ctx.flow_arm.len;
-    for v in now.flow_vars..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].written }); }
-    for v in now.flow_vars..count {
+    for v in fv..count { ctx.flow_arm.push(FlowArm { current: ctx.ir_vars[v].current, dirty: ctx.ir_vars[v].written }); }
+    for v in fv..count {
         if ctx.ir_vars[v].written {
-            ctx.ir_vars[v].current = ctx.flow_arm[before + v - now.flow_vars].current;
-            ctx.ir_vars[v].dirty = ctx.flow_arm[before + v - now.flow_vars].dirty;
+            ctx.ir_vars[v].current = ctx.flow_arm[before + v - fv].current;
+            ctx.ir_vars[v].dirty = ctx.flow_arm[before + v - fv].dirty;
         }
         ctx.ir_vars[v].written = false;
     }
@@ -1112,8 +1116,8 @@ fn flow_assign_select(n: NodeId) -> bool {
         let ran_else = flow_arm_run(x.c);
         if !ran_else { flow_fail(); return true; }
     }
-    for v in now.flow_vars..count {
-        let k = v - now.flow_vars;
+    for v in fv..count {
+        let k = v - fv;
         let then_wrote = ctx.flow_arm[then_mark + k].dirty;
         let else_wrote = ctx.ir_vars[v].written;
         if !then_wrote && !else_wrote { continue; }
@@ -2040,17 +2044,18 @@ fn flow_analyze() {
     // The layout: the blocks reached, in the order the lowering started them,
     // which is the order of their first values.
     now.flow_order = ctx.flow_order.len as OrderEnd;
+    let fo = now.flow_order;
     for b in first..limit { if ctx.ir_blocks[b].reached { ctx.flow_order.push(b as BlockId); } }
-    var p = now.flow_order + 1;
+    var p = fo + 1;
     while p < ctx.flow_order.len {
         var q = p;
-        while q > now.flow_order && ctx.ir_blocks[ctx.flow_order[q - 1]].first > ctx.ir_blocks[ctx.flow_order[q]].first {
+        while q > fo && ctx.ir_blocks[ctx.flow_order[q - 1]].first > ctx.ir_blocks[ctx.flow_order[q]].first {
             let t = ctx.flow_order[q]; ctx.flow_order[q] = ctx.flow_order[q - 1]; ctx.flow_order[q - 1] = t;
             q--;
         }
         p++;
     }
-    for k in now.flow_order..ctx.flow_order.len { ctx.ir_blocks[ctx.flow_order[k]].place = k - now.flow_order; }
+    for k in fo..ctx.flow_order.len { ctx.ir_blocks[ctx.flow_order[k]].place = k - fo; }
     for b in first..limit {
         if !ctx.ir_blocks[b].reached { continue; }
         var uses = VarSet {}; var defs = VarSet {};
@@ -2092,19 +2097,21 @@ fn flow_relayout() {
     for b in first..limit { ctx.ir_blocks[b].reached = false; }
     flow_reach(first);
     now.flow_order = ctx.flow_order.len as OrderEnd;
+    let fo = now.flow_order;
     for k in old..end { if ctx.ir_blocks[ctx.flow_order[k]].reached { ctx.flow_order.push(ctx.flow_order[k]); } }
-    for k in now.flow_order..ctx.flow_order.len { ctx.ir_blocks[ctx.flow_order[k]].place = k - now.flow_order; }
+    for k in fo..ctx.flow_order.len { ctx.ir_blocks[ctx.flow_order[k]].place = k - fo; }
 }
 // A variable every definition of which is the same constant, and which no
 // argument defines, is that constant wherever it is read: its reads become
 // the constant.
 fn flow_constants() {
+    let fb = now.flow_blocks;
     let count = ctx.ir_vars.len - now.flow_vars;
     for k in 0..count {
         let v = now.flow_vars + k;
         if ctx.ir_vars[v].parameter >= 0 { continue; }
         var seen = false; var same = true; var c = 0 as u64;
-        for b in now.flow_blocks..ctx.ir_blocks.len {
+        for b in fb..ctx.ir_blocks.len {
             let blk = ctx.ir_blocks[b];
             if blk.first < 0 { continue; }
             var i = blk.first;
@@ -2119,7 +2126,7 @@ fn flow_constants() {
             }
         }
         if !seen || !same { continue; }
-        for b in now.flow_blocks..ctx.ir_blocks.len {
+        for b in fb..ctx.ir_blocks.len {
             let blk = ctx.ir_blocks[b];
             if blk.first < 0 { continue; }
             var i = blk.first;
@@ -2139,7 +2146,8 @@ fn flow_next(b: i64) -> i64 {
 // Whether any shift or rotate takes its count from a register: then cl is
 // the counts', and no variable lives in rcx.
 fn flow_needs_cl() -> bool {
-    for b in now.flow_blocks..ctx.ir_blocks.len {
+    let fb = now.flow_blocks;
+    for b in fb..ctx.ir_blocks.len {
         if !ctx.ir_blocks[b].reached { continue; }
         var i = ctx.ir_blocks[b].first;
         while i <= ctx.ir_blocks[b].last {
@@ -2172,6 +2180,7 @@ fn flow_needs_cl() -> bool {
 // own slot of the caller's frame (`stack_param`), instead of the function
 // staying in C.
 fn flow_color(cl: bool) -> bool {
+    let fb = now.flow_blocks;
     let count = ctx.ir_vars.len - now.flow_vars;
     // The variables live across a call, and (B2.5) those live across a
     // division, which writes rax and rdx: live out of a block that divides,
@@ -2181,7 +2190,7 @@ fn flow_color(cl: bool) -> bool {
     // another register and then into eax, where clang moves it once.
     var across = VarSet {};
     var divided = VarSet {};
-    for b in now.flow_blocks..ctx.ir_blocks.len {
+    for b in fb..ctx.ir_blocks.len {
         let blk = ctx.ir_blocks[b];
         if !blk.reached { continue; }
         if ctx.ir_values[blk.last].op == IR_CALL && blk.target >= 0 { across = vs_union(across, ctx.ir_blocks[blk.target].live_in); }
@@ -2214,7 +2223,7 @@ fn flow_color(cl: bool) -> bool {
     var order: i64[>..<] = [];
     for q in 0..count { order.push(q); }
     var crowded = false;
-    for b in now.flow_blocks..ctx.ir_blocks.len {
+    for b in fb..ctx.ir_blocks.len {
         if !ctx.ir_blocks[b].reached { continue; }
         var live = 0;
         for w in 8 { live += popcount(ctx.ir_blocks[b].live_in.w[w] | ctx.ir_blocks[b].live_out.w[w]); }
@@ -2226,7 +2235,7 @@ fn flow_color(cl: bool) -> bool {
         var late: i64[>..<] = [];
         var seen: bool[>..<] = [];
         for q in 0..count { weight.push(0); late.push(0); seen.push(false); }
-        for b in now.flow_blocks..ctx.ir_blocks.len {
+        for b in fb..ctx.ir_blocks.len {
             let blk = ctx.ir_blocks[b];
             if !blk.reached { continue; }
             var scale = 1;
@@ -2267,16 +2276,16 @@ fn flow_color(cl: bool) -> bool {
     // its value at the start (read_at), by the lowering's order of values; a
     // variable whose kept value is another's value at the start (a copy)
     // shares that one's register freely (copy_of).
-    let nblocks = ctx.ir_blocks.len - now.flow_blocks;
+    let nblocks = ctx.ir_blocks.len - fb;
     var def_at: i64[>..<] = [];
     var read_at: i64[>..<] = [];
     var copy_of: i64[>..<] = [];
     for z in 0..(nblocks * count) { def_at.push(-1); read_at.push(-1); copy_of.push(-1); }
     if now.asm_x & 2 == 0 {
-        for b in now.flow_blocks..ctx.ir_blocks.len {
+        for b in fb..ctx.ir_blocks.len {
             let blk = ctx.ir_blocks[b];
             if !blk.reached || blk.first < 0 { continue; }
-            let row = (b - now.flow_blocks) * count;
+            let row = (b - fb) * count;
             var i = blk.first;
             while i <= blk.last {
                 let x = ctx.ir_values[i];
@@ -2307,12 +2316,12 @@ fn flow_color(cl: bool) -> bool {
         var soft = 0;
         var live = false;
         var prefer = 0;
-        for b in now.flow_blocks..ctx.ir_blocks.len {
+        for b in fb..ctx.ir_blocks.len {
             if !ctx.ir_blocks[b].reached { continue; }
             let vin = live_into(b, v); let vout = live_out_of(b, v);
             if !vin && !vout { continue; }
             live = true;
-            let row = (b - now.flow_blocks) * count;
+            let row = (b - fb) * count;
             var j = 0;
             while j < count {
                 let w = now.flow_vars + j;
@@ -2320,7 +2329,7 @@ fn flow_color(cl: bool) -> bool {
                 // from its register in the entry block all the same (x86's
                 // slot_held).
                 let wx = ctx.ir_vars[w];
-                if j != k && wx.register < 0 && wx.parameter >= 0 && wx.parameter < 6 && wx.stack_param < 0 && b == now.flow_blocks {
+                if j != k && wx.register < 0 && wx.parameter >= 0 && wx.parameter < 6 && wx.stack_param < 0 && b == fb {
                     let vw = def_at[row + k] >= 0 && read_at[row + j] > def_at[row + k] && copy_of[row + k] != j;
                     if vw { soft |= 1 << argument_register(wx.parameter); }
                 }
