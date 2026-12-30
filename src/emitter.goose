@@ -383,7 +383,8 @@ recursive fn c_into(n: NodeId, dest: CValue) {
         return;
     }
     let v = c_expression(n);
-    if dest.ty == 0 || ctx.types[v.ty].kind == T_BOTTOM { if v.code.len > 0 { emit(str("  (void)(", v.code, ");\n")); } return; }
+    // A value that never exists (a return or other exit inside it) stores nothing.
+    if dest.ty == 0 || ctx.types[v.ty].kind == T_BOTTOM || (ctx.types[v.ty].kind == T_VOID && v.code.len == 0) { if v.code.len > 0 { emit(str("  (void)(", v.code, ");\n")); } return; }
     if stacked(dest.ty) {
         if x.tag == N_NAME && is_returned(the_symbol(x.symbol)) { return; }
         let view = c_view(v); emit(str("  gg_append(", c_reference(dest), ", (", view, ").data, (", view, ").len, sizeof(", c_type(the_type(element_type(dest.ty))), "));\n"));

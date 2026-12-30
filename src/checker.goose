@@ -340,6 +340,19 @@ fn fits_plain(v: Value, target: TypeId) -> bool {
     }
     return false;
 }
+// What a parameter of a type refers to, given an argument: a reference to
+// a slice or reference variable refers to that variable, its slot (spec
+// 3.8), not to what it views, and a reference to such a slot passed on
+// refers to the same slot; any other, what the argument refers to.
+fn parameter_root(ty: TypeId, argument: Value) -> MaybeSymbol {
+    let t = ctx.types[ty];
+    if t.kind != T_REFERENCE || argument.place.past == 0 { return argument.root; }
+    let pointee = ctx.types[the_type(t.element)].kind;
+    if pointee != T_SLICE && pointee != T_REFERENCE { return argument.root; }
+    let place = ctx.symbols[the_symbol(argument.place)];
+    if place.ty.past > 0 && ctx.types[the_type(place.ty)].kind == T_REFERENCE { return place.root; }
+    return argument.place;
+}
 // The type a parameter takes an argument at: a slice or reference
 // parameter not declared const takes a read-only argument too, its
 // specialization then read-only (spec 9.5: parameters are generic over
@@ -453,6 +466,9 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         v.held = ctx.symbols[s].held;
         v.fields = ctx.symbols[s].fields;
         if ctx.types[v.ty].kind == T_REFERENCE || ctx.types[v.ty].kind == T_SLICE { v.root = ctx.symbols[s].root; }
+        // A reference to a slice variable's slot reads what that variable
+        // views; a store through it writes the slot (check_assignment).
+        if ctx.types[v.ty].kind == T_REFERENCE && v.root.past > 0 && ctx.symbols[the_symbol(v.root)].ty == ctx.types[v.ty].element && v.root != found && (ctx.types[the_type(ctx.types[v.ty].element)].kind == T_SLICE || ctx.types[the_type(ctx.types[v.ty].element)].kind == T_REFERENCE) { v.root = ctx.symbols[the_symbol(v.root)].root; }
         v.readonly = ctx.symbols[s].readonly || ctx.symbols[s].flags & 2 != 0 || (ctx.types[v.ty].kind == T_SLICE && ctx.types[v.ty].flags & 1 != 0) || (ctx.types[v.ty].kind == T_REFERENCE && ctx.types[v.ty].flags & 1 != 0);
         v.growshrink = ctx.symbols[s].growshrink;
         v.inexact = ctx.symbols[s].inexact;
@@ -627,6 +643,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     } else if tag == N_BREAK || tag == N_CONTINUE {
         if now.loop_depth == 0 { error_at(x.token, "loop exit outside a loop or block"); }
         if x.first.past > 0 { error_at(x.token, "not supported by goose-goose yet: value-producing break"); }
+        if x.tag == N_BREAK { now.break_seen = true; }
         v.ty = bottom_type();
     } else if tag == N_EXPR_STMT {
         // A call statement discards all of its results.
@@ -1082,8 +1099,9 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         store_lifetime(received(rhs, dest.ty), owner, x.token);
         // A store through a reference to a slice variable's slot assigns
         // that variable, as `s = v` does (spec 9.2).
-        if !direct && tag == N_NAME && ctx.types[raw.ty].kind == T_REFERENCE && ctx.types[dest.ty].kind == T_SLICE && dest.root.past > 0 && ctx.symbols[the_symbol(dest.root)].ty == some_type(dest.ty) {
-            let slot = the_symbol(dest.root);
+        let referenced = if raw.place.past > 0 { ctx.symbols[the_symbol(raw.place)].root } else { MaybeSymbol {} };
+        if !direct && tag == N_NAME && ctx.types[raw.ty].kind == T_REFERENCE && ctx.types[dest.ty].kind == T_SLICE && referenced.past > 0 && referenced != raw.place && ctx.symbols[the_symbol(referenced)].ty == some_type(dest.ty) {
+            let slot = the_symbol(referenced);
             if root_depth(rhs.root) >= root_depth(ctx.symbols[slot].root) {
                 if ctx.symbols[slot].root != rhs.root { now.view_revision++; if slot < now.loop_mark { now.held_revision++; } }
                 ctx.symbols[slot].root = rhs.root;
@@ -1118,6 +1136,8 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     if x.tag == N_FOR && x.flags & FOR_PARALLEL != 0 { error_at(x.token, "not supported by goose-goose yet: simd and par loops"); }
     if x.tag == N_FOR && x.flags & FOR_TYPED != 0 { error_at(x.token, "not supported by goose-goose yet: a for binder with a type"); }
     now.loop_depth++;
+    let outer_break = now.break_seen;
+    now.break_seen = false;
     // A loop body is checked in the state its earlier iterations leave
     // (spec 9.2): again where its first pass changed what a variable from
     // before the loop holds or views.
@@ -1178,6 +1198,10 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     }
     now.loop_mark = outer_mark;
     now.loop_depth--;
+    // A loop no break leaves never completes (spec 7.3).
+    let broke = now.break_seen;
+    now.break_seen = outer_break;
+    if x.tag == N_LOOP && !broke { return Value { ty: bottom_type() }; }
     return Value {};
 }
 // `return a, b, ...` (spec 7.1): its values, the results' struct built
@@ -1279,7 +1303,9 @@ fn check_return(n: MaybeNode, raw: Value, spec: SpecId, token: TokenId) {
     if n.past > 0 { require_fit(the_node(n), v, parameter_type(v, target)); }
     else if target != 0 { error_at(token, "missing return value"); }
     let root = content_root(received(v, target));
-    if contains_view(target) && root.past > 0 && ctx.scopes[ctx.symbols[the_symbol(root)].scope].function == own { error_at(token, "returned reference refers to a local"); }
+    // A reference parameter's own root is what the caller gives it.
+    let given = root.past > 0 && ctx.symbols[the_symbol(root)].root == root;
+    if contains_view(target) && root.past > 0 && !given && ctx.scopes[ctx.symbols[the_symbol(root)].scope].function == own { error_at(token, "returned reference refers to a local"); }
     let bound = ctx.specializations[spec].result_root;
     if contains_view(target) && ctx.specializations[spec].result_used {
         if root_depth(root) > root_depth(bound) || (v.growshrink && !ctx.specializations[spec].result_growshrink) { error_at(token, "return weakens the provenance already used by a recursive call"); }
@@ -1561,7 +1587,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
                 let av = value_of(ctx.edges[ae - 1].value);
                 if ps.growshrink != av.growshrink && !(existing.state == 1 && !av.growshrink) { same = false; }
                 if ctx.types[pt].kind == T_REFERENCE || ctx.types[pt].kind == T_SLICE {
-                    if ps.root != av.root { same = false; }
+                    if ps.root != parameter_root(pt, av) { same = false; }
                     if ctx.types[pt].flags & 1 == 0 && ps.readonly != av.readonly { same = false; }
                 } else if contains_view(pt) && ps.held != av.held {
                     // A holder passed by value can contain longer-lived views
@@ -1622,12 +1648,14 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         let s = register_symbol(ctx.nodes[param].token, MaybeToken {}, 2, some_node(param), scope, ctx.nodes[param].flags);
         let ty = resolve_type(the_node(ctx.nodes[param].a), scope); ctx.symbols[s].ty = some_type(ty); ctx.symbols[s].state = 2;
         ctx.symbols[s].readonly = syntax_readonly(ctx.nodes[param].a, scope);
+        // Checked with no call, a reference to a resizable array refers to
+        // what the parameter is given, its own root (a shrink through it is
+        // checked at each call).
+        if actual == 0 && ctx.types[ty].kind == T_REFERENCE && ctx.types[the_type(ctx.types[ty].element)].kind == T_ARRAY && ctx.types[the_type(ctx.types[ty].element)].flags >= 3 { ctx.symbols[s].root = some_symbol(s); }
         if actual > 0 {
             let argument = ctx.nodes[ctx.edges[actual - 1].value];
             ctx.symbols[s].root = argument.root; ctx.symbols[s].held = argument.held; ctx.symbols[s].fields = argument.fields;
-            // A reference to a slice or reference variable refers to that
-            // variable, its slot (spec 3.8), not to what it views.
-            if ctx.types[ty].kind == T_REFERENCE && argument.place.past > 0 && (ctx.types[the_type(ctx.types[ty].element)].kind == T_SLICE || ctx.types[the_type(ctx.types[ty].element)].kind == T_REFERENCE) { ctx.symbols[s].root = argument.place; }
+            ctx.symbols[s].root = parameter_root(ty, value_of(ctx.edges[actual - 1].value));
             // A by-value holder's fields may differ in another activation.
             if ctx.types[ty].kind != T_REFERENCE && ctx.types[ty].kind != T_SLICE && contains_view(ty) { ctx.symbols[s].fields = MaybeEdge {}; }
             ctx.symbols[s].growshrink = argument.growshrink;

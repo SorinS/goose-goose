@@ -168,6 +168,8 @@ struct Progress {
     visit: i64 = 0,
     checking_function: MaybeSpec = MaybeSpec {},
     loop_depth: i64 = 0,
+    // A break was checked in the innermost loop or block being checked.
+    break_seen: bool = false,
     // The statement being checked, counted over the whole program.
     statement: i64 = 0,
     // The symbols before the innermost loop being checked, and a count of
