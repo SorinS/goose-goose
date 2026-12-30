@@ -1169,6 +1169,11 @@ func main() {
 	if strings.ContainsRune(*cc, filepath.Separator) {
 		*cc = abs(*cc)
 	}
+	// The assembler runs in each program's directory too, where a relative
+	// path (make's build/goose-asm, on Linux) would name nothing.
+	if strings.ContainsRune(*assembler, filepath.Separator) {
+		*assembler = abs(*assembler)
+	}
 	work := abs(*workFlag)
 	if _, err := os.Stat(filepath.Join(tests, "expected")); err != nil {
 		fatal("%s has no expected/: -tests names goose.git/test", tests)
