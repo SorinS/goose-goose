@@ -17,7 +17,7 @@ fn user_format_call(user: SpecId, pointer: const u8[:], stacked_value: bool) -> 
     let by_reference = ctx.types[symbol_type(parameter)].kind == T_REFERENCE;
     let before = if !by_reference { "*" } else if stacked_value { "gg_ref(" } else { "" };
     let after = if by_reference && stacked_value { ", NULL)" } else { "" };
-    return save_text(str("gg_function_", user, "(out, ", before, pointer, after, ", base);"));
+    return save_text(str(function_symbol(user), "(out, ", before, pointer, after, ", base);"));
 }
 // The helpers' prototypes, before the functions' (c_frames): a helper may
 // call the user's format, whose prototype follows them.

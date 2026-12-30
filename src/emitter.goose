@@ -25,10 +25,11 @@ fn c_name(symbol: SymbolId) -> const u8[:] { return save_text(str("v", symbol));
 // reader take as a label. The specialization makes it unique, and keeps it
 // apart from the C's own families of that shape (gg_eq_N, gg_render_N,
 // gg_equal_elements_N, gg_type_N, struct gg_frame_N; B2.5's islands,
-// gg_island_N): a function named after one of those is that name and _fn.
+// gg_island_N; an embedded file's bytes, gg_embed_N): a function named
+// after one of those is that name and _fn.
 fn function_symbol(id: SpecId) -> const u8[:] {
     let name = ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text;
-    let clash = name == "eq" || name == "render" || name == "equal_elements" || name == "type" || name == "frame" || name == "island";
+    let clash = name == "eq" || name == "render" || name == "equal_elements" || name == "type" || name == "frame" || name == "island" || name == "embed";
     return save_text(str("gg_", name, if clash { "_fn_" } else { "_" }, id));
 }
 // The specialization whose activation holds a symbol, or a function's own.
@@ -241,7 +242,7 @@ fn c_render(out: CValue, v: CValue) {
     if user > 0 && stacked(a.ty) {
         let parameter = the_symbol(ctx.nodes[second_child(ctx.specializations[user - 1].parameters)].symbol);
         let by_reference = ctx.types[symbol_type(parameter)].kind == T_REFERENCE;
-        emit(str("  gg_function_", user - 1, "(", dst, ", ", if by_reference { c_reference(a) } else { a.code }, ", ", base, ");\n")); return;
+        emit(str("  ", function_symbol((user - 1) as SpecId), "(", dst, ", ", if by_reference { c_reference(a) } else { a.code }, ", ", base, ");\n")); return;
     }
     if user > 0 || !(t.kind == T_INTEGER || t.kind == T_FLOAT || t.kind == T_BOOL || element_type(a.ty) == some_type(byte_type())) {
         let place = if a.address.len > 0 { a.address } else { snapshot(a).address };
