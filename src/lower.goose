@@ -72,6 +72,9 @@ struct IrValue {
     // The Goose source line the value comes from, its file's index above
     // bit 32 (src_pos); 0 for none. Only `--lines` reads it (%line).
     pos: i64 = 0,
+    // B2.6: the spill slot that holds the value while it is in none of the
+    // registers (x86.goose's spill_register), -1 where it is in its own.
+    spill: i64 = -1,
 }
 // A parameter's or local's value in the function being lowered.
 struct IrName { symbol: SymbolId, value: ValueId }

@@ -89,6 +89,10 @@ root struct Compiler {
     flow_loops: FlowLoop[>..<] = [],
     flow_wides: FlowWide[>..<] = [],
     wide_reads: WideRead[>..<] = [],
+    // B2.6: a block's spill slots (x86.goose's spill_register): whether each
+    // holds a register's value now, and what was known of that register.
+    spill_taken: bool[>..<] = [],
+    spill_bits: RegisterBits[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -336,7 +340,17 @@ struct Progress {
     // 1 the source's order only where no other variant fits (B2.4's way), 2
     // no soft conflicts in the coloring (flow_color's def_at), 4 a dump of
     // each function's blocks and registers on stderr (flow_dump), 128 no
-    // per-block places of a crowded loop's variables (flow_residency).
+    // per-block places of a crowded loop's variables (flow_residency), 256
+    // the cost of each lowering of a function whose block did not fit, on
+    // stderr (B2.6's flow_assemble_tries).
     asm_x: i64 = 0,
+    // B2.6: spills inside a block (x86.goose's spill_victim) allowed, and
+    // not now (a block's end); the most spill slots a block of the chosen
+    // code takes; and the chosen code's cost, its instructions weighted by
+    // their loops' depth (flow_assemble_tries compares two lowerings).
+    asm_spill: bool = false,
+    asm_no_evict: bool = false,
+    flow_spills: i64 = 0,
+    flow_cost: i64 = 0,
 }
 var now = Progress {};

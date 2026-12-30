@@ -217,8 +217,9 @@ struct FlowControl { again: i64, done: i64 }
 // arm of an if-converted `if` runs.
 struct FlowArm { current: MaybeValue, dirty: bool }
 // A move at a block's end, or at the function's entry: the low `width`
-// bits of register src, or the constant `value` where src is -1, into dst.
-struct FlowMove { dst: i64, src: i64, value: u64 = 0, width: i64 = 64, done: bool = false }
+// bits of register src, or the constant `value` where src is -1, into dst;
+// B2.6: or, where src is -1 and `slot` is not, spill slot `slot`'s.
+struct FlowMove { dst: i64, src: i64, value: u64 = 0, width: i64 = 64, done: bool = false, slot: i64 = -1 }
 // A local's variable, and for a range's binding the index it reads. Since
 // B2.4 also: a name of a constant (FLOW_CONSTANT, `constant`); a local array
 // in the frame (MEM_LOCAL, at `frame` among its areas) or in variables

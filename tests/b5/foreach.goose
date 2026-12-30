@@ -9,7 +9,7 @@
 // keeps a function with an unrolled loop in C without --all (unrolled,
 // dot4, xor_fold: the C compilers unroll it too, and fold or vectorize it).
 // asm: sum_slice weighted sum_array first_byte double_all sum_first hist
-// asm: find shrink unrolled dot4 xor_fold count_le mix
+// asm: find shrink unrolled dot4 xor_fold count_le mix main
 
 fn sum_slice(s: u32[:]) -> u64 { var t: u64 = 0; for x in s { t += x; } return t; }
 fn weighted(s: u16[:]) -> u64 { var t: u64 = 0; for x, i in s { t += (x as u64) * ((i + 1) as! u64); } return t; }

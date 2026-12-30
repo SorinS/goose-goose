@@ -97,6 +97,12 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     }
     // B2.5: in the measuring run, the instructions of the loops' blocks and
     // those of them that read or write a stack slot (flow_loops_why).
+    // B2.6: and the code's cost, each instruction weighted by its loops'
+    // depth (8 a level, as flow_color weighs a variable's uses).
+    if now.flow_counting && now.cur_block >= 0 {
+        let d = ctx.ir_blocks[now.cur_block].depth;
+        now.flow_cost += if d <= 0 { 1 } else if d == 1 { 8 } else if d == 2 { 64 } else { 512 };
+    }
     if now.flow_counting && now.cur_block >= 0 && ctx.ir_blocks[now.cur_block].depth > 0 {
         now.loop_insns++;
         var k = 0;
@@ -691,10 +697,177 @@ fn free_register(i: i64) -> i64 {
     // A function with control flow may push and use those the callee saves.
     if now.flow_mode {
         for r in [RBX, R12, R13, R14, R15, RBP] { if (r != RBP || now.flow_rbp) && register_free(r, i) { now.flow_used |= 1 << r; return r; } }
+        // B2.6: or spill the register whose values are read furthest ahead.
+        if now.asm_spill && !now.asm_no_evict {
+            let r = spill_victim(i);
+            if r >= 0 { spill_register(r, i); now.flow_used |= 1 << r; return r; }
+        }
         now.flow_pressure = true;
     }
     now.asm_failed = true;
     return RAX;
+}
+
+// ---- B2.6: spills inside a block ----------------------------------------------
+
+// Where every register holds a value read later, a block (in spill mode,
+// now.asm_spill) stores the register whose values are read furthest ahead
+// to a spill slot of the frame, and loads it back into a free register
+// just before the next instruction that reads it (Belady's rule: of the
+// values in registers, the one needed last goes). The slots follow the
+// variables' slots and the frame's areas; a register is stored and loaded
+// whole, so what was known of its bits holds again. Before this, a block
+// that did not fit had the function lowered again with fewer registers
+// for its variables, more of them in slots: tests/b5/crowded's crowd kept
+// eight of its seventeen words in slots, where clang keeps three.
+
+// Whether instruction k reads value j, itself or through an operand fused
+// into it (the operands assemble_block's last uses count there).
+fn reads_value(k: i64, j: i64) -> bool {
+    let x = ctx.ir_values[k];
+    for operand in [x.a, x.b, x.c] {
+        if operand.past == 0 { continue; }
+        let o = the_value(operand);
+        if o == j { return true; }
+        let y = ctx.ir_values[o];
+        if !y.fused { continue; }
+        if y.a.past > 0 && the_value(y.a) == j { return true; }
+        if (is_compare(y.op) || y.op == IR_MLOAD || y.op == IR_ADD || y.op == IR_SUB || y.op == IR_AND || y.op == IR_OR || y.op == IR_XOR) && y.b.past > 0 && the_value(y.b) == j { return true; }
+        if is_compare(y.op) && y.a.past > 0 && ctx.ir_values[the_value(y.a)].fused && ctx.ir_values[the_value(y.a)].op == IR_AND {
+            let z = ctx.ir_values[the_value(y.a)];
+            if (z.a.past > 0 && the_value(z.a) == j) || (z.b.past > 0 && the_value(z.b) == j) { return true; }
+        }
+    }
+    return false;
+}
+// The next instruction after i that reads value j: a block's result or a
+// call's argument read at the block's end; past the end where none does.
+fn next_use(j: i64, i: i64) -> i64 {
+    let last = now.asm_last;
+    var k = i + 1;
+    while k <= last {
+        let x = ctx.ir_values[k];
+        if x.read && !x.fused && x.op != IR_EFFECT && reads_value(k, j) {
+            return if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || x.op == IR_ARG { last } else { k };
+        }
+        k++;
+    }
+    return last + 1;
+}
+// The register to spill at instruction i: of those that hold values read
+// later, none of which i reads, the one whose next read comes last; -1
+// for none.
+fn spill_victim(i: i64) -> i64 {
+    var best = -1; var far = -1;
+    for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15, RBP] {
+        if (r == RCX && now.asm_cl) || (r == RBP && !now.flow_rbp) || now.asm_scratch & (1 << r) != 0 { continue; }
+        if r == now.asm_hoist_register && i < now.asm_hoist_until.past { continue; }
+        if r == now.asm_pair_register && i <= now.asm_pair_value { continue; }
+        var soonest = -1; var held = false; var blocked = false;
+        var j = now.asm_first;
+        while j < i {
+            let y = ctx.ir_values[j];
+            if y.home == r && y.last_use >= i {
+                held = true;
+                if reads_value(i, j) { blocked = true; }
+                let u = next_use(j, i);
+                if soonest < 0 || u < soonest { soonest = u; }
+            }
+            j++;
+        }
+        if !held || blocked { continue; }
+        if soonest > far { far = soonest; best = r; }
+    }
+    return best;
+}
+// Spill slot s's address: after the variables' slots and the frame's areas.
+fn spill_address(s: i64) -> const u8[:] {
+    let off = 8 * now.flow_out + 8 * now.flow_slots + now.flow_area + 8 * s;
+    if off == 0 { return "[rsp]"; }
+    return save_text(str("[rsp+", off, "]"));
+}
+// A free spill slot of the block, taken, holding register r: stored, and
+// what is known of r's bits kept.
+fn spill_slot(r: i64) -> i64 {
+    var s = -1;
+    for k in 0..ctx.spill_taken.len { if !ctx.spill_taken[k] && s < 0 { s = k; } }
+    if s < 0 { s = ctx.spill_taken.len; ctx.spill_taken.push(false); ctx.spill_bits.push(RegisterBits {}); }
+    ctx.spill_taken[s] = true;
+    ctx.spill_bits[s] = ctx.asm_bits[r];
+    if s + 1 > now.flow_spills { now.flow_spills = s + 1; }
+    x86("mov", str(spill_address(s), ", ", x86_register(r, 64)));
+    return s;
+}
+// The low `width` bits of spill slot s into register d.
+fn spill_load(d: i64, s: i64, width: i64) {
+    x86("mov", str(x86_register(d, width), ", ", spill_address(s)));
+    let b = ctx.spill_bits[s];
+    if width == 64 { set_bits(d, b); }
+    else { set_bits(d, RegisterBits { zero_from: if b.zero_from < 32 { b.zero_from } else { 32 }, zero32_from: b.zero32_from, sign32_from: b.sign32_from }); }
+}
+// Register r stored to a free spill slot at instruction i: the values in it
+// read at i or later are in the slot now.
+fn spill_register(r: i64, i: i64) {
+    let s = spill_slot(r);
+    var j = now.asm_first;
+    while j < i {
+        if ctx.ir_values[j].home == r && ctx.ir_values[j].last_use >= i { ctx.ir_values[j].home = -1; ctx.ir_values[j].spill = s; }
+        j++;
+    }
+}
+// Value o, spilled, loaded back for instruction i: into register `want`
+// where that is free, else into a free one (which may spill another); the
+// values that shared its slot share the register.
+fn reload_value(o: ValueId, i: i64, want: i64) {
+    let s = ctx.ir_values[o].spill;
+    if s < 0 { return; }
+    var r = want;
+    if r < 0 || (r == RCX && now.asm_cl) || !register_free(r, i) || now.asm_scratch & (1 << r) != 0 { r = free_register(i); }
+    else { now.flow_used |= 1 << r; }
+    spill_load(r, s, 64);
+    var j = now.asm_first;
+    while j < i {
+        if ctx.ir_values[j].spill == s { ctx.ir_values[j].home = r; ctx.ir_values[j].spill = -1; }
+        j++;
+    }
+    ctx.spill_taken[s] = false;
+}
+// Instruction i's operands, and those of an operand fused into it, loaded
+// back where they are spilled.
+fn reload_operands(i: i64) {
+    let x = ctx.ir_values[i];
+    for operand in [x.a, x.b, x.c] {
+        if operand.past == 0 { continue; }
+        let o = the_value(operand);
+        if ctx.ir_values[o].spill >= 0 { reload_value(o, i, -1); }
+        let y = ctx.ir_values[o];
+        if !y.fused { continue; }
+        if y.a.past > 0 && ctx.ir_values[the_value(y.a)].spill >= 0 { reload_value(the_value(y.a), i, -1); }
+        if (is_compare(y.op) || y.op == IR_MLOAD || y.op == IR_ADD || y.op == IR_SUB || y.op == IR_AND || y.op == IR_OR || y.op == IR_XOR) && y.b.past > 0 && ctx.ir_values[the_value(y.b)].spill >= 0 { reload_value(the_value(y.b), i, -1); }
+        if is_compare(y.op) && y.a.past > 0 && ctx.ir_values[the_value(y.a)].fused && ctx.ir_values[the_value(y.a)].op == IR_AND {
+            let z = ctx.ir_values[the_value(y.a)];
+            if z.a.past > 0 && ctx.ir_values[the_value(z.a)].spill >= 0 { reload_value(the_value(z.a), i, -1); }
+            if z.b.past > 0 && ctx.ir_values[the_value(z.b)].spill >= 0 { reload_value(the_value(z.b), i, -1); }
+        }
+    }
+}
+// Before a block's end: the spilled values its terminator reads, and a
+// call's arguments on the stack, loaded back (a return's into rax and rdx
+// where they are free); a block's result or a register argument still in a
+// slot moves from it, after the registers' moves (block_moves, emit_moves),
+// and a spill now stores a value only those read.
+fn reload_for_exit(first: i64, last: i64) {
+    now.asm_scratch = 0;
+    let t = ctx.ir_values[last];
+    if t.op == IR_RETURN && t.a.past > 0 { reload_value(the_value(t.a), last, RAX); }
+    if t.op == IR_RETURN && t.b.past > 0 { reload_value(the_value(t.b), last, RDX); }
+    var i = first;
+    while i < last {
+        let x = ctx.ir_values[i];
+        if x.op == IR_ARG && x.index >= 6 && x.a.past > 0 && ctx.ir_values[the_value(x.a)].spill >= 0 { reload_value(the_value(x.a), last, -1); }
+        i++;
+    }
+    reload_operands(last);
 }
 // Where instruction i, which reads its operands before it writes, computes
 // a value from operand a's register ra: the register its value would best
@@ -2442,6 +2615,7 @@ fn block_moves(first: i64, last: i64) {
             let y = ctx.ir_values[the_value(x.a)];
             let width = if x.bits == 64 { 64 } else { 32 };
             if y.op == IR_CONST && y.home < 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, value: if width == 64 { y.constant } else { y.constant & 4294967295 }, width: width }); }
+            else if y.spill >= 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, width: width, slot: y.spill }); }
             else if y.home != dst { ctx.flow_moves.push(FlowMove { dst: dst, src: y.home, width: width }); }
         }
         i++;
@@ -2503,6 +2677,7 @@ fn call_exit(b: i64, first: i64, last: i64) {
             let y = ctx.ir_values[the_value(x.a)];
             let width = if x.bits == 64 { 64 } else { 32 };
             if y.op == IR_CONST && y.home < 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, value: if width == 64 { y.constant } else { y.constant & 4294967295 }, width: width }); }
+            else if y.spill >= 0 { ctx.flow_moves.push(FlowMove { dst: dst, src: -1, width: width, slot: y.spill }); }
             else if y.home != dst { ctx.flow_moves.push(FlowMove { dst: dst, src: y.home, width: width }); }
         }
         i++;
@@ -2567,6 +2742,16 @@ fn emit_moves(busy: i64) {
             for m in ctx.flow_moves { if m.src >= 0 { taken |= 1 << m.src; } taken |= 1 << m.dst; }
             var scratch = -1;
             for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15, RBP] { if (r != RBP || now.flow_rbp) && taken & (1 << r) == 0 && scratch < 0 { scratch = r; } }
+            // B2.6: or, in spill mode, through a spill slot: one register of
+            // the cycle stored, its moves made from the slot after the rest.
+            if scratch < 0 && now.asm_spill {
+                var c = 0;
+                while ctx.flow_moves[c].done || ctx.flow_moves[c].src < 0 { c++; }
+                let held = ctx.flow_moves[c].src;
+                let s = spill_slot(held);
+                for j in 0..ctx.flow_moves.len { if !ctx.flow_moves[j].done && ctx.flow_moves[j].src == held { ctx.flow_moves[j].src = -1; ctx.flow_moves[j].slot = s; left--; } }
+                continue;
+            }
             if scratch < 0 { now.asm_failed = true; return; }
             now.flow_used |= 1 << scratch;
             var k = 0;
@@ -2577,7 +2762,8 @@ fn emit_moves(busy: i64) {
             for j in 0..ctx.flow_moves.len { if !ctx.flow_moves[j].done && ctx.flow_moves[j].src == src { ctx.flow_moves[j].src = scratch; } }
         }
     }
-    for m in ctx.flow_moves { if m.src < 0 { load_constant(m.value, m.dst); } }
+    for m in ctx.flow_moves { if m.src < 0 && m.slot >= 0 { spill_load(m.dst, m.slot, m.width); } }
+    for m in ctx.flow_moves { if m.src < 0 && m.slot < 0 { load_constant(m.value, m.dst); } }
 }
 
 // Appends block b's code, values first..last (its terminator last), or in a
@@ -2615,9 +2801,10 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     }
     now.asm_hoist_register = -1; now.asm_hoist_until = MaybeValue {};
     for r in 16 { ctx.asm_bits[r] = RegisterBits {}; }
+    ctx.spill_taken.resize(0);
     var i = first;
     while i <= last {
-        ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false;
+        ctx.ir_values[i].home = -1; ctx.ir_values[i].last_use = -1; ctx.ir_values[i].read = false; ctx.ir_values[i].spill = -1;
         ctx.ir_values[i].readers = 0; ctx.ir_values[i].fused = false; ctx.ir_values[i].wide = false; ctx.ir_values[i].extensions = 0; ctx.ir_values[i].demand = 0; ctx.ir_values[i].rmw = false;
         let rop = ctx.ir_values[i].op;
         if rop == IR_KEEP || rop == IR_ARG || rop == IR_EFFECT || i == last { ctx.ir_values[i].read = true; }
@@ -2813,6 +3000,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
                 i++; continue;
             }
             if !(y.op == IR_LOAD && y.index == x.index) {
+                if y.spill >= 0 { reload_value(the_value(x.a), i, -1); }
                 var busy = 0;
                 var j = now.asm_first;
                 while j < i { let z = ctx.ir_values[j]; if z.home >= 0 && z.last_use >= i { busy |= 1 << z.home; } j++; }
@@ -2823,6 +3011,8 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             i++; continue;
         }
         if !x.read || x.fused || x.op == IR_CONST || x.op == IR_GET || x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || x.op == IR_RESULT { i++; continue; }
+        // B2.6: its operands back in registers where they are spilled.
+        if ctx.spill_taken.len > 0 { reload_operands(i); }
         if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR { select_binary(i); }
         else if x.op == IR_NEG || x.op == IR_NOT { select_unary(i); }
         else if x.op == IR_SHL || x.op == IR_SHR { select_shift(i); }
@@ -2840,6 +3030,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         else { now.asm_failed = true; }
         i++;
     }
+    if ctx.spill_taken.len > 0 { reload_for_exit(first, last); }
     block_exit(b, first, last);
     return !now.asm_failed;
 }
@@ -3250,7 +3441,7 @@ fn flow_loops_why() -> const u8[:] {
     // A crowded loop whose turns read and write slots little, as clang's
     // allocator leaves ChaCha20's rounds (flow_residency: four of 102
     // instructions and the count), may go; one more of slots stays in C.
-    if now.flow_slots > 0 && now.loop_slot_insns * 16 > now.loop_insns { return "eligibility: a loop with stack slots"; }
+    if (now.flow_slots > 0 || now.flow_spills > 0) && now.loop_slot_insns * 16 > now.loop_insns { return "eligibility: a loop with stack slots"; }
     var recurrence = false;
     var tests = 0;
     let fo = now.flow_order;
@@ -3385,7 +3576,7 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
 }
 fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
     now.flow_pressure = false; now.flow_budget = 14;
-    now.flow_resident_failed = false;
+    now.flow_resident_failed = false; now.asm_spill = false;
     var taken = flow_assemble_once(id, path);
     // B2.5: the loop's places of its variables (flow_residency) did not fit.
     if !taken && now.flow_resident_failed && !now.flow_sroa_retry {
@@ -3393,6 +3584,42 @@ fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
         taken = flow_assemble_once(id, path);
     }
     if now.flow_sroa_retry { return false; }
+    if taken || !now.flow_pressure { return taken; }
+    // B2.6: a block did not fit. The function with 14, 13 or 12 registers
+    // for its variables and spills inside its blocks (spill_victim), the
+    // cheapest of those, against the ways below, which split blocks and
+    // give the variables fewer registers until the blocks fit: whichever
+    // costs less, its instructions weighted by their loops' depth.
+    let mark = asm_mark();
+    if now.asm_x & 256 != 0 { write_stderr(str("== ", ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text, "\n")); }
+    var spill_budget = -1; var spill_cost = 0;
+    for budget in [14, 13, 12] {
+        now.asm_spill = true; now.flow_pressure = false; now.flow_budget = budget;
+        let ok = flow_assemble_once(id, path);
+        now.asm_spill = false;
+        asm_unwind(mark);
+        if now.flow_sroa_retry { return false; }
+        if now.asm_x & 256 != 0 { write_stderr(str("spill budget ", budget, ": ", if ok { "ok" } else { "no" }, " cost ", now.flow_cost, " spills ", now.flow_spills, " slots ", now.flow_slots, "\n")); }
+        if ok && (spill_budget < 0 || now.flow_cost < spill_cost) { spill_budget = budget; spill_cost = now.flow_cost; }
+    }
+    now.flow_pressure = true; now.flow_budget = 14;
+    taken = flow_assemble_retries(id, path);
+    if now.asm_x & 256 != 0 { write_stderr(str("old ways: ", if taken { "ok" } else { "no" }, " cost ", now.flow_cost, " budget ", now.flow_budget, "\n")); }
+    if now.flow_sroa_retry { return false; }
+    if spill_budget >= 0 && (!taken || spill_cost < now.flow_cost) {
+        if taken { asm_unwind(mark); }
+        now.asm_spill = true; now.flow_pressure = false; now.flow_budget = spill_budget;
+        taken = flow_assemble_once(id, path);
+        if now.asm_x & 256 != 0 { write_stderr(str("chosen: spill budget ", spill_budget, " ", if taken { "ok" } else { "no" }, " cost ", now.flow_cost, " slots ", now.flow_slots, "\n")); }
+        now.asm_spill = false; now.flow_budget = 14;
+    }
+    return taken;
+}
+// The ways B2.2 to B2.4 made a function whose block did not fit fit: fewer
+// registers for the variables, then a block after each inlined call
+// statement, then after each binding and each assignment.
+fn flow_assemble_retries(id: SpecId, path: const u8[:]) -> bool {
+    var taken = false;
     // B2.4: fewer registers for the variables first, a block's values in
     // the rest, before any block is split (an inlined body's values were
     // all in one block).
@@ -3411,7 +3638,7 @@ fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
         b0 = b0 - 1;
     }
     if taken { now.flow_budget = 14; return true; }
-    if taken || !now.flow_pressure { return taken; }
+    if !now.flow_pressure { return false; }
     // Then a block after each binding, and fewer registers for variables,
     // until the blocks' values fit beside them.
     let split = now.flow_split;
@@ -3432,6 +3659,12 @@ fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
     now.flow_split = split; now.flow_budget = 14; now.flow_split_assignments = false;
     return taken;
 }
+// B2.6: where the candidates so far end, to drop the candidate of a
+// lowering that another replaces (flow_assemble_tries); its text stays in
+// ctx.asm_text, which only the candidates' ranges of are written.
+struct AsmMark { candidates: i64, callees: i64, islands: i64 }
+fn asm_mark() -> AsmMark { return AsmMark { candidates: ctx.asm_candidates.len, callees: ctx.asm_callees.len, islands: ctx.asm_islands.len }; }
+fn asm_unwind(m: AsmMark) { ctx.asm_candidates.resize(m.candidates); ctx.asm_callees.resize(m.callees); ctx.asm_islands.resize(m.islands); }
 fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     let lowered = flow_function(id);
     now.ir_pos = 0;
@@ -3527,9 +3760,12 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     for v in fv..ctx.ir_vars.len { if ctx.ir_vars[v].register >= 0 { now.flow_used |= 1 << ctx.ir_vars[v].register; } }
     now.flow_setcc = 0; now.flow_branches = 0; now.flow_loop_tests = 0; now.flow_cmovs = 0; now.flow_panics = 0; now.flow_panic_kinds = 0;
     now.loop_insns = 0; now.loop_slot_insns = 0; now.flow_counting = true;
+    now.flow_spills = 0; now.flow_cost = 0;
     let measured = flow_dry_run(entry);
     now.flow_counting = false;
     if !measured { now.flow_mode = false; return false; }
+    // (The pushes and pops of the registers the callee saves count too.)
+    for r in [RBX, R12, R13, R14, R15, RBP] { if now.flow_used & (1 << r) != 0 { now.flow_cost += 2; } }
     let panics = now.flow_panics;
     let kinds = now.flow_panic_kinds;
     // The eligibility rule's second part: a function that keeps two or more
@@ -3582,7 +3818,8 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // compilers' allocators spill better, or not at all (README).
     // B2.5: but a crowded loop the loop rule lets through, its slots' traffic
     // little (flow_residency: clang's spills of ChaCha20's rounds).
-    if !now.flow_all && now.flow_slots > 0 && !admitted { flow_why_rule("eligibility: stack slots"); now.flow_mode = false; return false; }
+    // B2.6: and spills inside a block, likewise.
+    if !now.flow_all && (now.flow_slots > 0 || now.flow_spills > 0) && !admitted { flow_why_rule("eligibility: stack slots"); now.flow_mode = false; return false; }
     // And one that reads a declared argument from the stack (a seventh or
     // later): the C compilers read it within the instruction that uses it
     // (an add, a cmp of memory), which the backend's forms do not, and
@@ -3614,7 +3851,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // The frame: the slots of the variables in memory and the stack
     // arguments of the calls, rsp 16-byte aligned at each call.
     now.flow_out = if now.flow_max_args > 6 { now.flow_max_args - 6 } else { 0 };
-    now.flow_frame = 8 * (now.flow_slots + now.flow_out) + now.flow_area;
+    now.flow_frame = 8 * (now.flow_slots + now.flow_out) + now.flow_area + 8 * now.flow_spills;
     if now.flow_calls > 0 && (8 + 8 * pushed_count() + now.flow_frame) % 16 != 0 { now.flow_frame = now.flow_frame + 8; }
     // The file.
     let start = ctx.asm_text.len;

@@ -3,11 +3,11 @@
 // checked against 16) and with constant ones (no check); a double round of
 // eight constant quarter rounds, straight-line, its sixteen words and the
 // pointer more than the registers hold (stack slots keep it in C but with
-// --all); and the block function, which stays in C even with --all: its
-// loops, and its call of double_round with a reference, which the backend
-// does not pass yet (B2.4). main checks section 2.3.2's block and prints a
-// checksum of more blocks.
-// asm: quarter column_qr double_round mix main
+// --all); and the block function, which stayed in C even with --all until
+// B2.6 (its loop of eight quarter rounds over memory, double_round inlined,
+// did not fit the registers; since B2.6 values spill inside the block).
+// main checks section 2.3.2's block and prints a checksum of more blocks.
+// asm: quarter column_qr double_round chacha_block mix main
 
 fn quarter(x: u32[16]&, ia: i64, ib: i64, ic: i64, id: i64) {
     var a = x[ia]; var b = x[ib]; var c = x[ic]; var d = x[id];
