@@ -182,6 +182,10 @@ struct Progress {
     // The for loops being checked, the first of ctx.live_views: a stack that
     // never shrinks, so that no table of ctx does while the checker runs.
     live_count: i64 = 0,
+    // The nodes the const for expansion being checked has made, its nested
+    // ones' included, and how deep they nest (expand_const_for).
+    const_for_nodes: i64 = 0,
+    const_for_depth: i64 = 0,
     c_temporary: i64 = 0,
     c_function: MaybeSpec = MaybeSpec {},
     c_result: i64 = 0,

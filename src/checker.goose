@@ -676,7 +676,16 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     else if tag == N_BIND { check_binding(n, scope); }
     else if tag == N_ASSIGN { check_assignment(n, scope); }
     else if tag == N_DEFER { error_at(x.token, "not supported by goose-goose yet: defer"); }
-    else if tag == N_CONST_FOR { error_at(x.token, "not supported by goose-goose yet: const for"); }
+    else if tag == N_CONST_FOR {
+        // Expanded where it is checked, into the block of a copy of its
+        // body for each entry (expand_const_for), which is then checked.
+        now.const_for_depth++;
+        if now.const_for_depth == 1 { now.const_for_nodes = 0; }
+        expand_const_for(n, scope);
+        let expanded = check_expression(n, scope, expected);
+        now.const_for_depth--;
+        return expanded;
+    }
     else if tag == N_CONST_IF { error_at(x.token, "not supported by goose-goose yet: const if"); }
     else if tag == N_CONST_ASSERT { error_at(x.token, "not supported by goose-goose yet: const assert"); }
     else if tag == N_MULTI_ASSIGN { error_at(x.token, "not supported by goose-goose yet: an assignment of several results"); }
@@ -720,6 +729,101 @@ recursive fn results_call(n: NodeId) -> MaybeNode {
     return some_node(n);
 }
 
+// `const for <B> in source { body }` (spec 6.5), expanded where it is
+// checked: n becomes a block of one block for each entry of the source, a
+// copy of the body in which each use of the binding is the entry, a copy of
+// a constant of `[c1, c2, ...]` or of a type of `types<T1, T2, ...>`. The
+// copies count against goose's limit on what an expansion generates.
+fn expand_const_for(n: NodeId, scope: ScopeId) {
+    let x = ctx.nodes[n];
+    let source = the_node(x.b);
+    let src = ctx.nodes[source];
+    let name = if src.tag == N_NAME { ctx.tokens[src.token].text } else { "" };
+    if name == "fields" || name == "variants" { error_at(src.token, str("not supported by goose-goose yet: const for over ", name, "<...>")); }
+    let types = src.tag == N_NAME && name == "types" && src.flags & 1 == 0;
+    if !types && src.tag != N_ARRAY { error_at(src.token, "const for source must be fields<T>, variants<E>, types<...>, or [constants]"); }
+    if child_count(n) != 1 { error_at(x.token, str("a const for over ", if types { "types<...>" } else { "[constants]" }, " takes one binding")); }
+    let binder = ctx.nodes[the_node(first_child(n))].token;
+    var e = src.first.past;
+    while e > 0 {
+        let entry = ctx.edges[e - 1].value;
+        if !types {
+            constant_names(entry, scope, "const for source");
+            if !const_for_constant(entry, scope) { error_at(ctx.nodes[entry].token, "const for source requires a scalar or string constant"); }
+        }
+        e = ctx.edges[e - 1].next.past;
+    }
+    let body = the_node(x.c);
+    ctx.nodes[n] = Node { tag: N_BLOCK, token: x.token, ns: x.ns };
+    e = src.first.past;
+    while e > 0 {
+        let before = ctx.nodes.len;
+        let copy = clone_tree(body);
+        substitute_binding(copy, binder, ctx.edges[e - 1].value, types, 0);
+        now.const_for_nodes += ctx.nodes.len - before;
+        if now.const_for_nodes > 100000 { error_at(x.token, "const for expansion exceeds 100000 generated nodes"); }
+        child(n, copy);
+        e = ctx.edges[e - 1].next.past;
+    }
+}
+// A constant a const for's list may hold (spec 6.5): a scalar or string
+// literal, a named global constant, an integer constant expression.
+recursive fn const_for_constant(n: NodeId, scope: ScopeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_INT || x.tag == N_FLOAT || x.tag == N_STRING || x.tag == N_BOOL { return true; }
+    return const_for_integer(n, scope);
+}
+recursive fn const_for_integer(n: NodeId, scope: ScopeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_INT { return true; }
+    if x.tag == N_NAME {
+        let found = lookup(n, scope, 2).past;
+        return found > 0 && ctx.symbols[found - 1].scope == 0 && ctx.symbols[found - 1].flags & 1 == 0;
+    }
+    let op = ctx.tokens[x.token].text;
+    if x.tag == N_UNARY && x.a.past > 0 && (op == "-" || op == "~" || op == "(") { return const_for_integer(the_node(x.a), scope); }
+    if x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 && op != "&&" && op != "||" && op != "==" && op != "!=" && op != "<" && op != "<=" && op != ">" && op != ">=" { return const_for_integer(the_node(x.a), scope) && const_for_integer(the_node(x.b), scope); }
+    return false;
+}
+// The uses of a const for's binding in a copy of its body made its entry,
+// in nested functions too; a name the body declares that hides it is not
+// supported yet. A break or a continue may not leave the copy (loops, the
+// loops and blocks around it inside the body).
+recursive fn substitute_binding(n: NodeId, binder: TokenId, entry: NodeId, types: bool, loops: i64) {
+    let x = ctx.nodes[n];
+    let hides = "not supported by goose-goose yet: a name in a const for's body that hides its binding";
+    if x.tag == N_BIND {
+        var e = x.first.past;
+        while e > 0 { if same_name(ctx.nodes[ctx.edges[e - 1].value].token, binder) { error_at(ctx.nodes[ctx.edges[e - 1].value].token, hides); } e = ctx.edges[e - 1].next.past; }
+    }
+    if (x.tag == N_FUNCTION || x.tag == N_PARAM || x.tag == N_GENERIC) && same_name(x.token, binder) { error_at(x.token, hides); }
+    if x.tag == N_FOR {
+        if x.a.past > 0 && same_name(ctx.nodes[the_node(x.a)].token, binder) { error_at(x.token, hides); }
+        let counter = x.first.past;
+        if counter > 0 && same_name(ctx.nodes[ctx.edges[counter - 1].value].token, binder) { error_at(x.token, hides); }
+    }
+    if x.tag == N_CONST_FOR {
+        // Its source sees this binding; its body, unless it binds the name.
+        if x.b.past > 0 { substitute_binding(the_node(x.b), binder, entry, types, loops); }
+        var bound = false;
+        var e = x.first.past;
+        while e > 0 { if same_name(ctx.nodes[ctx.edges[e - 1].value].token, binder) { bound = true; } e = ctx.edges[e - 1].next.past; }
+        if !bound && x.c.past > 0 { substitute_binding(the_node(x.c), binder, entry, types, loops); }
+        return;
+    }
+    if x.flags & 1 == 0 && same_name(x.token, binder) && ((!types && x.tag == N_NAME) || (types && x.tag == N_TYPE)) {
+        let made = clone_tree(entry);
+        ctx.nodes[n] = ctx.nodes[made];
+        // A type keeps the qualifiers written on its binding's use.
+        if types { ctx.nodes[n].flags |= x.flags & (16 | TYPE_LINEAR); }
+        return;
+    }
+    if (x.tag == N_BREAK || x.tag == N_CONTINUE) && loops == 0 { error_at(x.token, str(if x.tag == N_BREAK { "break" } else { "continue" }, " cannot cross a const for expansion boundary")); }
+    let inner = if x.tag == N_WHILE || x.tag == N_FOR || x.tag == N_LOOP || x.tag == N_EARLY || x.tag == N_FUNCTION { loops + 1 } else { loops };
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 { substitute_binding(the_node(sub), binder, entry, types, inner); } }
+    var e = x.first.past;
+    while e > 0 { substitute_binding(ctx.edges[e - 1].value, binder, entry, types, inner); e = ctx.edges[e - 1].next.past; }
+}
 // A constant integer operation's value, as goose folds it (spec 3.1): the
 // operation at i64, or at u64 where an operand is one, wrapping, a shift's
 // count masked; a division by zero, or of i64's minimum by -1, is left to
