@@ -163,10 +163,18 @@ fn c_symbol(symbol: SymbolId) -> const u8[:] {
     if is_returned(symbol) { return save_text(str("(*", c_frame(owner), "->result.header)")); }
     return save_text(str(c_frame(owner), "->", c_name(symbol)));
 }
+// A parameter that takes a value on a data stack (spec C.3): the caller
+// builds it on a stack of its own, which the callee is given with it and
+// grows it on.
+fn stack_parameter(symbol: SymbolId) -> bool {
+    let s = ctx.symbols[symbol];
+    return s.scope != 0 && s.decl.past > 0 && ctx.nodes[the_node(s.decl)].tag == N_PARAM && s.ty.past > 0 && stacked(the_type(s.ty));
+}
 fn c_stack(symbol: SymbolId) -> const u8[:] {
     if ctx.symbols[symbol].scope == 0 { return c_global_stack(ctx.symbols[symbol].slot); }
     let owner = symbol_function(symbol);
     if is_returned(symbol) { return save_text(str(c_frame(owner), "->result.stack")); }
+    if stack_parameter(symbol) { return save_text(str(c_frame(owner), "->s", symbol)); }
     return save_text(str("gg_get_stack(", c_frame(owner), "->base + ", ctx.symbols[symbol].slot, ")"));
 }
 fn c_global_stack(slot: i64) -> const u8[:] { return save_text(str("gg_get_stack(", slot, ")")); }
@@ -633,7 +641,7 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         // own (spec 7.2), whatever array or slice it is made from.
         if stacked(expected) {
             let slot = c_array_temp(expected); c_into(ctx.edges[e - 1].value, slot);
-            arguments.push(slot.code);
+            arguments.push(slot.code); arguments.push(slot.stack);
         } else {
             let value = snapshot(converted(c_expression(ctx.edges[e - 1].value), expected));
             arguments.push(if crossing { boundary_argument(value.code, expected) } else { value.code });
@@ -901,7 +909,9 @@ fn c_signature(id: SpecId) {
     while e > 0 {
         let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol);
         if comma { emit(", "); } comma = true;
-        emit(str(c_type(symbol_type(symbol)), " p", symbol)); e = ctx.edges[e - 1].next.past;
+        emit(str(c_type(symbol_type(symbol)), " p", symbol));
+        if stack_parameter(symbol) { emit(str(", gg_stack *s", symbol)); }
+        e = ctx.edges[e - 1].next.past;
     }
     // The frame of each function value it is bound to (spec 7.6).
     if spec.funvals.past > 0 {
@@ -984,6 +994,7 @@ fn c_frames() {
             if s.kind != 2 || s.scope == 0 || ctx.scopes[s.scope].function != own { continue; }
             let symbol = j as SymbolId;
             if spec.returned != some_symbol(symbol) { emit(str("  ", c_type(the_type(s.ty)), " ", c_name(symbol), ";\n")); }
+            if stack_parameter(symbol) { emit(str("  gg_stack *s", symbol, ";\n")); }
         }
         emit("};\n"); c_signature(id); emit(";\n");
     }
@@ -1004,7 +1015,7 @@ fn prepare_emission() {
         if s.scope == 0 {
             let slots = if stacked(the_type(s.ty)) { 1 } else { t.slots };
             if slots > 0 { ctx.symbols[i].slot = now.c_global_slots; now.c_global_slots += slots; }
-        } else if stacked(the_type(s.ty)) {
+        } else if stacked(the_type(s.ty)) && !stack_parameter(i as SymbolId) {
             let owner = the_spec(ctx.scopes[s.scope].function);
             if !is_returned(i as SymbolId) { ctx.symbols[i].slot = ctx.specializations[owner].c_slots; ctx.specializations[owner].c_slots++; }
         }
@@ -1046,7 +1057,11 @@ fn emit_function(id: SpecId) {
         }
     }
     var e = ctx.nodes[spec.parameters].first.past;
-    while e > 0 { let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol); emit(str("  ", c_symbol(symbol), " = p", symbol, ";\n")); e = ctx.edges[e - 1].next.past; }
+    while e > 0 {
+        let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol); emit(str("  ", c_symbol(symbol), " = p", symbol, ";\n"));
+        if stack_parameter(symbol) { emit(str("  frame.s", symbol, " = s", symbol, ";\n")); }
+        e = ctx.edges[e - 1].next.past;
+    }
     if spec.funvals.past > 0 {
         e = ctx.nodes[the_node(spec.funvals)].first.past;
         while e > 0 { let symbol = the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol); emit(str("  ", c_symbol(symbol), " = p", symbol, ";\n")); e = ctx.edges[e - 1].next.past; }
