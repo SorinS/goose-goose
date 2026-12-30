@@ -44,9 +44,9 @@ makes what runs. Two checks tie them together.
   calling convention.
 - **goose-asm** assembles the same NASM text into an object file. Its
   objects are byte-identical to nasm's.
-- **The byte check** decodes the object's bytes back into instructions and
-  compares them with the proved ones, so the assembler needn't be
-  trusted.
+- **The byte check** decodes the linked program's bytes back into
+  instructions and compares them with the proved ones, so neither the
+  assembler nor the linker needs to be trusted.
 
 So the assembly can come from anywhere: goose-goose today, and hand-tuned
 or agent-tuned kernels later. Whoever writes it, the same proof decides
@@ -60,8 +60,8 @@ whether it is right, and the same speed gate decides whether it ships.
 | goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; B3 next |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
-| goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM reader; the byte decoder; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
-| goose-asm | A NASM-compatible assembler in Goose: flat binaries, ELF64, win64 and win32 COFF; DWARF line tables (`-g -F dwarf`) and unwind information (`--cfi`) | 0.4.0, goose-goose's default assembler on Linux |
+| goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM code reader; the byte decoder; the byte check; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
+| goose-asm | A NASM-compatible assembler in Goose: flat binaries, ELF64, win64 and win32 COFF; DWARF line tables (`-g -F dwarf`) and unwind information (`--cfi`) | 0.4.0, goose-goose's default assembler on every platform |
 | goose-debugger, goose-profiler | lldb integration with a DAP adapter written in Goose, and goose-pprof, a sampling CPU profiler | 0.6.0 |
 
 ## Step by step
@@ -74,12 +74,13 @@ whether it is right, and the same speed gate decides whether it ships.
 | goose-goose's front end | `build/stage1 --check prog.goose` | goose-goose accepts it: the subset it compiles |
 | Translatable to Lean | `hiss check prog.goose` | hiss can translate it, or says what it can't (our fork's dev branch reports every declaration it leaves out; that change is on its way upstream) |
 | The spec builds | `hiss lean prog.goose -o Spec.lean`, then `lake build` | The translation is well-typed Lean |
-| It compiles and runs the same | `make difftest` (goose-goose) | `goose run`, goose-goose's C, and its C with assembly print the same |
+| It compiles and runs the same | `make difftest` (goose-goose) | `goose run`, goose-goose's C, and its C with assembly (on x86-64 Linux) print the same |
 | The compiler compiles itself | `make bootstrap` | Stages 2 and 3 emit identical C, and a self-check |
 | goose's test suite | `make goosetests` | How many of goose's own test programs go through, and that none regresses |
 
 `make difftest` is the main correctness net for the compiler.
-- **Three builds:** every test program runs through the three builds above.
+- **Three builds:** every test program runs through the three builds above
+  (the assembly build on x86-64 Linux).
 - **Random calls:** each assembly function is called 20,000 times against
   its C version, with random arguments, including random bits above
   what the calling convention defines.
@@ -207,7 +208,7 @@ theorem qr_step_meets_code {k : Nat} (hk : XInfixAt code k) :
 **Reading the code:**
 - `asm_text_nasm` reads the NASM file when the module builds, pinned by
   the MANIFEST's SHA-256.
-- Graken's NASM reader gives each line's instruction, and Kraken's own
+- Graken's NASM code reader gives each line's instruction, and Kraken's own
   parser must give the same term for the line's AT&T spelling. A reader
   bug can therefore only refuse a program, never change one.
 - AsmRead admits only the instruction forms the allowed list marks
@@ -245,7 +246,7 @@ separation logic for memory.
 ### 5. Assemble
 
 ```
-goose-asm -f elf64 -g -F dwarf --cfi -o f.o f.asm      # goose-goose's builds and tests (make's default ASM on Linux)
+goose-asm -f elf64 -g -F dwarf --cfi -o f.o f.asm      # goose-goose's builds and tests (make's default ASM)
 goose-asm -f elf64 --before "section .note.GNU-stack noalloc noexec nowrite progbits" -o f.o f.asm
 ```
 
@@ -255,29 +256,58 @@ goose-asm -f elf64 --before "section .note.GNU-stack noalloc noexec nowrite prog
   tables, which follow goose-goose's `%line` lines into the Goose source;
   `--cfi` writes `.eh_frame` (and `.debug_frame` with `-g`) for functions
   of goose-goose's shape. goose-goose's Makefile builds goose-asm v0.4.0
-  and assembles with both on Linux; nasm stays selectable (`ASM=nasm`),
-  and is the default on macOS, where goose-asm writes no Mach-O.
+  and assembles with both.
+- **The default everywhere:** `ASM` is goose-asm on every platform. It
+  writes ELF and no Mach-O (none is planned), so the assembly is linked
+  and run on x86-64 Linux; on macOS difftest and goosetests take the C
+  path alone (`-asm none`), and bench has nothing to time. Nothing needs
+  nasm: `ASM=nasm` is the opt-in way to the x86-64 Mach-O path, on an
+  Intel Mac or under Rosetta (`-f macho64 --gprefix _ -g -F dwarf`).
 - **Formats:** flat binaries, ELF64, win64 and win32 COFF objects.
 - **In a Goose package,** a CMake part assembles the NASM files with
-  goose-asm or nasm, chosen through `ASM_NASM`.
+  goose-asm, taken from PATH, as goose-lean's link package does; `ASM_NASM`
+  can name another assembler.
 - **The stack:** `--before` puts the non-executable-stack note in front
   of the file, so the files stay exactly as the proofs read them.
 
 ### 6. Check the bytes (A5)
 
-The byte check decodes the object's bytes, with Graken's copy of Doppio's
-decoder, back into the instructions the proof is about. Today it runs on
-every line of the proved files (`nasm-bytes-check.sh`), and every line
-decodes.
-- **The decoder:** its rows for the shift and rotate group and for
-  `movsx` were cross-checked against llvm-mc and GNU objdump on 48,144
-  instructions, with no disagreement.
-- **Still open:**
-  - calls to symbols outside the file, which are relocations, need their
-    relocations applied before decoding;
-  - the whole linked binary, rather than file by file;
-  - 146 forms of the allowed list the decoder can't read yet, none of
-    them emitted by goose-goose.
+Graken's `byte_check` reads the linked program itself: the executable
+`goose build` writes, a position-independent one, or the JIT library
+`goose run` loads. It checks every file each MANIFEST pins, with the
+MANIFEST's SHA-256 pinned as the proof's `asm_text_nasm` line pins it.
+- **The symbol:** the file's first label is a global whose symbol, with
+  the assembler's `--prefix`, is in `.text` exactly once.
+- **The instructions:** from that address, each instruction line's bytes,
+  decoded by Graken's copy of Doppio's decoder, are exactly the
+  instruction the proof is about: the one Graken's NASM code reader gives
+  for the line, in order, with each label where the decoding reaches it.
+  That is the placement each theorem assumes (`XInfixAt code k`), shown
+  in the binary.
+- **The calls out:** each `extern` name is its one symbol, and every call
+  or jump naming it lands exactly there. The linker's relocations are
+  checked, not trusted, and the panic routine an `ends` names is its
+  symbol's address.
+- **The tables:** a file's `.rodata` is in the program byte for byte,
+  where its first use reaches, with its alignments holding there. The
+  NASM code reader lays out each file's `.rodata` on its own, as nasm
+  does.
+- **As the loader maps it:**
+  - Bytes come through `PT_LOAD` segments that are not writable, and that
+    are executable, for code.
+  - A program whose dynamic section lets the loader patch read-only
+    segments (`DT_TEXTREL`) is refused, as is anything else unexpected.
+  - Each failure names the file's line.
+- **Where it runs:**
+  - goose-lean's link test runs it on all eight programs it builds: clang
+    17 and GCC 14.1, `goose build` and `goose run`, nasm and goose-asm.
+  - CI's link job runs it on its program.
+  - Copies with one byte of a function changed, one call pointed elsewhere
+    or one jump made short must each fail at their line, and do.
+- **The ELF reading** is cross-checked against readelf and objdump, GNU's
+  and LLVM's: every symbol, instruction and table line read alike.
+- **Still open:** the 14 EVEX forms of the allowed list, which the decoder
+  can't read yet and the check refuses. goose-goose emits none.
 
 ### 7. Link
 
@@ -387,14 +417,14 @@ the assembler.
 
 | Target | Path today | Notes |
 |---|---|---|
-| Linux x86-64 | goose-goose's C + NASM, goose-asm or nasm → ELF64, linked by cc/ld/gold/lld | The tested path, with clang 17 and GCC 14.1 |
-| macOS (Apple silicon) | goose-goose's C | x86-64 assembly runs only under Rosetta, for tests (nasm `-f macho64`); the AArch64 backend is later |
+| Linux x86-64 | goose-goose's C + NASM, goose-asm → ELF64, linked by cc/ld/gold/lld | The tested path, with clang 17 and GCC 14.1; nothing needs nasm |
+| macOS | goose-goose's C: difftest and goosetests take the C path alone (`-asm none`), and bench has nothing to time | goose-asm writes no Mach-O, and none is planned; `ASM=nasm` is the opt-in way to the x86-64 Mach-O path, on an Intel Mac or under Rosetta; the AArch64 backend is later |
 | Windows x64 | goose-goose's C; goose-asm writes win64 COFF, linked by lld-link | Not yet run on Windows |
 | Bare metal | goose-asm `-f bin` | Builds the BareMetal kernel and the Pure64 bootloader byte-identically to nasm |
 | Linux arm64 | goose-goose's C, which bootstraps there with clang and GCC | The AArch64 backend is later; DeepMind's model, checked on Graviton4, is its semantics |
 
 The proved code is the same bytes in every build: the byte check ties the
-object to the proof, and the link test runs the linked result.
+linked program to the proof, and the link test runs it.
 
 ## Optimization
 
@@ -591,8 +621,11 @@ calls.
 | The x86-64 model (Kraken) | Kraken's tests and fuzzing against hardware (Sapphire Rapids), and nasm's encodings |
 | The AArch64 model (DeepMind) | Sail, Unicorn, LLVM and qemu (DeepMind's own tests); then 243 instruction forms on an Apple M1, and the same forms plus 462 SVE and SVE2 forms on Graviton4, millions of random cases with no difference. It decodes nine SVE2.2 forms Graviton4 lacks, so an allowed list for that processor must leave them out |
 | hiss's translation | Differential tests (Lean's evaluation against `goose run`), and review. The weakest link: it is trusted to mean what the Goose source means. It translates release-build semantics by default (signed overflow wraps, as goose-goose's assembly does); `--mode debug` gives debug builds' checked signed arithmetic |
-| The assembler | Not trusted once the byte check covers the whole binary |
+| The assembler | Not trusted: the byte check reads the linked program |
+| The linker | Not trusted: the byte check reads the linked program and checks the relocations it applied |
+| The byte check | Trusted: Graken's `Graken/ByteCheck/`, under 700 lines of Lean, compiled; its ELF reading cross-checked against GNU and LLVM readelf and objdump |
 | The byte decoder | Cross-checked against llvm-mc and GNU objdump |
+| The loader | Trusted to map the file's segments as they say; a program with `DT_TEXTREL` is refused |
 
 **Why not a proof kernel of our own?** A kernel only checks finished
 proofs; the elaborator, the tactics and the libraries are how proofs get
@@ -626,7 +659,7 @@ proved through hiss.
 - **B3:** goose-goose compiles its own tests, then itself, through the
   assembly backend.
 - **B4:** a real register allocator and scheduler; AArch64.
-- **A5:** the byte check on whole linked binaries, with relocations.
+- **A5 (done):** the byte check on whole linked binaries, with relocations.
 - **Alongside:**
   - hiss coverage (every Goose file translatable);
   - proof pilots for each milestone (loops, calls, memory);
