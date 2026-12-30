@@ -18,6 +18,10 @@ struct Package { name: const u8[:], root: const u8[:], kind: i64, source: const 
 const PACKAGE_PROGRAM = 0;
 const PACKAGE_STD = 1;
 const PACKAGE_DECLARED = 2;
+// An entry of a package's sidecar (goose's docs/packages.md): its key as
+// written, a platform's suffix included (c_sources_linux), and its value, a
+// path made the package root's where the key's are paths.
+struct NativeEntry { package: PackageId, key: const u8[:], value: const u8[:] }
 
 struct Import { from: SourceId, to: SourceId }
 

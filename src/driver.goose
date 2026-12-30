@@ -312,4 +312,7 @@ fn load_program(path: const u8[:], stdlib_path: const u8[:]) {
         }
         file++;
     }
+    // The sidecars of the program and of the packages it declares
+    // (boundary.goose).
+    read_sidecars();
 }

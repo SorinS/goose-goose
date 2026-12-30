@@ -3341,6 +3341,13 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         let expected = resolve_type(the_node(ctx.nodes[parameter].a), ctx.symbols[symbol].scope);
         // Only fixed-size values cross to C by value (spec 7.10).
         if ctx.nodes[decl].flags & 2 != 0 && ctx.types[expected].size_class != 0 { error_at(ctx.nodes[parameter].token, str("parameter ", ctx.tokens[ctx.nodes[parameter].token].text, " of an extern fn cannot cross to C: only fixed-size values cross by value")); }
+        // A builder (`u8[>..]&`) reaches C as goose's gs_rref, which C grows
+        // on goose's runtime's data stacks (goose.h): only the runtime's own
+        // externs, which take goose-goose's, may have one.
+        if ctx.nodes[decl].flags & 2 != 0 && ctx.types[expected].kind == T_REFERENCE && ctx.types[the_type(ctx.types[expected].element)].size_class > 0 {
+            let symbol_name = ctx.tokens[the_token(if ctx.nodes[decl].foreign_name.past > 0 { ctx.nodes[decl].foreign_name } else { some_token(ctx.nodes[decl].token) })].text;
+            if !runtime_extern(symbol_name) { error_at(ctx.nodes[parameter].token, "not supported by goose-goose yet: a resizable array's reference crossing to C, which C grows on goose's runtime's data stacks"); }
+        }
         if actual > 0 {
             let arg = ctx.edges[actual - 1].value;
             let v = if call_flags & 512 != 0 || (actual == arguments.past && call_flags & 256 != 0) { value_of(arg) } else { check_expression(arg, caller_scope, some_type(expected)) };

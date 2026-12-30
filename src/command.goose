@@ -8,9 +8,16 @@ const COMMAND_ASSEMBLE = 4;
 
 fn run_commands() {
     var argument_storage: u8[>..] = [];
-    let arguments = args(argument_storage);
+    let given = args(argument_storage);
+    // `-o output.c --native FILE ...`: the native parts the program needs
+    // (its packages' sidecars' C) written to FILE besides the C.
+    var arguments: (const u8[:])[>..] = [];
+    for a, i in given {
+        if given.len >= 6 && given[1] == "-o" && (i == 3 || i == 4) && given[3] == "--native" { if i == 4 { now.native_plan = own_text(a); } continue; }
+        arguments.push(a);
+    }
     if arguments.len == 2 && arguments[1] == "--help" {
-        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose");
+        print("usage: goose-goose [--tokens | --parse | --check | -o output.c [--native file] [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose");
         return;
     }
     if arguments.len == 2 && arguments[1].len > 0 && arguments[1][0] != '-' {
@@ -66,6 +73,6 @@ fn run_commands() {
         if arguments[1] == "--tokens" { mode = COMMAND_TOKENS; }
         if mode >= 0 { compile_command(mode, arguments[2], "", ""); return; }
     }
-    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose\n");
+    write_stderr("usage: goose-goose [--tokens | --parse | --check | -o output.c [--native file] [-s asmdir [--all] [--leaves] [--why] [--lines] [--line-prefix=OLD=NEW]]] input.goose\n");
     exit(2);
 }

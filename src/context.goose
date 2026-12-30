@@ -47,6 +47,8 @@ root struct Compiler {
     held_edges: HeldEdge[>..] = [],
     carried: Carried[>..] = [],
     embeds: Embed[>..] = [],
+    // The packages' sidecars' entries, the program's first (boundary.goose).
+    natives: NativeEntry[>..] = [],
     live_views: LiveView[>..] = [],
     global_order: NodeId[>..] = [],
     c_output: u8[>..] = [],
@@ -123,6 +125,10 @@ root struct Compiler {
     // last, and the block's instructions.
     model_ready: i64[>..<] = [],
     model_insns: ModelInsn[>..<] = [],
+    // F5: goose's names of the types at the extern boundary, the C of their
+    // typedefs and the types it has defined (boundary.goose).
+    goose_names: (const u8[:])[>..<] = [],
+    goose_types: u8[>..] = [],
 }
 var ctx = Compiler {};
 
@@ -409,5 +415,11 @@ struct Progress {
     model_on: bool = false,
     model_end: i64 = 0,
     model_flags: i64 = -1,
+    // F5: `--native FILE`, where the native parts the program needs are
+    // written; the C file's path, which c_headers are written relative to;
+    // and whether the program's C crosses goose's extern boundary.
+    native_plan: const u8[:] = "",
+    c_path: const u8[:] = "",
+    boundary: bool = false,
 }
 var now = Progress {};

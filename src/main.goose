@@ -1,5 +1,6 @@
 import .platform;
 import .command;
+import .boundary;
 import .context;
 import .model;
 import .lexer;
@@ -30,8 +31,10 @@ fn compile_command(mode: i64, path: const u8[:], output: const u8[:], assembly: 
     if mode == COMMAND_EMIT || mode == COMMAND_ASSEMBLE {
         check_program();
         if mode == COMMAND_ASSEMBLE { assemble_program(assembly); }
+        now.c_path = own_text(output);
         generate_c();
         if !write_file(output, ctx.c_final) { write_stderr("cannot write C output\n"); exit(1); }
+        if now.native_plan.len > 0 { write_native_plan(); }
         return;
     }
 

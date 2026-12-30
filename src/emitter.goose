@@ -17,6 +17,8 @@ fn c_type(ty: TypeId) -> const u8[:] {
     if t.kind == T_FUNCTION { return "void *"; }
     if stacked(ty) { return "gg_header"; }
     if t.kind == T_REFERENCE && stacked(the_type(t.element)) { return "gg_reference"; }
+    // A struct or an array at the extern boundary has goose's C name.
+    if t.boundary { return goose_mangle(ty); }
     return save_text(str("gg_type_", ty));
 }
 fn c_name(symbol: SymbolId) -> const u8[:] { return save_text(str("v", symbol)); }
@@ -172,7 +174,7 @@ fn c_global_stack(slot: i64) -> const u8[:] { return save_text(str("gg_get_stack
 // its own, counted from the owner's first.
 fn c_field(owner: CValue, f: FieldId) -> CValue {
     let field = ctx.fielddefs[f];
-    let code = save_text(str("(", owner.code, ").f", f));
+    let code = save_text(str("(", owner.code, ").", c_member(owner.ty, f)));
     // One of several results that is not fixed-size is where its field, a
     // reference, points (tuple_type).
     if is_tuple(owner.ty) && stacked(field.ty) { return CValue { code: save_text(str("(*", code, ".header)")), ty: field.ty, address: save_text(str(code, ".header")), stack: save_text(str(code, ".stack")) }; }
@@ -205,8 +207,8 @@ fn c_view(v: CValue) -> const u8[:] {
     let a = c_decay(v); let t = ctx.types[a.ty];
     if t.kind == T_SLICE { return a.code; }
     if t.kind != T_ARRAY { abort("internal error: array view expected"); }
-    if t.flags == 0 { return save_text(str("gg_view((", a.code, ").data, ", t.count, ")")); }
-    if limited(a.ty) { return save_text(str("gg_view((", a.code, ").data, (int64_t)(", a.code, ").len)")); }
+    if t.flags == 0 { return save_text(str("gg_view((", a.code, ").", c_elements(a.ty), ", ", t.count, ")")); }
+    if limited(a.ty) { return save_text(str("gg_view((", a.code, ").", c_elements(a.ty), ", (int64_t)(", a.code, ").len)")); }
     if stacked(a.ty) { return save_text(str("gg_view((", a.code, ").base, (", a.code, ").len)")); }
     abort("unsupported C array view");
 }
@@ -227,7 +229,7 @@ fn c_adapt(v: CValue, target: TypeId) -> const u8[:] {
     // require_fit).
     if ctx.types[target].kind == T_ARRAY && ctx.types[target].flags == 0 && ctx.types[a.ty].kind == T_SLICE {
         let made = temporary(target);
-        if ctx.types[target].count > 0 { emit(str("  memcpy(", made, ".data, (", c_view(a), ").data, ", ctx.types[target].count, ");\n")); }
+        if ctx.types[target].count > 0 { emit(str("  memcpy(", made, ".", c_elements(target), ", (", c_view(a), ").data, ", ctx.types[target].count, ");\n")); }
         return made;
     }
     return a.code;
@@ -246,7 +248,7 @@ fn c_limited_copy(source: CValue, dest: CValue) {
     let view = raw_temporary("gg_slice");
     let element = c_type(the_type(ctx.types[dest.ty].element));
     emit(str("  ", view, " = ", c_view(source), ";\n  if ((uint64_t)", view, ".len > ", ctx.types[dest.ty].count, "u) gg_fail(\"limited array capacity exceeded\");\n"));
-    emit(str("  if (", view, ".len) memmove((", dest.code, ").data, ", view, ".data, (size_t)", view, ".len * sizeof(", element, ")); (", dest.code, ").len = (", c_length_type(ctx.types[dest.ty].count), ")", view, ".len;\n"));
+    emit(str("  if (", view, ".len) memmove((", dest.code, ").", c_elements(dest.ty), ", ", view, ".data, (size_t)", view, ".len * sizeof(", element, ")); (", dest.code, ").len = (", c_length_type(ctx.types[dest.ty].count), ")", view, ".len;\n"));
 }
 // A variable array's length within its field's range (spec 3.3), checked
 // once it is built: what it was built from is checked as the program runs.
@@ -278,24 +280,25 @@ recursive fn emit_type(ty: TypeId) {
     ctx.types[ty].c_state = 1;
     let t = ctx.types[ty];
     if t.kind == T_STRUCT {
-        emit(str("typedef struct gg_type_", ty, " gg_type_", ty, ";\n"));
+        let name = c_type(ty);
+        emit(str("typedef struct ", name, " ", name, ";\n"));
         var f = t.first.past;
         while f > 0 { emit_type(ctx.fielddefs[f - 1].ty); f = ctx.fielddefs[f - 1].next.past; }
-        emit(str("#pragma pack(push, 1)\nstruct gg_type_", ty, " {\n"));
+        emit(str("#pragma pack(push, 1)\nstruct ", name, " {\n"));
         f = t.first.past;
-        if f == 0 { emit("unsigned char empty;\n"); }
-        while f > 0 { emit(str("  ", if is_tuple(ty) && stacked(ctx.fielddefs[f - 1].ty) { "gg_reference" } else { c_type(ctx.fielddefs[f - 1].ty) }, " f", f - 1, ";\n")); f = ctx.fielddefs[f - 1].next.past; }
+        if f == 0 { emit(if t.boundary { "  uint8_t gs_empty;\n" } else { "unsigned char empty;\n" }); }
+        while f > 0 { emit(str("  ", if is_tuple(ty) && stacked(ctx.fielddefs[f - 1].ty) { "gg_reference" } else { c_type(ctx.fielddefs[f - 1].ty) }, " ", c_member(ty, (f - 1) as FieldId), ";\n")); f = ctx.fielddefs[f - 1].next.past; }
         emit("};\n#pragma pack(pop)\n");
     } else if t.kind == T_ARRAY && t.flags == 0 {
         let element = the_type(t.element);
         emit_type(element);
         var extent = t.count; if extent == 0 { extent = 1; }
-        emit(str("#pragma pack(push, 1)\ntypedef struct { ", c_type(element), " data[", extent, "]; } ", c_type(ty), ";\n#pragma pack(pop)\n"));
+        emit(str("#pragma pack(push, 1)\ntypedef struct { ", c_type(element), " ", c_elements(ty), "[", extent, "]; } ", c_type(ty), ";\n#pragma pack(pop)\n"));
     } else if limited(ty) {
         let element = the_type(t.element);
         emit_type(element);
         var extent = t.count; if extent == 0 { extent = 1; }
-        emit(str("#pragma pack(push, 1)\ntypedef struct { ", c_length_type(t.count), " len; ", c_type(element), " data[", extent, "]; } ", c_type(ty), ";\n#pragma pack(pop)\n"));
+        emit(str("#pragma pack(push, 1)\ntypedef struct { ", c_length_type(t.count), " len; ", c_type(element), " ", c_elements(ty), "[", extent, "]; } ", c_type(ty), ";\n#pragma pack(pop)\n"));
     } else if t.kind == T_REFERENCE && !stacked(the_type(t.element)) {
         let element = the_type(t.element);
         if ctx.types[element].size_class == SIZE_ROOT { error_at(ctx.nodes[the_node(ctx.types[element].decl)].token, "not supported by goose-goose yet: a reference to a root struct"); }
@@ -520,10 +523,10 @@ recursive fn c_into(n: NodeId, dest: CValue) {
             if bounded { emit(str("  ", target.code, ".len = ", count, ";\n")); }
             if x.tag == N_FILL {
                 let value = snapshot(converted(c_expression(the_node(x.a)), elem)); let i = raw_temporary("int64_t");
-                emit(str("  for (", i, "=0; ", i, "<", count, "; ", i, "++) (", target.code, ").data[", i, "] = ", value.code, ";\n"));
+                emit(str("  for (", i, "=0; ", i, "<", count, "; ", i, "++) (", target.code, ").", c_elements(dest.ty), "[", i, "] = ", value.code, ";\n"));
             } else {
                 var e = x.first.past; var i = 0;
-                while e > 0 { let field = save_text(str("(", target.code, ").data[", i, "]")); let address = save_text(str("&", field)); c_into(ctx.edges[e - 1].value, CValue { code: field, ty: elem, address: address }); i++; e = ctx.edges[e - 1].next.past; }
+                while e > 0 { let field = save_text(str("(", target.code, ").", c_elements(dest.ty), "[", i, "]")); let address = save_text(str("&", field)); c_into(ctx.edges[e - 1].value, CValue { code: field, ty: elem, address: address }); i++; e = ctx.edges[e - 1].next.past; }
             }
             if bounded { emit(str("  ", dest.code, " = ", target.code, ";\n")); }
         }
@@ -621,6 +624,9 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
     let arguments = ctx.c_arguments;
     let argument_mark = arguments.len;
     var e = x.first.past; var p = ctx.nodes[spec.parameters].first.past;
+    // An extern fn neither the runtime nor the C library has takes each
+    // argument as goose's C passes it (boundary.goose).
+    let crossing = decl.flags & 2 != 0 && boundary_extern(id);
     while e > 0 && p > 0 {
         let expected = symbol_type(the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol));
         // A nonfixed value parameter's argument is built in a slot of its
@@ -630,7 +636,7 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
             arguments.push(slot.code);
         } else {
             let value = snapshot(converted(c_expression(ctx.edges[e - 1].value), expected));
-            arguments.push(value.code);
+            arguments.push(if crossing { boundary_argument(value.code, expected) } else { value.code });
         }
         e = ctx.edges[e - 1].next.past; p = ctx.edges[p - 1].next.past;
     }
@@ -725,18 +731,19 @@ recursive fn c_limited_member(n: NodeId, builtin: i64, array: CValue, element: T
     let capacity = ctx.types[array.ty].count;
     let cell = c_type(element);
     let full = "gg_fail(\"limited array capacity exceeded\")";
+    let d = c_elements(array.ty);
     if builtin == 10 {
         let v = snapshot(converted(c_expression(the_node(first_child(n))), element));
-        emit(str("  if ((uint64_t)(", array.code, ").len >= ", capacity, "u) ", full, ";\n  (", array.code, ").data[(", array.code, ").len] = ", v.code, "; (", array.code, ").len++;\n"));
+        emit(str("  if ((uint64_t)(", array.code, ").len >= ", capacity, "u) ", full, ";\n  (", array.code, ").", d, "[(", array.code, ").len] = ", v.code, "; (", array.code, ").len++;\n"));
         let r = temporary(ty);
-        emit(str("  ", r, " = &(", array.code, ").data[(", array.code, ").len - 1];\n"));
+        emit(str("  ", r, " = &(", array.code, ").", d, "[(", array.code, ").len - 1];\n"));
         return CValue { code: r, ty: ty };
     }
     if builtin == 11 {
         let v = snapshot(c_expression(the_node(first_child(n))));
         let view = raw_temporary("gg_slice");
         emit(str("  ", view, " = ", c_view(v), ";\n  if ((uint64_t)", view, ".len > ", capacity, "u - (uint64_t)(", array.code, ").len) ", full, ";\n"));
-        emit(str("  if (", view, ".len) memmove(&(", array.code, ").data[(", array.code, ").len], ", view, ".data, (size_t)", view, ".len * sizeof(", cell, ")); (", array.code, ").len += ", view, ".len;\n"));
+        emit(str("  if (", view, ".len) memmove(&(", array.code, ").", d, "[(", array.code, ").len], ", view, ".data, (size_t)", view, ".len * sizeof(", cell, ")); (", array.code, ").len += ", view, ".len;\n"));
         return no_c_value();
     }
     if builtin == 12 {
@@ -746,14 +753,14 @@ recursive fn c_limited_member(n: NodeId, builtin: i64, array: CValue, element: T
         emit(str("  if (", count.code, " < 0) gg_fail(\"negative array length\");\n  if ((uint64_t)", count.code, " > ", capacity, "u) ", full, ";\n"));
         if fill.ty != 0 {
             let i = raw_temporary("int64_t");
-            emit(str("  for (", i, " = (", array.code, ").len; ", i, " < ", count.code, "; ", i, "++) (", array.code, ").data[", i, "] = ", fill.code, ";\n"));
+            emit(str("  for (", i, " = (", array.code, ").len; ", i, " < ", count.code, "; ", i, "++) (", array.code, ").", d, "[", i, "] = ", fill.code, ";\n"));
         } else { emit(str("  if (", count.code, " > (", array.code, ").len) gg_fail(\"resize without fill may only shrink\");\n")); }
         emit(str("  (", array.code, ").len = (", c_length_type(capacity), ")", count.code, ";\n"));
         return no_c_value();
     }
     if builtin == 13 { emit(str("  (", array.code, ").len = 0;\n")); return no_c_value(); }
     let result = temporary(element);
-    emit(str("  if ((", array.code, ").len == 0) gg_fail(\"pop on empty array\");\n  (", array.code, ").len--; ", result, " = (", array.code, ").data[(", array.code, ").len];\n"));
+    emit(str("  if ((", array.code, ").len == 0) gg_fail(\"pop on empty array\");\n  (", array.code, ").len--; ", result, " = (", array.code, ").", d, "[(", array.code, ").len];\n"));
     return CValue { code: result, ty: element, address: save_text(str("&", result)) };
 }
 
@@ -1092,33 +1099,6 @@ fn holds_text(text: const u8[:], part: const u8[:]) -> bool {
     for i in text.len - part.len + 1 { if text[i..i + part.len] == part { return true; } }
     return false;
 }
-// A prototype for each extern function the program calls (spec 7.10), in
-// goose-goose's C types, but for those the runtime defines and the C
-// library's that its headers declare.
-fn c_extern_prototypes() {
-    let runtime = runtime_source();
-    for spec, i in ctx.specializations {
-        let id = i as SpecId;
-        if ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)].flags & 2 == 0 { continue; }
-        let name = foreign_name(id);
-        if holds_text(runtime, str(" ", name, "(")) { continue; }
-        var library = false;
-        for c in ["floor", "ceil", "round", "trunc", "copysign", "floorf", "ceilf", "roundf", "truncf", "copysignf", "fabs", "fabsf", "frexp", "ldexp", "sqrt", "sqrtf", "fmod", "exp", "log", "pow", "sin", "cos", "tan"] { if name == c { library = true; } }
-        if library { continue; }
-        var earlier = false;
-        for j in i { if ctx.nodes[the_node(ctx.symbols[ctx.specializations[j].symbol].decl)].flags & 2 != 0 && foreign_name(j as SpecId) == name { earlier = true; } }
-        if earlier { continue; }
-        emit(str(c_type(the_type(spec.result)), " ", name, "("));
-        var e = ctx.nodes[spec.parameters].first.past; var comma = false;
-        while e > 0 {
-            if comma { emit(", "); } comma = true;
-            emit(c_type(symbol_type(the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol))));
-            e = ctx.edges[e - 1].next.past;
-        }
-        if !comma { emit("void"); }
-        emit(");\n");
-    }
-}
 fn generate_c() {
     prepare_emission();
     share_specializations();
@@ -1140,9 +1120,17 @@ fn generate_c() {
         if e.data.len == 0 { ctx.c_final.push('0'); }
         ctx.c_final.append("};\n");
     }
+    // goose's C at the extern boundary, where the program's crosses it
+    // (boundary.goose): its names before the types, the slices' and
+    // references' after them, then the packages' headers and the extern
+    // prototypes, before goose-goose's own prototypes and functions.
+    prepare_boundary();
+    if now.boundary { ctx.c_final.append(boundary_prelude()); }
     let type_start = ctx.c_output.len;
     for t, i in ctx.types { emit_type(i as TypeId); }
-    c_format_prototypes(); c_frames(); c_extern_prototypes(); c_format_helpers(); ctx.c_final.append(ctx.c_output[type_start..]);
+    if now.boundary { boundary_typedefs(); emit(ctx.goose_types); }
+    c_includes(); c_extern_prototypes();
+    c_format_prototypes(); c_frames(); c_format_helpers(); ctx.c_final.append(ctx.c_output[type_start..]);
     for spec, i in ctx.specializations { emit_function(i as SpecId); }
     for k in 0..ctx.islands.len { if ctx.islands[k].used { emit_island(k); } }
     now.c_function = MaybeSpec {}; now.c_slots = 0;

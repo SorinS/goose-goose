@@ -52,9 +52,9 @@ fn c_format_helpers() {
         if t.kind == T_STRUCT {
             var e = t.first.past;
             while e > 0 {
-                let f = e - 1; let ft = ctx.fielddefs[f].ty;
-                if ctx.types[ft].kind == T_SLICE { emit(str("if(a.f", f, ".data!=b.f", f, ".data || a.f", f, ".len!=b.f", f, ".len)return 0;\n")); }
-                else { emit(str("if(!gg_eq_", ft, "(a.f", f, ",b.f", f, "))return 0;\n")); }
+                let f = e - 1; let ft = ctx.fielddefs[f].ty; let m = c_member(id, f as FieldId);
+                if ctx.types[ft].kind == T_SLICE { emit(str("if(a.", m, ".data!=b.", m, ".data || a.", m, ".len!=b.", m, ".len)return 0;\n")); }
+                else { emit(str("if(!gg_eq_", ft, "(a.", m, ",b.", m, "))return 0;\n")); }
                 e = ctx.fielddefs[e - 1].next.past;
             }
             emit("return 1;\n");
@@ -79,7 +79,7 @@ fn c_format_helpers() {
             while e > 0 {
                 let f = e - 1;
                 if !first { emit("gg_append(out,\", \",2,1);\n"); } first = false;
-                render_field(ctx.fielddefs[f].ty, save_text(str("(*value).f", f))); emit("\n"); e = ctx.fielddefs[e - 1].next.past;
+                render_field(ctx.fielddefs[f].ty, save_text(str("(*value).", c_member(id, f as FieldId)))); emit("\n"); e = ctx.fielddefs[e - 1].next.past;
             }
             emit("gg_append(out,\" }\",2,1);\n");
         } else if t.kind == T_ARRAY || t.kind == T_SLICE {

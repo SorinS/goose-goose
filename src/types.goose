@@ -45,6 +45,9 @@ struct Type {
     // 3.7), once looked for: 1 none, 2 formatter.
     format_state: i64 = 0,
     formatter: MaybeSpec = MaybeSpec {},
+    // F5: a struct or array an extern fn's signature reaches, which the C
+    // names as goose's C does (boundary.goose).
+    boundary: bool = false,
 }
 // Size classes are 0 for fixed, 1 for variable, 2 for resizable, and this
 // for a root struct. Its resizable fields each have a data stack: `slots` of
