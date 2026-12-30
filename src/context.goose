@@ -207,6 +207,8 @@ struct Progress {
     cursor: u32 = 0,
     parse_limit: TokenEnd = 0 as TokenEnd,
     parse_depth: i64 = 0,
+    // The expression the parser reads next is an operator's operand.
+    parse_operand: bool = false,
     effect_revision: i64 = 0,
     visit: i64 = 0,
     checking_function: MaybeSpec = MaybeSpec {},

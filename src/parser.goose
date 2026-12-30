@@ -246,6 +246,10 @@ fn precedence(s: const u8[:]) -> i64 {
     if s == "*" || s == "/" || s == "%" { return 10; }
     return 0;
 }
+fn block_like(n: NodeId) -> bool {
+    let t = ctx.nodes[n].tag;
+    return t == N_BLOCK || t == N_IF || t == N_WHILE || t == N_FOR || t == N_LOOP || t == N_EARLY || t == N_MATCH;
+}
 fn ended(n: NodeId) -> bool {
     let t = ctx.nodes[n].tag;
     return t == N_BLOCK || t == N_IF || t == N_WHILE || t == N_FOR || t == N_LOOP || t == N_EARLY || t == N_MATCH || t == N_FUNCTION || t == N_FUNVAL || (t == N_CALL && ctx.nodes[n].flags & 128 != 0);
@@ -255,8 +259,12 @@ recursive fn expression(minimum: i64, constructs: bool, statement: bool) -> Node
     now.parse_depth++;
     if now.parse_depth > 256 { error_at(here(), "syntax nesting exceeds 256 levels"); }
     var left = primary(constructs);
+    // A block-like expression is a whole one, as goose parses it: nothing
+    // follows it in the expression it begins (no operator, member, index,
+    // call or `as`), and none is an operand (block_like).
+    let whole = block_like(left);
     loop {
-        if statement && ended(left) { break; }
+        if (statement && ended(left)) || whole { break; }
         let t = here();
         if take("(") {
             let n = node(N_CALL, t);
@@ -317,6 +325,7 @@ recursive fn expression(minimum: i64, constructs: bool, statement: bool) -> Node
             let rank = precedence(ctx.tokens[here()].text);
             if rank == 0 || rank < minimum { break; }
             now.cursor++;
+            now.parse_operand = true;
             let right = expression(rank + 1, constructs, false);
             let n = node(N_BINARY, t); ctx.nodes[n].a = some_node(left); ctx.nodes[n].b = some_node(right); left = n;
         }
@@ -327,7 +336,12 @@ recursive fn expression(minimum: i64, constructs: bool, statement: bool) -> Node
 recursive fn primary(constructs: bool) -> NodeId {
     let t = here();
     let k = ctx.tokens[t].kind;
+    // An operand of an operator is no block-like expression.
+    let operand = now.parse_operand;
+    now.parse_operand = false;
+    if operand && (at("{") || at("if") || at("while") || at("loop") || at("block") || at("for") || at("match") || ((at("simd") || at("par")) && (ahead("for") || ahead("simd")))) { error_at(t, str("expression expected, found '", ctx.tokens[t].text, "'")); }
     if take("-") || take("!") || take("~") || take("&") {
+        now.parse_operand = true;
         let n = node(N_UNARY, t); ctx.nodes[n].a = some_node(expression(11, constructs, false)); return n;
     }
     if take("(") {
