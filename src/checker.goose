@@ -1197,6 +1197,18 @@ recursive fn check_binding(n: NodeId, scope: ScopeId) {
 recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     let x = ctx.nodes[n];
     let target = the_node(x.a);
+    // A local declared with a type and no value is assigned on its paths
+    // before its use (spec 4.4), which this checker does not follow yet; so
+    // are the elements and fields of one written.
+    var root = target;
+    while (ctx.nodes[root].tag == N_INDEX || ctx.nodes[root].tag == N_MEMBER) && ctx.nodes[root].a.past > 0 { root = the_node(ctx.nodes[root].a); }
+    if ctx.nodes[root].tag == N_NAME {
+        let found = lookup(root, scope, 2).past;
+        if found > 0 && ctx.symbols[found - 1].state != 2 && ctx.symbols[found - 1].scope != 0 {
+            let decl = ctx.symbols[found - 1].decl;
+            if decl.past > 0 && ctx.nodes[the_node(decl)].tag == N_BIND && ctx.nodes[the_node(decl)].b.past == 0 { error_at(x.token, "not supported by goose-goose yet: an assignment to a local declared without a value (definite assignment)"); }
+        }
+    }
     let raw = check_expression(target, scope, MaybeType {}); let dest = decay(raw);
     if dest.place.past == 0 { error_at(x.token, "assignment requires a stored value"); }
     let place = the_symbol(dest.place);
@@ -2169,7 +2181,18 @@ fn check_program() {
         let d = ctx.nodes[n];
         if d.tag == N_EXTERN_BLOCK { error_at(d.token, "not supported by goose-goose yet: extern blocks"); }
         if d.tag == N_NS_ALIAS { error_at(d.token, "not supported by goose-goose yet: namespace aliases"); }
-        if d.tag == N_BIND && d.b.past == 0 { error_at(d.token, "not supported by goose-goose yet: a global without an initializer"); }
+        // A global of a type and no initializer starts as its type's
+        // default value (spec 11.1), taken in its place among the globals'.
+        if d.tag == N_BIND && d.b.past == 0 && d.a.past > 0 && child_count(n) == 1 {
+            let ty = resolve_type(the_node(d.a), global_scope());
+            let name = ctx.tokens[ctx.nodes[the_node(first_child(n))].token].text;
+            if !has_default_value(ty) { error_at(d.token, str("global ", name, " needs an initializer, since its type has no default value: it holds a non-optional reference with no declared default")); }
+            if contains_index(ty) { error_at(d.token, str("global ", name, " needs an initializer, since its type has no default value: zero need not name an element of an index type's array")); }
+            let values = node(N_BLOCK, d.token);
+            child(values, default_value_node(ty, d.token));
+            ctx.nodes[n].b = some_node(values);
+        }
+        if d.tag == N_BIND && ctx.nodes[n].b.past == 0 { error_at(d.token, "not supported by goose-goose yet: a global without an initializer"); }
     }
     initialization_order(0 as SourceId);
     for n in ctx.global_order { check_binding(n, global_scope()); }
