@@ -43,6 +43,12 @@ struct Specialization {
     shrinks_out: bool = false,
     // Called from such a file: defined with external linkage in the C.
     called_from_assembly: bool = false,
+    // Its strongly connected component of the call graph, and Tarjan's
+    // marks that find it (strong_connect).
+    scc_index: i64 = -1,
+    scc_low: i64 = 0,
+    scc_on: bool = false,
+    scc: i64 = -1,
 }
 struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId, caller: MaybeSpec = MaybeSpec {}, statement: i64 = 0 }
 // What a for loop walks, live for its whole body (spec 5.2, 6.5): its type,
@@ -1944,16 +1950,23 @@ fn check_program() {
     }
     now.checking_function = MaybeSpec {};
     check_index_types();
+    // A call is into a recursive cycle where its callee reaches its caller:
+    // where both are in one strongly connected component of the calls.
+    var stack: SpecId[>..<] = [];
+    var counter = 0;
+    var components = 0;
+    for spec, i in ctx.specializations { if ctx.specializations[i].scc_index < 0 { strong_connect(i as SpecId, stack, counter, components); } }
     for call in ctx.checked_calls {
         let caller = ctx.scopes[call.scope].function;
-        now.visit++;
-        if call.caller.past > 0 && reaches_function(call.callee, the_spec(call.caller), now.visit) {
+        var into_cycle = false;
+        if call.caller.past > 0 && call.caller == caller { into_cycle = ctx.specializations[call.callee].scc == ctx.specializations[the_spec(caller)].scc; }
+        else if call.caller.past > 0 { now.visit++; into_cycle = reaches_function(call.callee, the_spec(call.caller), now.visit); }
+        if into_cycle {
             for t in ctx.carried {
                 if t.function == call.caller && t.statement == call.statement { error_at(ctx.nodes[call.node].token, "call into a recursive cycle while a nonfixed temporary of the same statement is live"); }
             }
         }
-        now.visit++;
-        if caller.past > 0 && reaches_function(call.callee, the_spec(caller), now.visit) {
+        if caller.past > 0 && ctx.specializations[call.callee].scc == ctx.specializations[the_spec(caller)].scc {
             for local in ctx.symbols {
                 if local.kind == 2 && local.ty.past > 0 && ctx.scopes[local.scope].function == caller && ctx.types[the_type(local.ty)].size_class > 0 && scope_contains(local.scope, call.scope) { error_at(ctx.nodes[call.node].token, "call into a recursive cycle while nonfixed local is in scope"); }
             }
@@ -2002,6 +2015,29 @@ recursive fn stable_array_path(n: NodeId) -> bool {
     if x.tag == N_NAME { let s = the_symbol(x.symbol); return ctx.types[symbol_type(s)].kind != T_REFERENCE || ctx.symbols[s].flags & 1 == 0; }
     if x.tag == N_MEMBER { return ctx.types[the_type(x.ty)].kind != T_REFERENCE && stable_array_path(the_node(x.a)); }
     return false;
+}
+// Tarjan's strongly connected components of the call graph, whose edges
+// are the checked calls, from the function of the call's scope.
+recursive fn strong_connect(v: SpecId, stack: SpecId[>..<]&, counter: i64&, components: i64&) {
+    ctx.specializations[v].scc_index = counter; ctx.specializations[v].scc_low = counter; counter++;
+    stack.push(v); ctx.specializations[v].scc_on = true;
+    let caller = some_spec(v);
+    for call in ctx.checked_calls {
+        if ctx.scopes[call.scope].function != caller { continue; }
+        let w = call.callee;
+        if ctx.specializations[w].scc_index < 0 {
+            strong_connect(w, stack, counter, components);
+            if ctx.specializations[w].scc_low < ctx.specializations[v].scc_low { ctx.specializations[v].scc_low = ctx.specializations[w].scc_low; }
+        } else if ctx.specializations[w].scc_on && ctx.specializations[w].scc_index < ctx.specializations[v].scc_low { ctx.specializations[v].scc_low = ctx.specializations[w].scc_index; }
+    }
+    if ctx.specializations[v].scc_low == ctx.specializations[v].scc_index {
+        loop {
+            let w = stack.pop();
+            ctx.specializations[w].scc_on = false; ctx.specializations[w].scc = components;
+            if w == v { break; }
+        }
+        components++;
+    }
 }
 recursive fn reaches_function(from: SpecId, target: SpecId, visit: i64) -> bool {
     if from == target { return true; }
