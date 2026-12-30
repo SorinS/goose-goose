@@ -33,7 +33,7 @@ fn c_format_helpers() {
             emit("return 1;\n");
         } else if t.kind == T_ARRAY || t.kind == T_SLICE {
             emit(str("return gg_equal_elements_", element, "(", c_view(CValue { code: "a", ty: id }), ",", c_view(CValue { code: "b", ty: id }), ");\n"));
-        } else if t.kind == T_REFERENCE && ctx.types[element].size_class == 2 { emit("return a.header == b.header;\n"); }
+        } else if t.kind == T_REFERENCE && stacked(element) { emit("return a.header == b.header;\n"); }
         else { emit("return a == b;\n"); }
         emit("}\n");
         emit(str("static void gg_render_", id, "(gg_reference out, ", c_type(id), " value) {\n"));
@@ -41,7 +41,7 @@ fn c_format_helpers() {
         else if t.kind == T_FLOAT { emit(if t.bytes == 4 { "gg_float32(out,value);\n" } else { "gg_float(out,value);\n" }); }
         else if t.kind == T_BOOL { emit("gg_bool(out,value);\n"); }
         else if t.kind == T_REFERENCE {
-            emit(str("gg_render_", element, "(out,", if ctx.types[element].size_class == 2 { "*value.header" } else { "*value" }, ");\n"));
+            emit(str("gg_render_", element, "(out,", if stacked(element) { "*value.header" } else { "*value" }, ");\n"));
         } else if t.kind == T_STRUCT {
             let name = ctx.tokens[ctx.nodes[the_node(t.decl)].token].text;
             let prefix = save_text(str(name, " { "));

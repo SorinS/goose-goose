@@ -19,6 +19,8 @@ root struct Compiler {
     specializations: Specialization[>..] = [],
     checked_calls: CheckedCall[>..] = [],
     shrinks: Shrink[>..] = [],
+    held_edges: HeldEdge[>..] = [],
+    carried: Carried[>..] = [],
     global_order: NodeId[>..] = [],
     c_output: u8[>..] = [],
     c_declarations: u8[>..] = [],
@@ -164,6 +166,14 @@ struct Progress {
     visit: i64 = 0,
     checking_function: MaybeSpec = MaybeSpec {},
     loop_depth: i64 = 0,
+    // The statement being checked, counted over the whole program.
+    statement: i64 = 0,
+    // The symbols before the innermost loop being checked, and a count of
+    // the changes to what one of them holds or views (check_loop).
+    loop_mark: i64 = 0,
+    held_revision: i64 = 0,
+    // A count of all changes to what a variable holds or views.
+    view_revision: i64 = 0,
     c_temporary: i64 = 0,
     c_function: MaybeSpec = MaybeSpec {},
     c_result: i64 = 0,

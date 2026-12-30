@@ -13,8 +13,8 @@ fn c_type(ty: TypeId) -> const u8[:] {
     }
     if t.kind == T_FLOAT { if t.bytes == 4 { return "float"; } return "double"; }
     if t.kind == T_SLICE { return "gg_slice"; }
-    if t.kind == T_ARRAY && t.flags >= 3 { return "gg_header"; }
-    if t.kind == T_REFERENCE && ctx.types[the_type(t.element)].size_class == 2 { return "gg_reference"; }
+    if stacked(ty) { return "gg_header"; }
+    if t.kind == T_REFERENCE && stacked(the_type(t.element)) { return "gg_reference"; }
     return save_text(str("gg_type_", ty));
 }
 fn c_name(symbol: SymbolId) -> const u8[:] { return save_text(str("v", symbol)); }
@@ -69,7 +69,7 @@ fn c_global_stack(slot: i64) -> const u8[:] { return save_text(str("gg_get_stack
 fn c_field(owner: CValue, f: FieldId) -> CValue {
     let field = ctx.fielddefs[f];
     let code = save_text(str("(", owner.code, ").f", f));
-    let stack = if owner.slot >= 0 && ctx.types[field.ty].size_class == 2 { c_global_stack(owner.slot + field.slot) } else { "" };
+    let stack = if owner.slot >= 0 && stacked(field.ty) { c_global_stack(owner.slot + field.slot) } else { "" };
     return CValue { code: code, ty: field.ty, address: save_text(str("&(", code, ")")), stack: stack };
 }
 fn temporary_name(id: i64) -> const u8[:] { return save_text(str("t", id)); }
@@ -91,7 +91,7 @@ fn snapshot(v: CValue) -> CValue {
 fn c_decay(v: CValue) -> CValue {
     if ctx.types[v.ty].kind != T_REFERENCE { return v; }
     let ty = the_type(ctx.types[v.ty].element);
-    if ctx.types[ty].size_class == 2 { return CValue { code: save_text(str("(*(", v.code, ").header)")), ty: ty, address: save_text(str("(", v.code, ").header")), stack: save_text(str("(", v.code, ").stack")) }; }
+    if stacked(ty) { return CValue { code: save_text(str("(*(", v.code, ").header)")), ty: ty, address: save_text(str("(", v.code, ").header")), stack: save_text(str("(", v.code, ").stack")) }; }
     return CValue { code: save_text(str("(*(", v.code, "))")), ty: ty, address: v.code };
 }
 fn c_view(v: CValue) -> const u8[:] {
@@ -99,12 +99,13 @@ fn c_view(v: CValue) -> const u8[:] {
     if t.kind == T_SLICE { return a.code; }
     if t.kind != T_ARRAY { abort("internal error: array view expected"); }
     if t.flags == 0 { return save_text(str("gg_view((", a.code, ").data, ", t.count, ")")); }
-    if t.flags >= 3 { return save_text(str("gg_view((", a.code, ").base, (", a.code, ").len)")); }
+    if limited(a.ty) { return save_text(str("gg_view((", a.code, ").data, (int64_t)(", a.code, ").len)")); }
+    if stacked(a.ty) { return save_text(str("gg_view((", a.code, ").base, (", a.code, ").len)")); }
     abort("unsupported C array view");
 }
 fn c_reference(v: CValue) -> const u8[:] {
     if ctx.types[v.ty].kind == T_REFERENCE { return v.code; }
-    if ctx.types[v.ty].size_class == 2 { return save_text(str("gg_ref(", v.address, ", ", v.stack, ")")); }
+    if stacked(v.ty) { return save_text(str("gg_ref(", v.address, ", ", v.stack, ")")); }
     return v.address;
 }
 fn c_adapt(v: CValue, target: TypeId) -> const u8[:] {
@@ -112,7 +113,30 @@ fn c_adapt(v: CValue, target: TypeId) -> const u8[:] {
     let a = c_decay(v);
     if ctx.types[target].kind == T_SLICE { return c_view(a); }
     if numeric(target) { return save_text(str("((", c_type(target), ")(", a.code, "))")); }
+    if limited(target) && a.ty != target { let made = c_stored(temporary(target), target); c_limited_copy(a, made); return made.code; }
     return a.code;
+}
+// The unsigned C type of a limited array's length field: the smallest that
+// holds its capacity (spec C.2).
+fn c_length_type(capacity: i64) -> const u8[:] {
+    if capacity <= 255 { return "uint8_t"; }
+    if capacity <= 65535 { return "uint16_t"; }
+    if capacity <= 4294967295 { return "uint32_t"; }
+    return "uint64_t";
+}
+// A limited array made from another array or a slice: its elements, which
+// its capacity must hold (spec 4.2), copied as the source is viewed.
+fn c_limited_copy(source: CValue, dest: CValue) {
+    let view = raw_temporary("gg_slice");
+    let element = c_type(the_type(ctx.types[dest.ty].element));
+    emit(str("  ", view, " = ", c_view(source), ";\n  if ((uint64_t)", view, ".len > ", ctx.types[dest.ty].count, "u) gg_fail(\"limited array capacity exceeded\");\n"));
+    emit(str("  if (", view, ".len) memmove((", dest.code, ").data, ", view, ".data, (size_t)", view, ".len * sizeof(", element, ")); (", dest.code, ").len = (", c_length_type(ctx.types[dest.ty].count), ")", view, ".len;\n"));
+}
+// A variable array's length within its field's range (spec 3.3), checked
+// once it is built: what it was built from is checked as the program runs.
+fn c_length_range(dest: CValue) {
+    let limit = array_limit(dest.ty);
+    if limit >= 0 && !limited(dest.ty) { emit(str("  if ((", dest.code, ").len > ", limit, ") gg_fail(\"array length exceeds storage range\");\n")); }
 }
 fn c_literal(s: const u8[:]) -> const u8[:] {
     var result: u8[>..] = [];
@@ -149,11 +173,16 @@ recursive fn emit_type(ty: TypeId) {
         emit_type(element);
         var extent = t.count; if extent == 0 { extent = 1; }
         emit(str("#pragma pack(push, 1)\ntypedef struct { ", c_type(element), " data[", extent, "]; } ", c_type(ty), ";\n#pragma pack(pop)\n"));
-    } else if t.kind == T_REFERENCE && ctx.types[the_type(t.element)].size_class != 2 {
+    } else if limited(ty) {
+        let element = the_type(t.element);
+        emit_type(element);
+        var extent = t.count; if extent == 0 { extent = 1; }
+        emit(str("#pragma pack(push, 1)\ntypedef struct { ", c_length_type(t.count), " len; ", c_type(element), " data[", extent, "]; } ", c_type(ty), ";\n#pragma pack(pop)\n"));
+    } else if t.kind == T_REFERENCE && !stacked(the_type(t.element)) {
         let element = the_type(t.element);
         if ctx.types[element].size_class == SIZE_ROOT { error_at(ctx.nodes[the_node(ctx.types[element].decl)].token, "not supported by goose-goose yet: a reference to a root struct"); }
         emit_type(element); emit(str("typedef ", c_type(element), " *", c_type(ty), ";\n"));
-    } else if t.kind == T_VARINT || (t.kind == T_ARRAY && (t.flags == 1 || t.flags == 2)) { abort("not supported by goose-goose yet: packed variable/limited C layout"); }
+    } else if t.kind == T_VARINT { abort("not supported by goose-goose yet: varint values"); }
 }
 // The length of the array an index or bound type names.
 fn c_named_length(ty: TypeId) -> const u8[:] {
@@ -188,7 +217,7 @@ fn no_c_value() -> CValue { return CValue { code: "", ty: void_type() }; }
 fn symbol_value(symbol: SymbolId) -> CValue {
     let ty = symbol_type(symbol); let name = c_symbol(symbol);
     let size_class = ctx.types[ty].size_class;
-    return CValue { code: name, ty: ty, address: save_text(str("&(", name, ")")), stack: if size_class == 2 { c_stack(symbol) } else { "" }, slot: if size_class == SIZE_ROOT { ctx.symbols[symbol].slot } else { -1 } };
+    return CValue { code: name, ty: ty, address: save_text(str("&(", name, ")")), stack: if stacked(ty) { c_stack(symbol) } else { "" }, slot: if size_class == SIZE_ROOT { ctx.symbols[symbol].slot } else { -1 } };
 }
 // The type an operand is computed in: the one it was fitted to, or its own.
 fn operand_type(n: NodeId) -> TypeId {
@@ -252,6 +281,9 @@ recursive fn c_expression(n: NodeId) -> CValue {
     if tag == N_MEMBER {
         let a = c_decay(c_expression(the_node(x.a)));
         if element_type(a.ty).past > 0 {
+            // A limited array's capacity is its type's (the checker allows
+            // `cap` on no other).
+            if ctx.tokens[x.token].text == "cap" { return CValue { code: save_text(str("((int64_t)", ctx.types[a.ty].count, ")")), ty: ty }; }
             return CValue { code: save_text(str("(", c_view(a), ").len")), ty: ty };
         }
         return c_field(a, the_field(x.field));
@@ -306,7 +338,7 @@ recursive fn c_into(n: NodeId, dest: CValue) {
         if x.a.past > 0 { c_into(the_node(x.a), dest); }
         emit("  }\n"); return;
     }
-    if x.tag == N_CALL && dest.ty != 0 && ctx.types[the_type(x.ty)].size_class == 2 { c_call(n, dest); return; }
+    if x.tag == N_CALL && dest.ty != 0 && stacked(the_type(x.ty)) && stacked(dest.ty) { c_call(n, dest); c_length_range(dest); return; }
     if x.tag == N_CONSTRUCT {
         var e = x.first.past;
         while e > 0 {
@@ -320,7 +352,7 @@ recursive fn c_into(n: NodeId, dest: CValue) {
     }
     if x.tag == N_ARRAY || x.tag == N_FILL {
         let elem = the_type(element_type(dest.ty)); let count = ctx.types[the_type(x.ty)].count;
-        if ctx.types[dest.ty].size_class == 2 {
+        if stacked(dest.ty) {
             if x.tag == N_FILL {
                 let value = snapshot(converted(c_expression(the_node(x.a)), elem));
                 let index = raw_temporary("int64_t");
@@ -329,22 +361,31 @@ recursive fn c_into(n: NodeId, dest: CValue) {
                 var e = x.first.past;
                 while e > 0 { let value = snapshot(converted(c_expression(ctx.edges[e - 1].value), elem)); emit(str("  gg_append(", c_reference(dest), ", &", value.code, ", 1, sizeof(", c_type(elem), "));\n")); e = ctx.edges[e - 1].next.past; }
             }
+            c_length_range(dest);
         } else {
+            // A limited array is built in a temporary of its type, its length
+            // first (spec 4.2), and then copied: an element may read the
+            // array it replaces.
+            let bounded = limited(dest.ty);
+            let target = if bounded { c_stored(temporary(dest.ty), dest.ty) } else { dest };
+            if bounded { emit(str("  ", target.code, ".len = ", count, ";\n")); }
             if x.tag == N_FILL {
                 let value = snapshot(converted(c_expression(the_node(x.a)), elem)); let i = raw_temporary("int64_t");
-                emit(str("  for (", i, "=0; ", i, "<", count, "; ", i, "++) (", dest.code, ").data[", i, "] = ", value.code, ";\n"));
+                emit(str("  for (", i, "=0; ", i, "<", count, "; ", i, "++) (", target.code, ").data[", i, "] = ", value.code, ";\n"));
             } else {
                 var e = x.first.past; var i = 0;
-                while e > 0 { let field = save_text(str("(", dest.code, ").data[", i, "]")); let address = save_text(str("&", field)); c_into(ctx.edges[e - 1].value, CValue { code: field, ty: elem, address: address }); i++; e = ctx.edges[e - 1].next.past; }
+                while e > 0 { let field = save_text(str("(", target.code, ").data[", i, "]")); let address = save_text(str("&", field)); c_into(ctx.edges[e - 1].value, CValue { code: field, ty: elem, address: address }); i++; e = ctx.edges[e - 1].next.past; }
             }
+            if bounded { emit(str("  ", dest.code, " = ", target.code, ";\n")); }
         }
         return;
     }
     let v = c_expression(n);
     if dest.ty == 0 || ctx.types[v.ty].kind == T_BOTTOM { if v.code.len > 0 { emit(str("  (void)(", v.code, ");\n")); } return; }
-    if ctx.types[dest.ty].size_class == 2 {
+    if stacked(dest.ty) {
         if x.tag == N_NAME && is_returned(the_symbol(x.symbol)) { return; }
         let view = c_view(v); emit(str("  gg_append(", c_reference(dest), ", (", view, ").data, (", view, ").len, sizeof(", c_type(the_type(element_type(dest.ty))), "));\n"));
+        c_length_range(dest);
     } else { emit(str("  ", dest.code, " = ", c_adapt(v, dest.ty), ";\n")); }
 }
 
@@ -356,6 +397,7 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         let original = c_expression(the_node(callee.a));
         let receiver = snapshot(CValue { code: c_reference(original), ty: reference_type(decay(value_of(the_node(callee.a))).ty, false) });
         let array = c_decay(receiver); let element = the_type(element_type(array.ty));
+        if limited(array.ty) { return c_limited_member(n, builtin, array, element, ty); }
         let ref = c_reference(array);
         let arg = first_child(n);
         if builtin == 10 {
@@ -394,7 +436,7 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
     if builtin >= 23 && builtin <= 26 {
         let arg = c_decay(c_expression(the_node(first_child(n))));
         if builtin == 26 {
-            if ctx.types[arg.ty].size_class == 2 {
+            if stacked(arg.ty) {
                 var dest = destination; if dest.ty == 0 { dest = c_array_temp(arg.ty); }
                 let view = c_view(arg);
                 emit(str("  gg_append(", c_reference(dest), ", (", view, ").data, (", view, ").len, sizeof(", c_type(the_type(element_type(arg.ty))), "));\n"));
@@ -416,8 +458,15 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
     var e = x.first.past; var p = ctx.nodes[spec.parameters].first.past;
     while e > 0 && p > 0 {
         let expected = symbol_type(the_symbol(ctx.nodes[ctx.edges[p - 1].value].symbol));
-        let value = snapshot(converted(c_expression(ctx.edges[e - 1].value), expected));
-        arguments.push(value.code);
+        // A nonfixed value parameter's argument is built in a slot of its
+        // own (spec 7.2), whatever array or slice it is made from.
+        if stacked(expected) {
+            let slot = c_array_temp(expected); c_into(ctx.edges[e - 1].value, slot);
+            arguments.push(slot.code);
+        } else {
+            let value = snapshot(converted(c_expression(ctx.edges[e - 1].value), expected));
+            arguments.push(value.code);
+        }
         e = ctx.edges[e - 1].next.past; p = ctx.edges[p - 1].next.past;
     }
     var dest = destination;
@@ -444,13 +493,51 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
     return c_stored(ret, result);
 }
 
+// push, append, resize, clear and pop of a limited array of a static
+// capacity, in place: its capacity checked after the argument is (spec 3.3).
+recursive fn c_limited_member(n: NodeId, builtin: i64, array: CValue, element: TypeId, ty: TypeId) -> CValue {
+    let capacity = ctx.types[array.ty].count;
+    let cell = c_type(element);
+    let full = "gg_fail(\"limited array capacity exceeded\")";
+    if builtin == 10 {
+        let v = snapshot(converted(c_expression(the_node(first_child(n))), element));
+        emit(str("  if ((uint64_t)(", array.code, ").len >= ", capacity, "u) ", full, ";\n  (", array.code, ").data[(", array.code, ").len] = ", v.code, "; (", array.code, ").len++;\n"));
+        let r = temporary(ty);
+        emit(str("  ", r, " = &(", array.code, ").data[(", array.code, ").len - 1];\n"));
+        return CValue { code: r, ty: ty };
+    }
+    if builtin == 11 {
+        let v = snapshot(c_expression(the_node(first_child(n))));
+        let view = raw_temporary("gg_slice");
+        emit(str("  ", view, " = ", c_view(v), ";\n  if ((uint64_t)", view, ".len > ", capacity, "u - (uint64_t)(", array.code, ").len) ", full, ";\n"));
+        emit(str("  if (", view, ".len) memmove(&(", array.code, ").data[(", array.code, ").len], ", view, ".data, (size_t)", view, ".len * sizeof(", cell, ")); (", array.code, ").len += ", view, ".len;\n"));
+        return no_c_value();
+    }
+    if builtin == 12 {
+        let count = snapshot(c_decay(c_expression(the_node(first_child(n)))));
+        var fill = no_c_value();
+        if child_count(n) == 2 { fill = snapshot(converted(c_expression(second_child(n)), element)); }
+        emit(str("  if (", count.code, " < 0) gg_fail(\"negative array length\");\n  if ((uint64_t)", count.code, " > ", capacity, "u) ", full, ";\n"));
+        if fill.ty != 0 {
+            let i = raw_temporary("int64_t");
+            emit(str("  for (", i, " = (", array.code, ").len; ", i, " < ", count.code, "; ", i, "++) (", array.code, ").data[", i, "] = ", fill.code, ";\n"));
+        } else { emit(str("  if (", count.code, " > (", array.code, ").len) gg_fail(\"resize without fill may only shrink\");\n")); }
+        emit(str("  (", array.code, ").len = (", c_length_type(capacity), ")", count.code, ";\n"));
+        return no_c_value();
+    }
+    if builtin == 13 { emit(str("  (", array.code, ").len = 0;\n")); return no_c_value(); }
+    let result = temporary(element);
+    emit(str("  if ((", array.code, ").len == 0) gg_fail(\"pop on empty array\");\n  (", array.code, ").len--; ", result, " = (", array.code, ").data[(", array.code, ").len];\n"));
+    return CValue { code: result, ty: element, address: save_text(str("&", result)) };
+}
+
 recursive fn c_statement(n: NodeId) {
     let x = ctx.nodes[n];
     if x.tag == N_FUNCTION { return; }
     if x.tag == N_BIND {
         let symbol = the_symbol(ctx.nodes[the_node(first_child(n))].symbol);
         let dest = symbol_value(symbol);
-        if ctx.types[dest.ty].size_class == 2 && !is_returned(symbol) { c_open_array(dest); }
+        if stacked(dest.ty) && !is_returned(symbol) { c_open_array(dest); }
         if x.b.past > 0 { c_into(the_node(first_child(the_node(x.b))), dest); }
         return;
     }
@@ -608,9 +695,9 @@ fn prepare_emission() {
         if s.scope != 0 && ctx.scopes[s.scope].function.past == 0 { error_at(s.token, "not supported by goose-goose yet: a local in a global's initializer"); }
         let t = ctx.types[the_type(s.ty)];
         if s.scope == 0 {
-            let slots = if t.size_class == 2 { 1 } else { t.slots };
+            let slots = if stacked(the_type(s.ty)) { 1 } else { t.slots };
             if slots > 0 { ctx.symbols[i].slot = now.c_global_slots; now.c_global_slots += slots; }
-        } else if t.size_class == 2 {
+        } else if stacked(the_type(s.ty)) {
             let owner = the_spec(ctx.scopes[s.scope].function);
             if !is_returned(i as SymbolId) { ctx.symbols[i].slot = ctx.specializations[owner].c_slots; ctx.specializations[owner].c_slots++; }
         }

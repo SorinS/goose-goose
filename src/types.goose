@@ -105,8 +105,30 @@ fn slice_type(element: TypeId, readonly: bool) -> TypeId {
 }
 fn reference_type(element: TypeId, readonly: bool) -> TypeId {
     var flags = 0; if readonly { flags = 1; }
-    var bytes = 8; if ctx.types[element].size_class == 2 { bytes = 16; }
+    var bytes = 8; if stacked(element) { bytes = 16; }
     return intern_type(Type { kind: T_REFERENCE, element: some_type(element), flags: flags, bytes: bytes });
+}
+// An array whose elements are on a data stack, its header (base, length)
+// in the frame: a resizable one, and (spec C.3: a nonfixed value passes
+// its header) a variable one. A reference to one is fat, the header's
+// address and the stack's (gg_reference).
+fn stacked(ty: TypeId) -> bool { return ctx.types[ty].kind == T_ARRAY && ctx.types[ty].size_class > 0; }
+// A limited array of a static capacity, `T[..k]` (spec 3.3): fixed-size,
+// its length field and its k slots inline.
+fn limited(ty: TypeId) -> bool { return ctx.types[ty].kind == T_ARRAY && ctx.types[ty].flags == 2 && ctx.types[ty].count >= 0; }
+// A variable array's length field, `T[]` (u32), `T[u8]` to `T[u64]` and
+// `T[varint]`, is its type's count: the field's bytes, or this.
+const LENGTH_VARINT = 16;
+// The most elements an array of a type holds whatever its value: a limited
+// array's capacity, a variable array's of a u8 or u16 length its range; -1
+// where nothing smaller than memory bounds it.
+fn array_limit(ty: TypeId) -> i64 {
+    let t = ctx.types[ty];
+    if t.kind != T_ARRAY { return -1; }
+    if limited(ty) { return t.count; }
+    if t.flags == 1 && t.count == 1 { return 255; }
+    if t.flags == 1 && t.count == 2 { return 65535; }
+    return -1;
 }
 // None where an array of the mode cannot hold the element.
 fn array_type(element: TypeId, mode: i64, count: i64) -> MaybeType {
@@ -218,6 +240,10 @@ recursive fn constant_names(n: NodeId, scope: ScopeId, what: const u8[:]) {
     if x.tag == N_NAME && x.flags & 1 == 0 {
         let found = lookup(n, scope, 2).past;
         if found > 0 && ctx.symbols[found - 1].scope != 0 { error_at(x.token, str(what, " ", ctx.tokens[x.token].text, " names a local variable, not a constant")); }
+        // A type parameter stands for a type (spec 3.3), whatever global
+        // has its name.
+        let ty = lookup(n, scope, 1).past;
+        if ty > 0 && ctx.symbols[ty - 1].decl.past == 0 && ctx.symbols[ty - 1].scope != 0 { error_at(x.token, str(what, " ", ctx.tokens[x.token].text, " names a type parameter, not a constant")); }
     }
     if x.a.past > 0 { constant_names(the_node(x.a), scope, what); }
     if x.b.past > 0 { constant_names(the_node(x.b), scope, what); }
@@ -315,7 +341,8 @@ recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) 
         }
     } else if syntax.tag == N_TYPE_INDEX { resolved = some_type(index_type(n)); }
     else if syntax.tag == N_TYPE_ARRAY {
-        if syntax.flags & 15 == 1 || syntax.flags & 15 == 2 { error_at(syntax.token, "not supported by goose-goose yet: variable and limited array storage"); }
+        let mode = syntax.flags & 15;
+        if mode == 2 && syntax.b.past == 0 { error_at(syntax.token, "not supported by goose-goose yet: a limited array whose capacity each value chooses (T[..])"); }
         let element = resolve_type(the_node(syntax.a), scope);
         var count = -1;
         if syntax.b.past > 0 && ctx.nodes[the_node(syntax.b)].tag != N_TYPE {
@@ -323,9 +350,18 @@ recursive fn resolve_type_at(n: NodeId, scope: ScopeId, reference_target: bool) 
             let value = constant_integer(the_node(syntax.b));
             if value > 281474976710656 { error_at(syntax.token, "array size is negative or exceeds the 48-bit limit"); }
             count = value as i64;
+        } else if mode == 1 {
+            // The length field's type: u32 unless written (spec 3.3).
+            count = 4;
+            if syntax.b.past > 0 {
+                let spelling = ctx.tokens[ctx.nodes[the_node(syntax.b)].token].text;
+                if spelling == "u8" { count = 1; } else if spelling == "u16" { count = 2; } else if spelling == "u64" { count = 8; } else if spelling == "varint" { count = LENGTH_VARINT; }
+            }
         }
-        resolved = array_type(element, syntax.flags & 15, count);
+        resolved = array_type(element, mode, count);
         if resolved.past == 0 { error_at(syntax.token, "array element size class is not permitted"); }
+        // Elements of a variable size are walked in sequence (spec 3.3).
+        if ctx.types[element].size_class != 0 { error_at(syntax.token, "not supported by goose-goose yet: arrays of variable-size elements, which are walked in sequence"); }
     } else if syntax.tag == N_TYPE_SLICE {
         resolved = some_type(slice_type(resolve_type(the_node(syntax.a), scope), syntax.flags & 16 != 0));
     } else if syntax.tag == N_TYPE_REF || syntax.tag == N_TYPE_OPTIONAL {
@@ -414,6 +450,9 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
         if field.tag == N_PAD { error_at(field.token, "not supported by goose-goose yet: explicit padding"); }
         let ft = resolve_type(the_node(field.a), scope);
         let size_class = ctx.types[ft].size_class;
+        // A zero-size value is no field (spec 3.4): its C slot would take
+        // bytes its layout does not count.
+        if ctx.types[ft].kind == T_ARRAY && ctx.types[ft].count == 0 && (ctx.types[ft].flags == 0 || ctx.types[ft].flags == 2) { error_at(field.token, str("field ", ctx.tokens[field.token].text, " cannot be a zero-length array")); }
         if size_class > 0 && !(root && size_class == 2) { error_at(field.token, "not supported by goose-goose yet: nonfixed struct fields"); }
         ctx.fielddefs.push(Field { token: field.token, ty: ft, initializer: field.b, flags: field.flags, slot: slots });
         if size_class == 2 { slots++; }

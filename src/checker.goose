@@ -37,10 +37,21 @@ struct Specialization {
     returned: MaybeSymbol = MaybeSymbol {},
     // In a NASM file of its own (x86.goose), and only declared in the C.
     assembly: bool = false,
+    // view_revision when its body was last checked (recheck_nested).
+    revision: i64 = 0,
     // Called from such a file: defined with external linkage in the C.
     called_from_assembly: bool = false,
 }
-struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId }
+struct CheckedCall { node: NodeId, scope: ScopeId, callee: SpecId, caller: MaybeSpec = MaybeSpec {}, statement: i64 = 0 }
+// A nonfixed value a by-value parameter takes, built in a temporary of the
+// statement that makes the call (spec 4.1): a call into a recursive cycle
+// in that statement would find it live (spec 7.8).
+struct Carried { function: MaybeSpec, statement: i64, token: TokenId }
+// A value read out of one variable stored into another, which holds what
+// the first views or holds from then on, whatever that becomes later (a
+// loop's later statement, a nested function's captured variable): made
+// good once all bodies are checked (settle_held).
+struct HeldEdge { from: SymbolId, to: SymbolId }
 // A specialization shrinks an array with such elements in the root's storage.
 struct Shrink { root: SymbolId, element: TypeId, balanced: bool, next: MaybeShrink = MaybeShrink {} }
 
@@ -99,10 +110,14 @@ recursive fn contains_view(ty: TypeId) -> bool {
 }
 fn store_lifetime(v: Value, destination: MaybeSymbol, token: TokenId) {
     if !contains_view(v.ty) { return; }
+    if v.place.past > 0 && destination.past > 0 && v.place != destination && ctx.symbols[the_symbol(v.place)].kind == 2 { ctx.held_edges.push(HeldEdge { from: the_symbol(v.place), to: the_symbol(destination) }); }
     let root = content_root(v);
     if root_depth(root) > root_depth(destination) { error_at(token, "stored reference would outlive its owner"); }
     let d = destination.past;
-    if d > 0 && root_depth(root) >= root_depth(ctx.symbols[d - 1].held) { ctx.symbols[d - 1].held = root; }
+    if d > 0 && root_depth(root) >= root_depth(ctx.symbols[d - 1].held) {
+        if ctx.symbols[d - 1].held != root { now.view_revision++; if d - 1 < now.loop_mark { now.held_revision++; } }
+        ctx.symbols[d - 1].held = root;
+    }
 }
 fn content_root(v: Value) -> MaybeSymbol {
     if ctx.types[v.ty].kind == T_REFERENCE || ctx.types[v.ty].kind == T_SLICE { return v.root; }
@@ -120,16 +135,40 @@ fn holds_view_of(ty: TypeId, element: MaybeType) -> bool {
     now.visit++;
     return holds_view_walk(ty, element, now.visit);
 }
+
 recursive fn holds_view_walk(ty: TypeId, element: MaybeType, visit: i64) -> bool {
     if ctx.types[ty].view_visit == visit { return false; }
     ctx.types[ty].view_visit = visit;
     let t = ctx.types[ty];
-    if t.kind == T_SLICE { return t.element == element; }
-    if t.kind == T_REFERENCE { return t.element == element || (ctx.types[the_type(t.element)].kind == T_STRUCT && holds_view_walk(the_type(t.element), element, visit)); }
+    let hit = view_into(t.element, element);
+    // A view's target may hold views of its own: a slice of slices.
+    if t.kind == T_SLICE || t.kind == T_REFERENCE { return hit || holds_view_walk(the_type(t.element), element, visit); }
     if t.kind == T_ARRAY { return holds_view_walk(the_type(t.element), element, visit); }
     if t.kind == T_STRUCT {
         var f = t.first.past;
         while f > 0 { if holds_view_walk(ctx.fielddefs[f - 1].ty, element, visit) { return true; } f = ctx.fielddefs[f - 1].next.past; }
+    }
+    return false;
+}
+// Whether a view of what it views may point into an element of an array of
+// such elements: one of the element's type, or of a type the element holds
+// by value, a field or an element of its own (a slice of a struct's bytes).
+fn view_into(viewed: MaybeType, element: MaybeType) -> bool {
+    if viewed == element { return true; }
+    if viewed.past == 0 || element.past == 0 { return false; }
+    return holds_by_value(the_type(element), the_type(viewed), 0);
+}
+recursive fn holds_by_value(outer: TypeId, inner: TypeId, depth: i64) -> bool {
+    if depth > 16 { return false; }
+    let t = ctx.types[outer];
+    if t.kind == T_ARRAY && t.size_class == 0 { let e = the_type(t.element); return e == inner || holds_by_value(e, inner, depth + 1); }
+    if t.kind == T_STRUCT {
+        var f = t.first.past;
+        while f > 0 {
+            let ft = ctx.fielddefs[f - 1].ty;
+            if ft == inner || holds_by_value(ft, inner, depth + 1) { return true; }
+            f = ctx.fielddefs[f - 1].next.past;
+        }
     }
     return false;
 }
@@ -163,8 +202,15 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
         if balanced && at_call { continue; }
         if s.kind != 2 || s.state != 2 || s.ty.past == 0 || !scope_contains(s.scope, scope) { continue; }
         let ty = the_type(s.ty);
-        let direct_view = (ctx.types[ty].kind == T_SLICE || ctx.types[ty].kind == T_REFERENCE) && ctx.types[ty].element == shape;
-        if (direct_view && s.root == shrunk) || (s.held.past > 0 && holds_view_of(ty, shape) && root_depth(s.held) >= root_depth(shrunk)) {
+        // A view's own target is its root, exactly unless merged; what a
+        // holder or a view's target holds is bounded by its held owner.
+        let view = ctx.types[ty].kind == T_SLICE || ctx.types[ty].kind == T_REFERENCE;
+        let direct_view = view && view_into(ctx.types[ty].element, shape) && (s.root == shrunk || (s.inexact && root_depth(s.root) >= root_depth(shrunk)));
+        // A `let` reference, or a `let` slice of a const type, points where
+        // its binding said for good (spec 5.1): nothing writes its slot.
+        let settled = view && s.flags & 1 == 0 && (ctx.types[ty].kind == T_REFERENCE || ctx.types[ty].flags & 1 != 0);
+        let held = !settled && s.held.past > 0 && root_depth(s.held) >= root_depth(shrunk) && holds_view_of(ty, shape);
+        if direct_view || held {
             error_at(token, str("shrink may invalidate '", ctx.tokens[s.token].text, "'; this checker conservatively keeps views live to scope exit"));
         }
     }
@@ -257,7 +303,25 @@ fn fits_plain(v: Value, target: TypeId) -> bool {
 }
 fn require_fit(n: NodeId, v: Value, target: TypeId) {
     if !fits(v, target) { error_at(ctx.nodes[n].token, str("incompatible types (type ", v.ty, " kind ", ctx.types[v.ty].kind, " width ", ctx.types[v.ty].bytes, " -> ", target, " kind ", ctx.types[target].kind, " width ", ctx.types[target].bytes, ")")); }
+    literal_within(n, v, target);
     ctx.nodes[n].target = some_type(target);
+}
+// A literal that builds a limited array of a static capacity, or a variable
+// one of a u8 or u16 length, must fit it (spec 3.3, 4.2): an array or fill
+// literal's count, a string literal's length. Other values are checked as
+// the program runs.
+recursive fn literal_within(n: NodeId, v: Value, target: TypeId) {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && ctx.tokens[x.token].text == "(" && x.a.past > 0 { literal_within(the_node(x.a), v, target); return; }
+    let limit = array_limit(target);
+    if limit < 0 || v.ty == target { return; }
+    var count = -1;
+    if (x.tag == N_ARRAY || x.tag == N_FILL) && ctx.types[v.ty].kind == T_ARRAY && ctx.types[v.ty].flags == 0 { count = ctx.types[v.ty].count; }
+    else if x.tag == N_STRING { count = ctx.tokens[x.token].text.len; }
+    if count <= limit { return; }
+    let what = if x.tag == N_FILL { "a fill count of " } else if x.tag == N_STRING { "a string literal of length " } else { "an array literal of length " };
+    let room = if limited(target) { "the capacity of the limited array, " } else { "the range of the array's length field, " };
+    error_at(x.token, str(what, count, " exceeds ", room, limit));
 }
 // The operands are operand_of's.
 fn merge_numeric(a: Value, b: Value, token: TokenId) -> TypeId {
@@ -486,7 +550,6 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
     if views_grow_shrink(v.ty, content_root(v)) { v.growshrink = true; }
     return annotate(n, v);
 }
-
 // An if (in parentheses or not) whose value an operand is.
 recursive fn constant_choice(n: NodeId) -> bool {
     let x = ctx.nodes[n];
@@ -521,8 +584,10 @@ recursive fn check_array(n: NodeId, scope: ScopeId, expected: MaybeType) -> Valu
         }
     }
     if element.past == 0 { error_at(x.token, "empty array needs an element type"); }
-    var mode = 0; if ctx.types[the_type(element)].size_class > 0 { mode = 1; }
-    let ty = array_type(the_type(element), mode, count);
+    // A literal of variable-size elements is a T[] (spec 4.2), walked in
+    // sequence.
+    if ctx.types[the_type(element)].size_class > 0 { error_at(x.token, "not supported by goose-goose yet: arrays of variable-size elements, which are walked in sequence"); }
+    let ty = array_type(the_type(element), 0, count);
     if ty.past == 0 { error_at(x.token, "invalid array element type"); }
     return Value { ty: the_type(ty), held: root };
 }
@@ -592,7 +657,8 @@ recursive fn default_value_node(ty: TypeId, at: TokenId) -> NodeId {
         ctx.nodes[n].b = some_node(node(N_INT, synthetic_token(TK_INT, "0", at, t.count as u64)));
         return n;
     }
-    if t.kind == T_ARRAY && t.flags >= 3 { return node(N_ARRAY, at); }
+    // An array of no fixed length is empty (spec 4.2).
+    if t.kind == T_ARRAY && t.flags >= 1 { return node(N_ARRAY, at); }
     if t.kind == T_SLICE {
         let n = node(N_CALL, at);
         ctx.nodes[n].a = some_node(node(N_NAME, at));
@@ -655,8 +721,14 @@ recursive fn check_block(n: NodeId, parent: ScopeId, expected: MaybeType) -> Val
     }
     var e = ctx.nodes[n].first.past;
     var terminated = false;
-    while e > 0 { let statement = check_expression(ctx.edges[e - 1].value, scope, MaybeType {}); if ctx.types[statement.ty].kind == T_BOTTOM { terminated = true; } e = ctx.edges[e - 1].next.past; }
+    while e > 0 {
+        now.statement++;
+        let statement = check_expression(ctx.edges[e - 1].value, scope, MaybeType {});
+        if ctx.types[statement.ty].kind == T_BOTTOM { terminated = true; }
+        e = ctx.edges[e - 1].next.past;
+    }
     var result = Value {};
+    now.statement++;
     if ctx.nodes[n].a.past > 0 { result = check_expression(the_node(ctx.nodes[n].a), scope, expected); }
     else if terminated { result.ty = bottom_type(); }
     let root = content_root(result).past;
@@ -726,21 +798,80 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         let rhs = check_expression(source, scope, some_type(dest.ty));
         if !direct { check_stored_view(received(rhs, dest.ty), x.token); }
         require_fit(source, rhs, dest.ty);
-        store_lifetime(received(rhs, dest.ty), if direct { dest.place } else { dest.root }, x.token);
-        if direct && ctx.types[dest.ty].kind == T_SLICE && root_depth(rhs.root) >= root_depth(ctx.symbols[place].root) { ctx.symbols[place].root = rhs.root; }
+        // A view stored in a field or an element is held by what that field
+        // or element is part of: the root of the value it is reached from,
+        // where the target's own root is what the view it held viewed.
+        var owner = if direct { dest.place } else { dest.root };
+        if !direct && (tag == N_MEMBER || tag == N_INDEX) && (ctx.types[dest.ty].kind == T_SLICE || ctx.types[dest.ty].kind == T_REFERENCE) {
+            let holder = decay(value_of(the_node(ctx.nodes[target].a)));
+            let k = ctx.types[holder.ty].kind;
+            if k == T_STRUCT || k == T_ARRAY || k == T_SLICE {
+                owner = holder.root;
+                // A slice reached through a reference to its variable: its
+                // elements are what that variable views.
+                if k == T_SLICE && owner.past > 0 && ctx.symbols[the_symbol(owner)].ty == some_type(holder.ty) { owner = ctx.symbols[the_symbol(owner)].root; }
+                // Through a reference that may name several values, a store
+                // into each value of its type there (spec 5.1).
+                if holder.inexact && contains_view(rhs.ty) {
+                    for v, i in ctx.symbols {
+                        if v.kind == 2 && v.ty.past > 0 && the_type(v.ty) == holder.ty && scope_contains(v.scope, scope) { store_lifetime(received(rhs, dest.ty), some_symbol(i as SymbolId), x.token); }
+                    }
+                }
+            }
+        }
+        store_lifetime(received(rhs, dest.ty), owner, x.token);
+        // A store through a reference to a slice variable's slot assigns
+        // that variable, as `s = v` does (spec 9.2).
+        if !direct && tag == N_NAME && ctx.types[raw.ty].kind == T_REFERENCE && ctx.types[dest.ty].kind == T_SLICE && dest.root.past > 0 && ctx.symbols[the_symbol(dest.root)].ty == some_type(dest.ty) {
+            let slot = the_symbol(dest.root);
+            if root_depth(rhs.root) >= root_depth(ctx.symbols[slot].root) {
+                if ctx.symbols[slot].root != rhs.root { now.view_revision++; if slot < now.loop_mark { now.held_revision++; } }
+                ctx.symbols[slot].root = rhs.root;
+            }
+        }
+        if direct && ctx.types[dest.ty].kind == T_SLICE {
+            // A slice variable commits to the depth of its first binding's
+            // root (spec 9.2): static data and a local of the function do not
+            // mix.
+            let old = ctx.symbols[place].root;
+            if old != rhs.root && root_depth(old) != root_depth(rhs.root) && (own_local(old) || own_local(rhs.root)) { error_at(x.token, str("re-binding ", ctx.tokens[ctx.symbols[place].token].text, " with a reference rooted at a different scope depth is not supported; declare a new variable")); }
+            if root_depth(rhs.root) >= root_depth(old) {
+                if old != rhs.root { now.view_revision++; if place < now.loop_mark { now.held_revision++; } }
+                ctx.symbols[place].root = rhs.root;
+            }
+        }
         if direct { ctx.symbols[place].growshrink = ctx.symbols[place].growshrink || rhs.growshrink; }
     } else if ctx.types[dest.ty].kind != T_INTEGER { error_at(x.token, "increment requires an integer"); }
     ctx.symbols[place].known = false;
-    // Updating an aggregate invalidates a remembered constructor mapping.
-    if ctx.types[dest.ty].kind == T_STRUCT { ctx.symbols[place].fields = MaybeEdge {}; }
+    // Updating an aggregate, or a field or element of one, invalidates a
+    // remembered constructor mapping.
+    if ctx.types[dest.ty].kind == T_STRUCT || tag == N_MEMBER || tag == N_INDEX { ctx.symbols[place].fields = MaybeEdge {}; }
+}
+// A variable of the function being checked, declared in its body.
+fn own_local(root: MaybeSymbol) -> bool {
+    if root.past == 0 || now.checking_function.past == 0 { return false; }
+    let s = ctx.symbols[the_symbol(root)];
+    return s.kind == 2 && s.scope != 0 && ctx.scopes[s.scope].function == now.checking_function && s.decl.past > 0 && ctx.nodes[the_node(s.decl)].tag == N_BIND;
 }
 recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
     let x = ctx.nodes[n];
     if x.tag == N_FOR && x.flags & FOR_PARALLEL != 0 { error_at(x.token, "not supported by goose-goose yet: simd and par loops"); }
     if x.tag == N_FOR && x.flags & FOR_TYPED != 0 { error_at(x.token, "not supported by goose-goose yet: a for binder with a type"); }
     now.loop_depth++;
-    if x.tag == N_WHILE { require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type()); check_expression(the_node(x.b), scope, some_type(void_type())); }
-    else if x.tag == N_LOOP || x.tag == N_EARLY { check_expression(the_node(x.a), scope, some_type(void_type())); }
+    // A loop body is checked in the state its earlier iterations leave
+    // (spec 9.2): again where its first pass changed what a variable from
+    // before the loop holds or views.
+    let outer_mark = now.loop_mark;
+    let revision = now.held_revision;
+    if x.tag != N_EARLY { now.loop_mark = ctx.symbols.len; }
+    if x.tag == N_WHILE {
+        require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type()); check_expression(the_node(x.b), scope, some_type(void_type()));
+        if now.held_revision != revision { require_fit(the_node(x.a), decay(check_expression(the_node(x.a), scope, MaybeType {})), boolean_type()); check_expression(the_node(x.b), scope, some_type(void_type())); }
+    }
+    else if x.tag == N_LOOP || x.tag == N_EARLY {
+        check_expression(the_node(x.a), scope, some_type(void_type()));
+        if x.tag == N_LOOP && now.held_revision != revision { check_expression(the_node(x.a), scope, some_type(void_type())); }
+    }
     else {
         let inner = scope_new(some_scope(scope), now.checking_function);
         let name = the_node(x.a); let over = the_node(x.b);
@@ -766,15 +897,30 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
         }
         let s = register_symbol(ctx.nodes[name].token, MaybeToken {}, 2, some_node(n), inner, if ctx.types[binding_type].kind == T_REFERENCE { 0 } else { 32 });
         ctx.symbols[s].ty = some_type(binding_type); ctx.symbols[s].root = root; ctx.symbols[s].state = 2; ctx.nodes[name].symbol = some_symbol(s);
+        if ctx.nodes[over].tag != N_RANGE && element_type(decay(value_of(over)).ty).past > 0 {
+            // A copy of an element is read-only, and so is a view of it (spec
+            // 6.5, 9.5); it holds what the elements may refer into.
+            if ctx.types[binding_type].kind != T_REFERENCE { ctx.symbols[s].readonly = true; }
+            ctx.symbols[s].held = held_of(value_of(over));
+        }
         let counter = x.first.past;
         if counter > 0 {
             let index = ctx.edges[counter - 1].value; let i = register_symbol(ctx.nodes[index].token, MaybeToken {}, 2, some_node(n), inner, 0);
             ctx.symbols[i].ty = some_type(default_integer()); ctx.symbols[i].state = 2; ctx.nodes[index].symbol = some_symbol(i);
         }
         check_expression(the_node(x.c), inner, some_type(void_type()));
+        if now.held_revision != revision { check_expression(the_node(x.c), inner, some_type(void_type())); }
     }
+    now.loop_mark = outer_mark;
     now.loop_depth--;
     return Value {};
+}
+// What the elements of an iterated array or slice may refer into: a slice's
+// root where they are views, else what the array holds.
+fn held_of(v: Value) -> MaybeSymbol {
+    let element = element_type(decay(v).ty);
+    if element.past > 0 && (ctx.types[the_type(element)].kind == T_SLICE || ctx.types[the_type(element)].kind == T_REFERENCE) { return innermost(v.held, v.root); }
+    return v.held;
 }
 fn check_return(n: MaybeNode, raw: Value, spec: SpecId, token: TokenId) {
     var v = raw;
@@ -836,7 +982,12 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     // Builtin arguments are checked with their construction destination.
     if array_method && element_type(receiver.ty).past > 0 {
         let array = decay(receiver); let element = the_type(element_type(array.ty));
-        if (name == "resize" || name == "clear" || name == "pop") && !ctx.nodes[n].standalone { error_at(token, "not supported by goose-goose yet: shrinking within a larger expression"); }
+        // A limited array shrinks anywhere: what refers into it reads a
+        // valid, maybe other, element (spec 5.3).
+        let bounded = limited(array.ty);
+        if (name == "resize" || name == "clear" || name == "pop") && !ctx.nodes[n].standalone && !bounded { error_at(token, "not supported by goose-goose yet: shrinking within a larger expression"); }
+        // The C takes the receiver by reference, a type emitted with the others.
+        reference_type(array.ty, false);
         if array.readonly { error_at(ctx.nodes[callee].token, "cannot mutate a read-only array"); }
         if ctx.types[array.ty].kind != T_ARRAY || ctx.types[array.ty].flags < 2 { error_at(ctx.nodes[callee].token, "operation requires a growable array"); }
         let count = child_count(n);
@@ -849,7 +1000,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
             if count != 1 { error_at(token, "append takes one array or slice"); }
             let arg = the_node(first_child(n)); let v = decay(check_expression(arg, scope, array_type(element, 3, -1)));
             if element_type(v.ty) != some_type(element) { error_at(ctx.nodes[arg].token, "append element type mismatch"); }
-            if ctx.types[v.ty].size_class == 2 && v.place.past == 0 { error_at(ctx.nodes[arg].token, "not supported by goose-goose yet: constructed append result analysis"); }
+            if ctx.types[v.ty].size_class == 2 && v.place.past == 0 && !bounded { error_at(ctx.nodes[arg].token, "not supported by goose-goose yet: constructed append result analysis"); }
             store_in_array(Value { ty: element, root: v.held, held: v.held }, array, scope, token); ctx.nodes[n].builtin = 11;
         } else if name == "resize" {
             if count < 1 || count > 2 { error_at(token, "resize takes a length and optional fill"); }
@@ -859,11 +1010,11 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
                 let mark = ctx.symbols[the_symbol(ctx.nodes[length].symbol)];
                 balanced = mark.length_root == array.root && mark.length_type == some_type(array.ty) && ctx.scopes[mark.scope].function == now.checking_function && stable_array_path(the_node(ctx.nodes[callee].a));
             }
-            shrink_array(array, scope, token, balanced);
-            if count == 2 { let fill = second_child(n); require_fit(fill, check_expression(fill, scope, some_type(element)), element); }
+            if !bounded { shrink_array(array, scope, token, balanced); }
+            if count == 2 { let fill = second_child(n); let v = check_expression(fill, scope, some_type(element)); require_fit(fill, v, element); store_in_array(received(v, element), array, scope, token); }
             ctx.nodes[n].builtin = 12;
         } else {
-            shrink_array(array, scope, token, false);
+            if !bounded { shrink_array(array, scope, token, false); }
             if count != 0 { error_at(token, str(name, " takes no arguments")); }
             if name == "pop" { ctx.nodes[n].builtin = 14; return Value { ty: element }; }
             ctx.nodes[n].builtin = 13;
@@ -940,7 +1091,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     let concrete = resolve_overload(s, n, scope);
     add_default_arguments(concrete, n, scope);
     let id = check_function(concrete, some_node(n), scope);
-    ctx.checked_calls.push(CheckedCall { node: n, scope: scope, callee: id });
+    ctx.checked_calls.push(CheckedCall { node: n, scope: scope, callee: id, caller: now.checking_function, statement: now.statement });
     check_shrinks(id, n, scope);
     ctx.nodes[n].callee = some_spec(id);
     let spec = ctx.specializations[id];
@@ -996,11 +1147,14 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         let parameter = ctx.edges[p - 1].value;
         if ctx.nodes[parameter].a.past == 0 { error_at(ctx.nodes[parameter].token, "not supported by goose-goose yet: inferred parameter types"); }
         let expected = resolve_type(the_node(ctx.nodes[parameter].a), ctx.symbols[symbol].scope);
+        // Only fixed-size values cross to C by value (spec 7.10).
+        if ctx.nodes[decl].flags & 2 != 0 && ctx.types[expected].size_class != 0 { error_at(ctx.nodes[parameter].token, str("parameter ", ctx.tokens[ctx.nodes[parameter].token].text, " of an extern fn cannot cross to C: only fixed-size values cross by value")); }
         if actual > 0 {
             let arg = ctx.edges[actual - 1].value;
             let v = if call_flags & 512 != 0 || (actual == arguments.past && call_flags & 256 != 0) { value_of(arg) } else { check_expression(arg, caller_scope, some_type(expected)) };
             require_fit(arg, v, expected);
             if ctx.types[expected].size_class > 0 && v.place.past > 0 { error_at(ctx.nodes[arg].token, "nonfixed value parameter needs a fresh value or explicit copy"); }
+            if ctx.types[expected].size_class > 0 { ctx.carried.push(Carried { function: now.checking_function, statement: now.statement, token: ctx.nodes[arg].token }); }
             actual = ctx.edges[actual - 1].next.past;
         }
         p = ctx.edges[p - 1].next.past;
@@ -1028,7 +1182,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
                 }
                 pe = ctx.edges[pe - 1].next.past; ae = ctx.edges[ae - 1].next.past;
             }
-            if existing.state != 1 { if !same { continue; } return same_id; }
+            if existing.state != 1 { if !same { continue; } recheck_nested(same_id); return same_id; }
             if !same { error_at(ctx.nodes[the_node(call)].token, "not supported by goose-goose yet: recursive arguments broaden reference provenance"); }
             if ctx.nodes[decl].flags & 1 == 0 { error_at(ctx.nodes[decl].token, "recursive cycle requires recursive fn"); }
             var cycle = now.checking_function.past;
@@ -1069,6 +1223,9 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         if actual > 0 {
             let argument = ctx.nodes[ctx.edges[actual - 1].value];
             ctx.symbols[s].root = argument.root; ctx.symbols[s].held = argument.held; ctx.symbols[s].fields = argument.fields;
+            // A reference to a slice or reference variable refers to that
+            // variable, its slot (spec 3.8), not to what it views.
+            if ctx.types[ty].kind == T_REFERENCE && argument.place.past > 0 && (ctx.types[the_type(ctx.types[ty].element)].kind == T_SLICE || ctx.types[the_type(ctx.types[ty].element)].kind == T_REFERENCE) { ctx.symbols[s].root = argument.place; }
             // A by-value holder's fields may differ in another activation.
             if ctx.types[ty].kind != T_REFERENCE && ctx.types[ty].kind != T_SLICE && contains_view(ty) { ctx.symbols[s].fields = MaybeEdge {}; }
             ctx.symbols[s].growshrink = argument.growshrink;
@@ -1079,16 +1236,32 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
         ctx.nodes[param].symbol = some_symbol(s); p = ctx.edges[p - 1].next.past;
     }
     if ctx.nodes[decl].flags & 2 == 0 {
-        let previous = now.checking_function; let previous_loop = now.loop_depth;
+        let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement;
         now.checking_function = some_spec(id); now.loop_depth = 0;
         let content = the_node(body);
         let tail = check_expression(content, scope, result);
         if ctx.types[tail.ty].kind != T_BOTTOM { check_return(ctx.nodes[content].a, tail, id, ctx.nodes[decl].token); }
-        now.checking_function = previous; now.loop_depth = previous_loop;
+        now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement;
     }
     if ctx.specializations[id].result.past == 0 { ctx.specializations[id].result = some_type(void_type()); }
     ctx.specializations[id].state = 2;
+    ctx.specializations[id].revision = now.view_revision;
     return id;
+}
+// A nested function called again after what a variable views or holds has
+// changed is checked again (spec 7.5): what it captures may view more.
+recursive fn recheck_nested(id: SpecId) {
+    let spec = ctx.specializations[id];
+    if ctx.symbols[spec.symbol].scope == 0 || spec.revision == now.view_revision || spec.body.past == 0 { return; }
+    let decl = the_node(ctx.symbols[spec.symbol].decl);
+    if ctx.nodes[decl].flags & 2 != 0 { return; }
+    ctx.specializations[id].revision = now.view_revision;
+    let previous = now.checking_function; let previous_loop = now.loop_depth; let previous_statement = now.statement; let previous_mark = now.loop_mark;
+    now.checking_function = some_spec(id); now.loop_depth = 0; now.loop_mark = 0;
+    let content = the_node(spec.body);
+    let tail = check_expression(content, spec.scope, spec.result);
+    if ctx.types[tail.ty].kind != T_BOTTOM { check_return(ctx.nodes[content].a, tail, id, ctx.nodes[decl].token); }
+    now.checking_function = previous; now.loop_depth = previous_loop; now.statement = previous_statement; now.loop_mark = previous_mark;
 }
 fn check_program() {
     for n in ctx.declarations {
@@ -1135,6 +1308,7 @@ fn check_program() {
             if typed { check_function(i as SymbolId, MaybeNode {}, global_scope()); }
         }
     }
+    settle_held();
     // Replay after bodies have closed, including recursive back edges whose
     // eventual shrink effects were not known on the first traversal.
     var changed = true;
@@ -1151,10 +1325,31 @@ fn check_program() {
     for call in ctx.checked_calls {
         let caller = ctx.scopes[call.scope].function;
         now.visit++;
+        if call.caller.past > 0 && reaches_function(call.callee, the_spec(call.caller), now.visit) {
+            for t in ctx.carried {
+                if t.function == call.caller && t.statement == call.statement { error_at(ctx.nodes[call.node].token, "call into a recursive cycle while a nonfixed temporary of the same statement is live"); }
+            }
+        }
+        now.visit++;
         if caller.past > 0 && reaches_function(call.callee, the_spec(caller), now.visit) {
             for local in ctx.symbols {
                 if local.kind == 2 && local.ty.past > 0 && ctx.scopes[local.scope].function == caller && ctx.types[the_type(local.ty)].size_class > 0 && scope_contains(local.scope, call.scope) { error_at(ctx.nodes[call.node].token, "call into a recursive cycle while nonfixed local is in scope"); }
             }
+        }
+    }
+}
+// What each variable holds, through the stores of other variables' values
+// into it, as far as those reach (HeldEdge): a holder's owner only deepens.
+fn settle_held() {
+    var changed = true;
+    while changed {
+        changed = false;
+        for e in ctx.held_edges {
+            let source = ctx.symbols[e.from];
+            let k = if source.ty.past > 0 { ctx.types[the_type(source.ty)].kind } else { T_VOID };
+            let root = if k == T_SLICE || k == T_REFERENCE { source.root } else { source.held };
+            let held = ctx.symbols[e.to].held;
+            if root.past > 0 && (held.past == 0 || root_depth(root) > root_depth(held)) { ctx.symbols[e.to].held = root; changed = true; }
         }
     }
 }
