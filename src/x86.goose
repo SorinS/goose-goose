@@ -3043,7 +3043,7 @@ fn entry_moves() {
 fn loc_fixups(b: i64) {
     if ctx.flow_loc.len == 0 || ctx.flow_preds[b - now.flow_blocks] != 1 { return; }
     var pred = -1;
-    for q in now.flow_order..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q]]; if c.target == b || c.other == b { pred = ctx.flow_order[q]; } }
+    for q in now.flow_order..ctx.flow_order.len { let c = ctx.ir_blocks[ctx.flow_order[q]]; if c.target == b || c.other == b { pred = ctx.flow_order[q] as i64; } }
     if pred < 0 || ctx.ir_blocks[pred].other < 0 { return; }
     let n = ctx.ir_vars.len - now.flow_vars;
     for k in 0..n {
