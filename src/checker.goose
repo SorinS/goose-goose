@@ -638,7 +638,10 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             v.readonly = a.readonly || b.readonly;
             v.growshrink = a.growshrink || b.growshrink;
             v.inexact = a.inexact || b.inexact || a.root != b.root;
-            v.place = MaybeSymbol {}; v.known = false;
+            // A branch that exits gives nothing: the other's constant stays
+            // one, which adapts (spec 3.1).
+            v.place = MaybeSymbol {};
+            if ctx.types[a.ty].kind != T_BOTTOM && ctx.types[b.ty].kind != T_BOTTOM { v.known = false; }
         }
     } else if tag == N_WHILE || tag == N_FOR || tag == N_LOOP || tag == N_EARLY { v = check_loop(n, scope); }
     else if tag == N_RETURN {
