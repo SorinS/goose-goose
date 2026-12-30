@@ -3122,13 +3122,17 @@ fn flow_choose(entry: i64) -> bool {
         for pass in passes {
         for t in tries + 48 {
             // Order 5's 48 (B2.4), the source's order, compete with the
-            // others since B2.5 (before, only where no other fitted): in a
-            // loop of chains, each value read soon after it is computed, the
-            // block's results computed in their variables' registers, where
-            // the other orders, each result's operands depth first, compute
-            // one before a value its variable's register still holds is read
-            // (tests/b5/crowded's roomy: two copies and two lea a turn).
-            if t >= tries && best >= 0 && now.asm_x & 1 != 0 { break; }
+            // others in a loop's blocks since B2.5 (before, only where no
+            // other fitted, as still outside loops): in a loop of chains,
+            // each value read soon after it is computed, the block's results
+            // computed in their variables' registers, where the other orders,
+            // each result's operands depth first, compute one before a value
+            // its variable's register still holds is read (tests/b5/
+            // crowded's roomy: two copies and two lea a turn). Outside loops
+            // it gained nothing and lost one: tests/b4/slices' window, its
+            // slice's base computed before its index check, 5% slower than
+            // GCC's code in latency (B2.4's order: 1% faster).
+            if t >= tries && best >= 0 && (now.asm_x & 1 != 0 || ctx.ir_blocks[b].depth == 0) { break; }
             let s0 = if t < tries { t } else { SOURCE_ORDER + t - tries };
             // Shared loads first: of variants alike, theirs (each slot's
             // load first in the block).
