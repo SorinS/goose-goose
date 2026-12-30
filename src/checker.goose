@@ -1065,7 +1065,8 @@ fn expand_const_for(n: NodeId, scope: ScopeId) {
     let name = if src.tag == N_NAME { ctx.tokens[src.token].text } else { "" };
     if name == "fields" && src.flags & 1 == 0 { expand_fields(n, scope); return; }
     // variants<E> needs an enum, which goose-goose does not check yet.
-    if name == "variants" && src.flags & 1 == 0 && src.first.past > 0 { resolve_type(ctx.edges[src.first.past - 1].value, scope); }
+    let argument = src.first.past;
+    if name == "variants" && src.flags & 1 == 0 && argument > 0 { resolve_type(ctx.edges[argument - 1].value, scope); }
     if name == "variants" { error_at(src.token, "not supported by goose-goose yet: const for over variants<...>"); }
     let types = src.tag == N_NAME && name == "types" && src.flags & 1 == 0;
     if !types && src.tag != N_ARRAY { error_at(src.token, "const for source must be fields<T>, variants<E>, types<...>, or [constants]"); }
@@ -1108,12 +1109,14 @@ fn expand_fields(n: NodeId, scope: ScopeId) {
         while c > 0 { if same_name(ctx.nodes[ctx.edges[b - 1].value].token, ctx.nodes[ctx.edges[c - 1].value].token) { error_at(ctx.nodes[ctx.edges[c - 1].value].token, str("duplicate const for binding: ", ctx.tokens[ctx.nodes[ctx.edges[c - 1].value].token].text)); } c = ctx.edges[c - 1].next.past; }
         b = ctx.edges[b - 1].next.past;
     }
-    if src.first.past == 0 || ctx.edges[src.first.past - 1].next.past > 0 { error_at(src.token, "fields requires one type argument"); }
-    let ty = resolve_type(ctx.edges[src.first.past - 1].value, scope);
+    if child_count(the_node(x.b)) != 1 { error_at(src.token, "fields requires one type argument"); return; }
+    let ty = resolve_type(the_node(first_child(the_node(x.b))), scope);
     if ctx.types[ty].kind != T_STRUCT || is_tuple(ty) { error_at(src.token, "fields requires a concrete struct or variant type"); }
     let first = x.first.past;
+    if first == 0 { return; }
     let name_binder = ctx.nodes[ctx.edges[first - 1].value].token;
     let second = ctx.edges[first - 1].next.past;
+    if second == 0 { return; }
     let accessor = ctx.nodes[ctx.edges[second - 1].value].token;
     let third = ctx.edges[second - 1].next.past;
     let read = if third > 0 { some_token(ctx.nodes[ctx.edges[third - 1].value].token) } else { MaybeToken {} };
