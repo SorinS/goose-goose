@@ -93,10 +93,11 @@ match typing/nested_call_depth.goose
 match typing/polymorphic_recursion.goose
 match typing/redundant_casts.goose
 
-# 28 programs whose C-and-assembly path matches, and their functions in assembly
+# 35 programs whose C-and-assembly path matches, and their functions in assembly
+asm codegen/byte_run_equality.goose 1
 asm codegen/local_name_suffixes.goose 3
 asm codegen/local_type_name_collision.goose 1
-asm codegen/narrow_shift_sign.goose 2
+asm codegen/narrow_shift_sign.goose 3
 asm codegen/nonneg_division_wrap.goose 1
 asm codegen/reftops_call_sync.goose 1
 asm codegen/view_aliases.goose 1
@@ -104,11 +105,15 @@ asm codegen/zero_length_values.goose 2
 asm lifetimes/balanced_shrink_mark_reads.goose 1
 asm lifetimes/growshrink_literal_views.goose 2
 asm lifetimes/shrink_pending_own_local.goose 1
-asm optimizer/bce_inlined_early_return.goose 2
+asm optimizer/basecase_copied_shrink.goose 1
+asm optimizer/bce_inlined_early_return.goose 3
 asm optimizer/bce_slice_always_aborts.goose 1
 asm optimizer/bce_slice_empty_range.goose 2
+asm optimizer/dividend_order.goose 1
 asm optimizer/inline_nested_calls.goose 1
-asm optimizer/reassoc_discarded_value.goose 4
+asm optimizer/negate_minimum_expression.goose 1
+asm optimizer/reassoc_discarded_value.goose 5
+asm optimizer/tre_trailing_abort.goose 1
 asm runtime/f2iwrap_inf_and_roundtrip_return.goose 1
 asm runtime/float_conversions_unchecked.goose 1
 asm runtime/float_text_digits.goose 1
@@ -117,7 +122,9 @@ asm runtime/resize_fill_overflow.goose 1
 asm runtime/resize_negative.goose 1
 asm syntax/namespace_comparisons.goose 2
 asm syntax/namespaces_lib.goose 1
+asm syntax/numeric_separators.goose 1
 asm syntax/root_identifier.goose 3
+asm typing/extern_symbol_deprecated.goose 1
 asm typing/let_contents.goose 2
 asm typing/nested_call_depth.goose 3
 asm typing/polymorphic_recursion.goose 1

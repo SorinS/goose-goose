@@ -1296,10 +1296,11 @@ programs are rejected, writes build/goosetests/results.tsv, and fails if
 anything in tests/goosetests.baseline is lost; `-update` rewrites it.
 
 At goose 55c1b442 (v2026.7-109), goose-goose accepts 91 of the 1,035
-programs that run, matches goose's output on 85 (28 of them also with
-assembly, 46 functions) and accepts 62 of the 2,663 rejection tests; before
-F2 it accepted 60, matched 53 (17 with assembly, 31 functions) and accepted
-90 rejection tests. A program's output is compared, as goose's runner
+programs that run, matches goose's output on 85 (35 of them also with
+assembly, 57 functions: 28 and 46 with F2's front end on B2.4's backend,
+18 and 38 with B2.5's backend on B2.4's front end) and accepts 62 of the
+2,663 rejection tests; before F2 it accepted 60, matched 53 (17 with
+assembly, 31 functions) and accepted 90 rejection tests. A program's output is compared, as goose's runner
 compares it, without the newlines at its end. Before the front end's growth it accepted 54,
 matched 46 and accepted 98: the growth added floats printed as goose prints
 them, digit separators, the byte-order mark and deprecated, among others,
@@ -1319,12 +1320,15 @@ lacks (threads, queues, pools). Since B2.4 make goosetests builds with
 from main, once each, and main's C would inline them, so B2.4's callers
 rule ships none of them. With `--all` 15 programs match through assembly,
 30 functions (with `--leaves`, the 9 programs and 19 functions above); 17
-and 31 since the front end's growth.
-Since B2.5 18 programs match through assembly with `--all`, 38 functions:
-codegen/narrow_shift_sign and optimizer/reassoc_discarded_value each one
-function more, optimizer/dividend_order its divide, and
-optimizer/basecase_copied_shrink and tre_trailing_abort their `main`,
-which moves with its prints as islands; nothing in the baseline is lost.
+and 31 since the front end's growth. B2.5 adds codegen/narrow_shift_sign's
+and optimizer/reassoc_discarded_value's third and fifth functions,
+optimizer/dividend_order's divide, and optimizer/basecase_copied_shrink's
+and tre_trailing_abort's `main`, which moves with its prints as islands;
+with F2's front end too, also codegen/byte_run_equality,
+optimizer/negate_minimum_expression, syntax/numeric_separators,
+typing/extern_symbol_deprecated and a third function of
+optimizer/bce_inlined_early_return: 35 programs, 57 functions, and nothing
+either baseline held is lost.
 
 ## goose-crypto
 
