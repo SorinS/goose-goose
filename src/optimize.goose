@@ -353,7 +353,7 @@ fn product_term(o: MaybeValue) -> bool {
 }
 // Term n counted k times more among the terms after `mark`.
 fn gather_term(n: ValueId, k: u64, alone: bool, mark: i64) {
-    var i = mark;
+    var i = if mark < 0 { 0 } else { mark };
     while i < ctx.ir_terms.len {
         if ctx.ir_terms[i].value == n { ctx.ir_terms[i].count = ctx.ir_terms[i].count + k; ctx.ir_terms[i].alone = false; return; }
         i++;
@@ -675,12 +675,13 @@ recursive fn chain(v: ValueId) -> ValueId {
                     if j != i && ctx.ir_terms[j].count != 0 && (ctx.ir_terms[j].value == z || ctx.ir_terms[j].value == base) && other < 0 { other = j; }
                     j++;
                 }
+                if other >= ctx.ir_terms.len { other = -1; }
                 if ctx.ir_terms[i].alone || other >= 0 || (k != 1 && scaled) {
                     total = wrapped(total + k * ctx.ir_values[the_value(y.b)].constant, bits, signed);
-                    if other >= 0 && ctx.ir_terms[other].value == base && scaled { z = base; m = ctx.ir_values[the_value(w.b)].constant; }
+                    if other >= 0 && other < ctx.ir_terms.len && ctx.ir_terms[other].value == base && scaled { z = base; m = ctx.ir_values[the_value(w.b)].constant; }
                     ctx.ir_terms[i].value = z;
                     ctx.ir_terms[i].count = wrapped(k * m, bits, false);
-                    if other >= 0 { ctx.ir_terms[other].count = wrapped(ctx.ir_terms[other].count + k * m, bits, false); ctx.ir_terms[i].count = 0; }
+                    if other >= 0 && other < ctx.ir_terms.len { ctx.ir_terms[other].count = wrapped(ctx.ir_terms[other].count + k * m, bits, false); ctx.ir_terms[i].count = 0; }
                 }
             }
             i++;
@@ -1702,73 +1703,73 @@ fn list_latency(x: IrValue) -> i64 {
     if x.op == IR_CONST || x.op == IR_GET || x.op == IR_PARAM || x.op == IR_RESULT || x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT { return 0; }
     return 1;
 }
+struct ListItem { height: i64 = 0, done: bool = false, work: bool = false, finish: i64 = 0 }
 fn list_schedule(first: i64, last: i64) {
-    let count = last - first;
-    if count <= 0 { return; }
-    var height: i64[>..<] = [];
-    var done: bool[>..<] = [];
-    var work: bool[>..<] = [];
-    for k in count { height.push(0); done.push(false); work.push(false); }
+    if first < 0 || last <= first || last >= ctx.ir_values.len { return; }
+    let f = first as ValueId;
+    let l = last as ValueId;
+    var items: ListItem[>..<] = [];
+    for v0 in f..l { items.push(ListItem {}); }
     // Each value's longest path to the end: its readers' (with theirs)
     // and its own latency, from the end back.
-    var i = last;
-    while i >= first {
-        let x = ctx.ir_values[i];
+    var k = items.len;
+    while k >= 0 {
+        let v = (first + k) as ValueId;
+        let x = ctx.ir_values[v];
         if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_UDIV || x.op == IR_UMOD { return; }
         let leaf = x.op == IR_CONST || x.op == IR_GET || x.op == IR_PARAM || x.op == IR_RESULT || x.op == IR_LOAD;
-        let root = x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || i == last;
-        if !leaf && !root { work[i - first] = true; }
-        let h = (if i < last { height[i - first] } else { 0 }) + list_latency(x);
+        let root = x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || k == items.len;
+        var h = list_latency(x);
+        if k < items.len { h += items[k].height; if !leaf && !root { items[k].work = true; } }
         for o in [x.a, x.b, x.c] {
             if o.past == 0 { continue; }
-            let v = the_value(o) as i64;
-            if v >= first && v < last && height[v - first] < h { height[v - first] = h; }
+            let r = (the_value(o) as i64) - first;
+            if r >= 0 && r < items.len && items[r].height < h { items[r].height = h; }
         }
-        i--;
+        k--;
     }
     // A branch's condition and what it compares come last (placed with the
     // terminator), so that the comparison is a loop's decrement's flags, as
     // in the other orders.
-    let t = ctx.ir_values[last];
+    let t = ctx.ir_values[l];
     if t.op == IR_BRANCH && t.a.past > 0 {
-        let c = the_value(t.a) as i64;
-        if c >= first && c < last {
-            work[c - first] = false;
-            let cv = ctx.ir_values[c];
-            for o in [cv.a, cv.b] { if o.past > 0 { let v = the_value(o) as i64; if v >= first && v < last { work[v - first] = false; } } }
+        let c = (the_value(t.a) as i64) - first;
+        if c >= 0 && c < items.len {
+            items[c].work = false;
+            let cv = ctx.ir_values[the_value(t.a)];
+            for o in [cv.a, cv.b] { if o.past > 0 { let r = (the_value(o) as i64) - first; if r >= 0 && r < items.len { items[r].work = false; } } }
         }
     }
     // Cycle by cycle, four a cycle: of the values whose operands are done
     // by then (each a latency after it starts), the one of the longest path
     // first; so that the next of one chain waits a cycle, while another's
     // takes the slot.
-    var finish: i64[>..<] = [];
-    for k in count { finish.push(0); }
     var left = 0;
-    for k in count { if work[k] { left++; } }
+    for it in items { if it.work { left++; } }
     var cycle = 0;
     while left > 0 && cycle < 100000 {
         var slots = 4;
         while slots > 0 {
             var pick = -1; var best = -1;
-            for k in first..last {
-                if !work[k - first] || done[k - first] { continue; }
-                let x = ctx.ir_values[k];
+            for q in 0..items.len {
+                if !items[q].work || items[q].done { continue; }
+                let x = ctx.ir_values[(first + q) as ValueId];
                 var ready = true;
                 for o in [x.a, x.b, x.c] {
                     if o.past == 0 { continue; }
-                    let v = the_value(o) as i64;
-                    if v >= first && v < last && work[v - first] && (!done[v - first] || finish[v - first] > cycle) { ready = false; }
+                    let r = (the_value(o) as i64) - first;
+                    if r >= 0 && r < items.len && items[r].work && (!items[r].done || items[r].finish > cycle) { ready = false; }
                 }
-                let priority = height[k - first] + list_latency(x);
-                if ready && priority > best { best = priority; pick = k; }
+                let priority = items[q].height + list_latency(x);
+                if ready && priority > best { best = priority; pick = q; }
             }
-            if pick < 0 { break; }
-            done[pick - first] = true;
-            finish[pick - first] = cycle + list_latency(ctx.ir_values[pick]);
+            if pick < 0 || pick >= items.len { break; }
+            let v = (first + pick) as ValueId;
+            items[pick].done = true;
+            items[pick].finish = cycle + list_latency(ctx.ir_values[v]);
             left--;
             slots--;
-            placed(pick as ValueId, 0);
+            placed(v, 0);
         }
         cycle++;
     }

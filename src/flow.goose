@@ -175,7 +175,7 @@ const FLOW_VARIABLES = 512;
 struct VarSet { w: u64[8] = [0; 8] }
 fn vs_has(s: VarSet, v: i64) -> bool { let k = v - now.flow_vars; return (s.w[k >> 6] >> (k & 63)) & 1 != 0; }
 fn vs_with(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; t.w[k >> 6] |= (1 as u64) << (k & 63); return t; }
-fn vs_without(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; t.w[k >> 6] &= ~((1 as u64) << (k & 63)); return t; }
+fn vs_without(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; if k >= 0 && k < FLOW_VARIABLES { t.w[k >> 6] &= ~((1 as u64) << (k & 63)); } return t; }
 fn vs_union(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] |= b.w[k]; } return t; }
 fn vs_minus(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] &= ~b.w[k]; } return t; }
 fn vs_meets(a: VarSet, b: VarSet) -> bool { for k in 8 { if a.w[k] & b.w[k] != 0 { return true; } } return false; }
@@ -1446,14 +1446,16 @@ const FLOW_WIDES = 6;
 fn flow_wide_open(n: NodeId) {
     if now.flow_depth != 0 || !flow_open() || now.flow_failed { return; }
     ctx.flow_loops.push(FlowLoop { node: n, from: ctx.ir_blocks.len });
-    for w in 0..ctx.flow_wides.len {
-        if ctx.flow_wides[w].node != n { continue; }
-        let v = flow_hidden(64, false);
-        ctx.ir_vars[v].hoisted = true;
-        ctx.ir_vars[v].hoist_value = ctx.flow_wides[w].constant;
-        flow_write(v, flow_constant(64, false, ctx.flow_wides[w].constant));
-        ctx.flow_wides[w].variable = v;
-        ctx.flow_wides[w].from = ctx.ir_blocks.len;
+    var w = 0;
+    while w < ctx.flow_wides.len {
+        if ctx.flow_wides[w].node == n {
+            let c = ctx.flow_wides[w].constant;
+            let v = flow_hidden(64, false);
+            if v >= 0 && v < ctx.ir_vars.len { ctx.ir_vars[v].hoisted = true; ctx.ir_vars[v].hoist_value = c; }
+            flow_write(v, flow_constant(64, false, c));
+            if w < ctx.flow_wides.len { ctx.flow_wides[w].variable = v; ctx.flow_wides[w].from = ctx.ir_blocks.len; }
+        }
+        w++;
     }
 }
 // The end of the outermost loop being lowered: its blocks are those made
@@ -1509,29 +1511,28 @@ fn flow_wide_scan() -> bool {
     // (No block's own places yet: flow_residency makes them later.)
     ctx.flow_loc.resize(0);
     var any = false;
-    for l in 0..ctx.flow_loops.len {
-        let lp = ctx.flow_loops[l];
+    for lp in ctx.flow_loops {
         ctx.wide_reads.resize(0);
-        if lp.to > lp.from {
+        if lp.to > lp.from && lp.from >= 0 {
             for b in lp.from..lp.to {
-                if b == lp.exit || !ctx.ir_blocks[b].reached || ctx.ir_blocks[b].first < 0 { continue; }
+                if b < 0 || b >= ctx.ir_blocks.len || b == lp.exit || !ctx.ir_blocks[b].reached || ctx.ir_blocks[b].first < 0 { continue; }
                 now.cur_block = b;
                 let t = optimize_block(b);
                 // The values the block's roots read (the optimizer leaves
                 // some it replaced: next_byte's 64-bit product, narrowed).
                 let base = now.opt_first;
-                let top = t as i64;
+                if base < 0 { continue; }
                 var live: bool[>..<] = [];
-                for j0 in base..(top + 1) { live.push(false); }
-                var i = top;
-                while i >= base {
-                    let x = ctx.ir_values[i];
-                    if x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || i == top { live[i - base] = true; }
-                    if live[i - base] {
-                        for o in [x.a, x.b, x.c] { if o.past > 0 && the_value(o) >= base { live[the_value(o) - base] = true; } }
+                for v0 in (base as ValueId)..(t + 1) { live.push(false); }
+                var k = live.len - 1;
+                while k >= 0 {
+                    let x = ctx.ir_values[(base + k) as ValueId];
+                    if x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || k == live.len - 1 { live[k] = true; }
+                    if live[k] {
+                        for o in [x.a, x.b, x.c] { if o.past > 0 { let r = (the_value(o) as i64) - base; if r >= 0 && r < live.len { live[r] = true; } } }
                         for o in [x.a, x.b] { if wide_operand(x, o) { ctx.wide_reads.push(WideRead { at: b as BlockId, constant: ctx.ir_values[the_value(o)].constant }); } }
                     }
-                    i--;
+                    k--;
                 }
             }
             now.cur_block = -1;
@@ -1551,7 +1552,7 @@ fn flow_wide_scan() -> bool {
                 for r2 in ctx.wide_reads { if r2.constant == c { count++; } }
                 if count > most { most = count; best = r; }
             }
-            if best < 0 { break; }
+            if best < 0 || best >= ctx.wide_reads.len { break; }
             ctx.flow_wides.push(FlowWide { node: lp.node, constant: ctx.wide_reads[best].constant });
             now.flow_sroa_retry = true;
             hoisted++;
@@ -1569,7 +1570,7 @@ fn flow_wide_scan() -> bool {
 fn flow_wide_used() {
     for w in 0..ctx.flow_wides.len {
         let v = ctx.flow_wides[w].variable;
-        ctx.flow_wides[w].used = v >= 0 && ctx.ir_vars[v].register >= 0;
+        ctx.flow_wides[w].used = v >= 0 && v < ctx.ir_vars.len && ctx.ir_vars[v].register >= 0;
     }
 }
 // A hoisted constant that found no register: live nowhere, so that its
@@ -1594,19 +1595,21 @@ fn wide_variable(b: i64, c: u64) -> i64 {
 // The optimized values of block b from `first` on, each operand a hoisted
 // constant (wide_operand) read from its placeholder's register instead.
 fn wide_substitute(b: i64, first: i64) {
-    if ctx.flow_wides.len == 0 { return; }
+    if ctx.flow_wides.len == 0 || first < 0 { return; }
     let end = ctx.ir_values.len;
     var i = first;
     while i < end {
         let x = ctx.ir_values[i];
+        var na = x.a; var nb = x.b;
         if wide_operand(x, x.a) {
             let v = wide_variable(b, ctx.ir_values[the_value(x.a)].constant);
-            if v >= 0 { ctx.ir_values[i].a = some_value(block_leaf(v - now.flow_vars)); }
+            if v >= 0 { na = some_value(block_leaf(v - now.flow_vars)); }
         }
         if wide_operand(x, x.b) {
             let v = wide_variable(b, ctx.ir_values[the_value(x.b)].constant);
-            if v >= 0 { ctx.ir_values[i].b = some_value(block_leaf(v - now.flow_vars)); }
+            if v >= 0 { nb = some_value(block_leaf(v - now.flow_vars)); }
         }
+        if i < ctx.ir_values.len { ctx.ir_values[i].a = na; ctx.ir_values[i].b = nb; }
         i++;
     }
 }
@@ -1936,7 +1939,7 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
     // The remainder: its turns' count and the big turns'. (A test that goes
     // to it is the loop's own, as one to a counted loop's header.)
     let pre = flow_new_block();
-    ctx.ir_blocks[pre].counted = true;
+    if pre >= 0 && pre < ctx.ir_blocks.len { ctx.ir_blocks[pre].counted = true; }
     if !known {
         let runs = flow_compare(IR_LT, lo, hi);
         if ctx.ir_values[runs].op == IR_CONST { flow_jump(if ctx.ir_values[runs].constant != 0 { pre } else { exit }); }
@@ -1960,8 +1963,7 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
         flow_jump(mguard);
     } else {
         let rbody = flow_new_block(); let rlatch = flow_new_block();
-        ctx.ir_blocks[rbody].header = true; ctx.ir_blocks[rbody].counted = true;
-        ctx.ir_blocks[rbody].depth = now.flow_depth + 1; ctx.ir_blocks[rlatch].depth = now.flow_depth + 1;
+        unrolled_loop(rbody, rlatch, 1);
         flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, flow_read(rem), mem_constant64(0))), rbody, mguard);
         now.flow_depth++;
         let rmark = ctx.ir_blocks.len;
@@ -1975,7 +1977,6 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
             flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, left, mem_constant64(0))), rbody, mguard);
         }
         now.flow_depth--;
-        ctx.ir_blocks[rbody].unrolled = 1; ctx.ir_blocks[rlatch].unrolled = 1;
         for q in rmark..ctx.ir_blocks.len { ctx.ir_blocks[q].unrolled = 1; }
     }
     // u turns at a time.
@@ -1983,11 +1984,13 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
     if !flow_open() { flow_enter(exit); return; }
     if known && trips / u == 0 { flow_jump(exit); flow_enter(exit); return; }
     let mbody = flow_new_block(); let mlatch = flow_new_block();
-    ctx.ir_blocks[mbody].header = true; ctx.ir_blocks[mbody].counted = true;
-    ctx.ir_blocks[mbody].depth = now.flow_depth + 1; ctx.ir_blocks[mlatch].depth = now.flow_depth + 1;
-    if known { ctx.ir_blocks[mbody].trips = trips / u; flow_jump(mbody); }
+    unrolled_loop(mbody, mlatch, 2);
+    if mbody >= 0 && mbody < ctx.ir_blocks.len {
+        if known { ctx.ir_blocks[mbody].trips = trips / u; }
+        ctx.ir_blocks[mbody].factor = u; ctx.ir_blocks[mbody].narrow = narrow;
+    }
+    if known { flow_jump(mbody); }
     else { flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, flow_read(big), mem_constant64(0))), mbody, exit); }
-    ctx.ir_blocks[mbody].factor = u; ctx.ir_blocks[mbody].narrow = narrow;
     now.flow_depth++;
     let mmark = ctx.ir_blocks.len;
     flow_enter(mbody);
@@ -2003,13 +2006,22 @@ fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId,
         flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, left, mem_constant64(0))), mbody, exit);
     }
     now.flow_depth--;
-    ctx.ir_blocks[mbody].unrolled = 2; ctx.ir_blocks[mlatch].unrolled = 2;
     for q in mmark..ctx.ir_blocks.len { ctx.ir_blocks[q].unrolled = 2; }
     flow_wide_close(exit);
     flow_enter(exit);
 }
+// An unrolled loop's header and latch: a counted loop's, one deeper, of
+// `tag` (1 the remainder's, 2 the unrolled turns').
+fn unrolled_loop(header: i64, latch: i64, tag: i64) {
+    if header >= 0 && header < ctx.ir_blocks.len {
+        ctx.ir_blocks[header].header = true; ctx.ir_blocks[header].counted = true;
+        ctx.ir_blocks[header].depth = now.flow_depth + 1; ctx.ir_blocks[header].unrolled = tag;
+    }
+    if latch >= 0 && latch < ctx.ir_blocks.len { ctx.ir_blocks[latch].depth = now.flow_depth + 1; ctx.ir_blocks[latch].unrolled = tag; }
+}
 // The binding's index one more, after a copy of an unrolled body.
 fn flow_unroll_step(index: i64) {
+    if index < 0 || index >= ctx.ir_vars.len { return; }
     let x = ctx.ir_vars[index];
     flow_write(index, ir_value(IrValue { op: IR_ADD, bits: x.bits, signed: x.signed, a: some_value(flow_read(index)), b: some_value(flow_constant(x.bits, x.signed, 1)) }));
 }
@@ -2715,9 +2727,13 @@ fn flow_color(cl: bool) -> bool {
     // The hoisted constants last, in order: every other variable's register
     // is the one it had without them.
     var moved: i64[>..<] = [];
-    for q in 0..count { if !ctx.ir_vars[fv0 + order[q]].hoisted { moved.push(order[q]); } }
-    for q in 0..count { if ctx.ir_vars[fv0 + order[q]].hoisted { moved.push(order[q]); } }
-    for q in 0..count { order[q] = moved[q]; }
+    for pass in 2 {
+        for o in order {
+            let v = fv0 + o;
+            if v >= 0 && v < ctx.ir_vars.len && ctx.ir_vars[v].hoisted == (pass == 1) { moved.push(o); }
+        }
+    }
+    for q in 0..order.len { if q < moved.len { order[q] = moved[q]; } }
     // B2.5: where in each block each variable's kept value is computed
     // (def_at, -1 where the block keeps none), and where the block last reads
     // its value at the start (read_at), by the lowering's order of values; a

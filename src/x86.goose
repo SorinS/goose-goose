@@ -99,15 +99,16 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     // those of them that read or write a stack slot (flow_loops_why).
     // B2.6: and the code's cost, each instruction weighted by its loops'
     // depth (8 a level, as flow_color weighs a variable's uses).
-    if now.flow_counting && now.cur_block >= 0 {
-        let d = ctx.ir_blocks[now.cur_block].depth;
+    let cb = now.cur_block;
+    if now.flow_counting && cb >= 0 && cb < ctx.ir_blocks.len {
+        let d = ctx.ir_blocks[cb].depth;
         now.flow_cost += if d <= 0 { 1 } else if d == 1 { 8 } else if d == 2 { 64 } else { 512 };
-    }
-    if now.flow_counting && now.cur_block >= 0 { ctx.ir_blocks[now.cur_block].insns += 1; }
-    if now.flow_counting && now.cur_block >= 0 && ctx.ir_blocks[now.cur_block].depth > 0 {
-        now.loop_insns++;
-        var k = 0;
-        while k + 3 < operands.len { if operands[k] == '[' && operands[k + 1] == 'r' && operands[k + 2] == 's' && operands[k + 3] == 'p' { now.loop_slot_insns++; break; } k++; }
+        ctx.ir_blocks[cb].insns += 1;
+        if d > 0 {
+            now.loop_insns++;
+            var k = 0;
+            while k + 3 < operands.len { if operands[k] == '[' && operands[k + 1] == 'r' && operands[k + 2] == 's' && operands[k + 3] == 'p' { now.loop_slot_insns++; break; } k++; }
+        }
     }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
     if now.model_on { model_insn(mnemonic, operands); }
@@ -160,15 +161,16 @@ fn model_reads(t: const u8[:]) -> i64 {
     let r = register_number(t);
     if r >= 0 { return 1 << r; }
     var mask = 0;
-    var k = 0;
-    while k < t.len && t[k] != '[' { k++; }
-    while k < t.len {
-        // Each name inside the brackets, between [ + - * and ].
-        var e = k + 1;
-        while e < t.len && t[e] != '+' && t[e] != '-' && t[e] != '*' && t[e] != ']' { e++; }
-        if e > k + 1 { let q = register_number(t[(k + 1)..e]); if q >= 0 && q != RSP { mask |= 1 << q; } }
-        k = e;
-        if k < t.len && t[k] == ']' { break; }
+    var inside = false; var start = 0;
+    for p in 0..t.len {
+        let c = t[p];
+        if c == '[' { inside = true; start = p + 1; continue; }
+        if !inside { continue; }
+        if c == '+' || c == '-' || c == '*' || c == ']' {
+            if start >= 0 && start < p { let q = register_number(t[start..p]); if q >= 0 && q != RSP { mask |= 1 << q; } }
+            start = p + 1;
+            if c == ']' { inside = false; }
+        }
     }
     return mask;
 }
@@ -176,19 +178,24 @@ fn model_reads(t: const u8[:]) -> i64 {
 // instructions that wrote those registers, or the flags), its latency and
 // ports, and the registers it writes.
 fn model_insn(mnemonic: const u8[:], operands: const u8[:]) {
-    if ctx.model_ready.len < 16 { return; }
-    // The operands, split at their commas.
+    if ctx.model_ready.len < 16 || mnemonic.len == 0 { return; }
+    // The operands, split at their commas (and the blanks after them).
     let len = operands.len;
-    var k = 0;
-    while k < len && operands[k] != ',' { k++; }
-    var j = len; var m = len; var n = len;
-    if k < len {
-        j = k + 1;
-        while j < len && operands[j] == ' ' { j++; }
-        m = j;
-        while m < len && operands[m] != ',' { m++; }
-        if m < len { n = m + 1; while n < len && operands[n] == ' ' { n++; } }
+    var k = len; var j = len; var m = len; var n = len;
+    var commas = 0;
+    for p in 0..len {
+        let c = operands[p];
+        if c == ',' {
+            if commas == 0 { k = p; j = p + 1; m = len; } else if commas == 1 { m = p; n = p + 1; }
+            commas++;
+        } else if c == ' ' {
+            if commas == 1 && j == p { j = p + 1; }
+            if commas == 2 && n == p { n = p + 1; }
+        }
     }
+    if k > len { k = len; }
+    if j > m || m > len { j = len; m = len; }
+    if n > len { n = len; }
     let first = operands[..k];
     let second = operands[j..m];
     let third = operands[n..];
@@ -226,12 +233,13 @@ fn model_insn(mnemonic: const u8[:], operands: const u8[:]) {
     if reads_flags && now.model_flags >= 0 && d < 4 { x.deps[d] = now.model_flags; d++; }
     let index = ctx.model_insns.len;
     // A register copy is done at rename: its reader waits on the source.
-    if mnemonic == "mov" && dst >= 0 && register_number(second) >= 0 {
-        ctx.model_ready[dst] = ctx.model_ready[register_number(second)];
+    let source = register_number(second);
+    if mnemonic == "mov" && dst >= 0 && dst < ctx.model_ready.len && source >= 0 && source < ctx.model_ready.len {
+        ctx.model_ready[dst] = ctx.model_ready[source];
         return;
     }
     ctx.model_insns.push(x);
-    if dst >= 0 && !(mnemonic == "cmp" || mnemonic == "test") { ctx.model_ready[dst] = index; }
+    if dst >= 0 && dst < ctx.model_ready.len && !(mnemonic == "cmp" || mnemonic == "test") { ctx.model_ready[dst] = index; }
     if !(copy || mnemonic == "push" || mnemonic == "pop" || mnemonic[0] == 'j') { now.model_flags = index; }
 }
 // The cycle the noted instructions are all done at, as the model runs them.
@@ -243,11 +251,12 @@ fn model_estimate() -> i64 {
     while finished < count && cycle < 4096 {
         // Each port starts its oldest µop whose sources are done.
         for p in MODEL_PORTS {
-            for q in 0..allocated {
+            for q in 0..ctx.model_insns.len {
+                if q >= allocated { break; }
                 let x = ctx.model_insns[q];
                 if x.port != p || x.start >= 0 { continue; }
                 var ready = true;
-                for dep in x.deps { if dep >= 0 && (ctx.model_insns[dep].start < 0 || ctx.model_insns[dep].done > cycle) { ready = false; } }
+                for dep in x.deps { if dep >= 0 && dep < ctx.model_insns.len && (ctx.model_insns[dep].start < 0 || ctx.model_insns[dep].done > cycle) { ready = false; } }
                 if !ready { continue; }
                 ctx.model_insns[q].start = cycle;
                 ctx.model_insns[q].done = cycle + x.latency;
@@ -261,11 +270,10 @@ fn model_estimate() -> i64 {
         var issued = 0;
         while issued < 4 && allocated < count {
             let x = ctx.model_insns[allocated];
-            var best = -1;
-            for p in MODEL_PORTS { if x.ports & (1 << p) != 0 && (best < 0 || pending[p] < pending[best]) { best = p; } }
-            if best < 0 { best = 0; }
+            var best = 0; var found = false;
+            for p in MODEL_PORTS { if x.ports & (1 << p) != 0 && best >= 0 && best < pending.len && (!found || pending[p] < pending[best]) { best = p; found = true; } }
             ctx.model_insns[allocated].port = best;
-            pending[best] += 1;
+            if best >= 0 && best < pending.len { pending[best] += 1; }
             allocated++; issued++;
         }
         cycle++;
@@ -867,6 +875,7 @@ fn free_register(i: i64) -> i64 {
 // Whether instruction k reads value j, itself or through an operand fused
 // into it (the operands assemble_block's last uses count there).
 fn reads_value(k: i64, j: i64) -> bool {
+    if k < 0 || k >= ctx.ir_values.len { return false; }
     let x = ctx.ir_values[k];
     for operand in [x.a, x.b, x.c] {
         if operand.past == 0 { continue; }
@@ -888,7 +897,8 @@ fn reads_value(k: i64, j: i64) -> bool {
 fn next_use(j: i64, i: i64) -> i64 {
     let last = now.asm_last;
     var k = i + 1;
-    while k <= last {
+    if k < 0 { k = 0; }
+    while k <= last && k < ctx.ir_values.len {
         let x = ctx.ir_values[k];
         if x.read && !x.fused && x.op != IR_EFFECT && reads_value(k, j) {
             return if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || x.op == IR_ARG { last } else { k };
@@ -908,7 +918,8 @@ fn spill_victim(i: i64) -> i64 {
         if r == now.asm_pair_register && i <= now.asm_pair_value { continue; }
         var soonest = -1; var held = false; var blocked = false;
         var j = now.asm_first;
-        while j < i {
+        if j < 0 { j = 0; }
+        while j < i && j < ctx.ir_values.len {
             let y = ctx.ir_values[j];
             if y.home == r && y.last_use >= i {
                 held = true;
@@ -934,9 +945,10 @@ fn spill_address(s: i64) -> const u8[:] {
 fn spill_slot(r: i64) -> i64 {
     var s = -1;
     for k in 0..ctx.spill_taken.len { if !ctx.spill_taken[k] && s < 0 { s = k; } }
+    while ctx.spill_bits.len < ctx.spill_taken.len { ctx.spill_bits.push(RegisterBits {}); }
     if s < 0 { s = ctx.spill_taken.len; ctx.spill_taken.push(false); ctx.spill_bits.push(RegisterBits {}); }
-    ctx.spill_taken[s] = true;
-    ctx.spill_bits[s] = ctx.asm_bits[r];
+    if s >= 0 && s < ctx.spill_taken.len { ctx.spill_taken[s] = true; }
+    if s >= 0 && s < ctx.spill_bits.len && r >= 0 && r < ctx.asm_bits.len { ctx.spill_bits[s] = ctx.asm_bits[r]; }
     if s + 1 > now.flow_spills { now.flow_spills = s + 1; }
     x86("mov", str(spill_address(s), ", ", x86_register(r, 64)));
     return s;
@@ -944,7 +956,7 @@ fn spill_slot(r: i64) -> i64 {
 // The low `width` bits of spill slot s into register d.
 fn spill_load(d: i64, s: i64, width: i64) {
     x86("mov", str(x86_register(d, width), ", ", spill_address(s)));
-    let b = ctx.spill_bits[s];
+    let b = if s >= 0 && s < ctx.spill_bits.len { ctx.spill_bits[s] } else { RegisterBits {} };
     if width == 64 { set_bits(d, b); }
     else { set_bits(d, RegisterBits { zero_from: if b.zero_from < 32 { b.zero_from } else { 32 }, zero32_from: b.zero32_from, sign32_from: b.sign32_from }); }
 }
@@ -953,7 +965,8 @@ fn spill_load(d: i64, s: i64, width: i64) {
 fn spill_register(r: i64, i: i64) {
     let s = spill_slot(r);
     var j = now.asm_first;
-    while j < i {
+    if j < 0 { j = 0; }
+    while j < i && j < ctx.ir_values.len {
         if ctx.ir_values[j].home == r && ctx.ir_values[j].last_use >= i { ctx.ir_values[j].home = -1; ctx.ir_values[j].spill = s; }
         j++;
     }
@@ -969,15 +982,17 @@ fn reload_value(o: ValueId, i: i64, want: i64) {
     else { now.flow_used |= 1 << r; }
     spill_load(r, s, 64);
     var j = now.asm_first;
-    while j < i {
+    if j < 0 { j = 0; }
+    while j < i && j < ctx.ir_values.len {
         if ctx.ir_values[j].spill == s { ctx.ir_values[j].home = r; ctx.ir_values[j].spill = -1; }
         j++;
     }
-    ctx.spill_taken[s] = false;
+    if s < ctx.spill_taken.len { ctx.spill_taken[s] = false; }
 }
 // Instruction i's operands, and those of an operand fused into it, loaded
 // back where they are spilled.
 fn reload_operands(i: i64) {
+    if i < 0 || i >= ctx.ir_values.len { return; }
     let x = ctx.ir_values[i];
     for operand in [x.a, x.b, x.c] {
         if operand.past == 0 { continue; }
@@ -1001,11 +1016,12 @@ fn reload_operands(i: i64) {
 // and a spill now stores a value only those read.
 fn reload_for_exit(first: i64, last: i64) {
     now.asm_scratch = 0;
+    if first < 0 || last >= ctx.ir_values.len { return; }
     let t = ctx.ir_values[last];
     if t.op == IR_RETURN && t.a.past > 0 { reload_value(the_value(t.a), last, RAX); }
     if t.op == IR_RETURN && t.b.past > 0 { reload_value(the_value(t.b), last, RDX); }
     var i = first;
-    while i < last {
+    while i < last && i < ctx.ir_values.len {
         let x = ctx.ir_values[i];
         if x.op == IR_ARG && x.index >= 6 && x.a.past > 0 && ctx.ir_values[the_value(x.a)].spill >= 0 { reload_value(the_value(x.a), last, -1); }
         i++;
@@ -1811,8 +1827,10 @@ const SHARE_LOADS = 1000000;
 // B2.6: whether block b's optimized values hold no memory operation and no
 // division (list_schedule orders such a block).
 fn block_list_order(b: i64) -> bool {
+    if b < 0 || b >= ctx.ir_blocks.len { return false; }
     var i = ctx.ir_blocks[b].sfirst;
-    while i <= ctx.ir_blocks[b].slast {
+    if i < 0 { return false; }
+    while i <= ctx.ir_blocks[b].slast && i < ctx.ir_values.len {
         let op = ctx.ir_values[i].op;
         if op == IR_MLOAD || op == IR_MSTORE || op == IR_CHECK || op == IR_UDIV || op == IR_UMOD { return false; }
         i++;
@@ -2465,7 +2483,8 @@ fn fuse_memory(first: i64, last: i64) {
                 if operand.past == 0 { continue; }
                 let l = the_value(operand);
                 let z = ctx.ir_values[l];
-                let slot_load = k >= 2 && z.op == IR_LOAD && (ctx.ir_vars[now.flow_vars + z.index].slot >= 0 || ctx.ir_vars[now.flow_vars + z.index].stack_param >= 0) && no_keep_between(z.index, l, i);
+                let vz = now.flow_vars + z.index;
+                let slot_load = k >= 2 && z.op == IR_LOAD && vz >= 0 && vz < ctx.ir_vars.len && (ctx.ir_vars[vz].slot >= 0 || ctx.ir_vars[vz].stack_param >= 0) && no_keep_between(z.index, l, i);
                 if ((k < 2 && z.op == IR_MLOAD) || slot_load) && z.readers == 1 && !z.fused && !z.boolean && (z.bits == 32 || z.bits == 64) && x86_width(x) == z.bits && no_store_between(l, i) && !load_between(l, i) {
                     // The other operand in a register (not a constant), and,
                     // where the operation commutes, read no later in the
@@ -2923,7 +2942,8 @@ fn emit_moves(busy: i64) {
             // the cycle stored, its moves made from the slot after the rest.
             if scratch < 0 && now.asm_spill {
                 var c = 0;
-                while ctx.flow_moves[c].done || ctx.flow_moves[c].src < 0 { c++; }
+                while c < ctx.flow_moves.len && (ctx.flow_moves[c].done || ctx.flow_moves[c].src < 0) { c++; }
+                if c >= ctx.flow_moves.len { now.asm_failed = true; return; }
                 let held = ctx.flow_moves[c].src;
                 let s = spill_slot(held);
                 for j in 0..ctx.flow_moves.len { if !ctx.flow_moves[j].done && ctx.flow_moves[j].src == held { ctx.flow_moves[j].src = -1; ctx.flow_moves[j].slot = s; left--; } }
@@ -3190,6 +3210,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         if !x.read || x.fused || x.op == IR_CONST || x.op == IR_GET || x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || x.op == IR_RESULT { i++; continue; }
         // B2.6: its operands back in registers where they are spilled.
         if ctx.spill_taken.len > 0 { reload_operands(i); }
+        if i >= ctx.ir_values.len { break; }
         if x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR { select_binary(i); }
         else if x.op == IR_NEG || x.op == IR_NOT { select_unary(i); }
         else if x.op == IR_SHL || x.op == IR_SHR { select_shift(i); }
