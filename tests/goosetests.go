@@ -375,7 +375,8 @@ func quote(s string) string { return strconv.Quote(clip(s, 80)) }
 // differs, and why.
 func judge(r result, e expectation) (string, string) {
 	var why []string
-	if !bytes.Equal(r.stdout, e.stdout) {
+	// goose's runner ignores the newlines at the end of the output.
+	if !bytes.Equal(bytes.TrimRight(r.stdout, "\n"), bytes.TrimRight(e.stdout, "\n")) {
 		why = append(why, "stdout "+firstDifference(e.stdout, r.stdout))
 	}
 	switch {
