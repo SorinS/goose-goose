@@ -1,12 +1,12 @@
 # goose-goose's bootstrap on Linux x86-64 and macOS arm64, with goose's
 # v2026.6 release (checked against its SHA256SUMS) as the host compiler, and
 # on Linux the differential test of the assembly backend, whose NASM files
-# goose-asm assembles (make builds v0.4.0 from its tag; nasm stays installed
-# for ASM=nasm), with line tables and unwind information, and run there
-# natively. goosetests runs goose's own test
-# suite through stage 1, at the goose commit tests/goosetests.baseline was
-# made against; on macOS its assembly path runs only where Rosetta does,
-# which it finds out itself. cryptotests runs goose-crypto, at the commit
+# goose-asm assembles (make builds v0.4.0 from its tag), with line tables
+# and unwind information, and run there natively. goosetests runs goose's
+# own test suite through stage 1, at the goose commit
+# tests/goosetests.baseline was made against, on Linux with the assembly
+# path too; goose-asm writes no Mach-O, so on macOS it runs the C path
+# alone. Nothing installs nasm. cryptotests runs goose-crypto, at the commit
 # tests/cryptotests.baseline was made against, through stage 1, layer by
 # layer, beside goose v2026.6's own verdicts, after make frontend. make bench runs on Linux in
 # report-only mode, in one layout: a call is timed to the cycle on a base of
@@ -48,9 +48,6 @@ jobs:
         with:
           go-version: stable
           cache: false
-      - name: Install nasm
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y nasm && nasm -v
       - run: make difftest
         if: runner.os == 'Linux'
       - name: make bench (report only)
@@ -88,10 +85,6 @@ jobs:
         with:
           go-version: stable
           cache: false
-      - name: Install nasm
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y nasm; else brew install nasm; fi
-          nasm -v
       - run: make goosetests GOOSE_TESTS=goose/test
 
   cryptotests:
