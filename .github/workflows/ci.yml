@@ -69,9 +69,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: aardappel/goose
-          ref: 55c1b442f617f9d57e5a05b0d0d897b94e636b23
+          ref: 7c8d016b6624bdb9ba64dd2606ae519a20866625
           sparse-checkout: test
           path: goose
+      # The baseline holds one commit's tests: a run on others fails obscurely.
+      - name: goose's tests are at the baseline's commit
+        run: test "$(git -C goose rev-parse HEAD)" = "$(sed -n 's/^commit //p' tests/goosetests.baseline)"
       - name: Install goose v2026.6
         run: |
           base=https://github.com/aardappel/goose/releases/download/v2026.6
