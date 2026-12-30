@@ -39,6 +39,8 @@ struct Specialization {
     assembly: bool = false,
     // view_revision when its body was last checked (recheck_nested).
     revision: i64 = 0,
+    // It shrinks what its first parameter refers to (a format's builder).
+    shrinks_out: bool = false,
     // Called from such a file: defined with external linkage in the C.
     called_from_assembly: bool = false,
 }
@@ -223,6 +225,12 @@ fn store_in_array(value: Value, array: Value, scope: ScopeId, token: TokenId) {
 }
 fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId, balanced: bool, at_call: bool) {
     let shrunk = some_symbol(root); let shape = some_type(element);
+    // A shrink of the first parameter's array, in its own function.
+    let current = now.checking_function.past;
+    if current > 0 && !at_call && ctx.symbols[root].decl.past > 0 && ctx.nodes[the_node(ctx.symbols[root].decl)].tag == N_PARAM && ctx.scopes[ctx.symbols[root].scope].function == now.checking_function {
+        let first = first_child(ctx.specializations[current - 1].parameters);
+        if first.past > 0 && ctx.nodes[the_node(first)].symbol == shrunk { ctx.specializations[current - 1].shrinks_out = true; }
+    }
     for s in ctx.symbols {
         if balanced && at_call { continue; }
         if s.kind != 2 || s.state != 2 || s.ty.past == 0 || !scope_contains(s.scope, scope) { continue; }
@@ -546,7 +554,7 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             let found = find_field(a.ty, x.token);
             if found.past == 0 { error_at(x.token, "unknown field"); }
             let f = the_field(found);
-            ctx.nodes[n].field = found; v.ty = ctx.fielddefs[f].ty; v.root = a.root; v.place = a.place; v.readonly = a.readonly || ctx.fielddefs[f].flags & 2 != 0;
+            ctx.nodes[n].field = found; v.ty = ctx.fielddefs[f].ty; v.root = a.root; v.place = a.place; v.readonly = a.readonly || ctx.fielddefs[f].flags & (2 | FIELD_CONST_TYPE) != 0;
             v.held = a.held;
             var initializer = a.fields.past;
             while initializer > 0 {
@@ -1386,6 +1394,7 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
         return Value {};
     }
     if !member && (name == "print" || name == "str" || name == "format") {
+        ctx.nodes[n].builtin = if name == "str" { 21 } else if name == "print" { 20 } else { 22 };
         var e = ctx.nodes[n].first.past;
         if name == "format" {
             if e == 0 { error_at(token, "format needs a destination"); }
@@ -1398,7 +1407,27 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
             // goose renders a value of a type with a format of its own by
             // calling it; goose-goose would render the fields instead.
             now.visit++;
-            if renders_custom_format(rendered.ty, now.visit) { error_at(token, "not supported by goose-goose yet: custom formatting dispatch"); }
+            // The storage a rendered value lies in: a field's or element's
+            // is as writable as what it is part of (spec 3.7, 9.5).
+            let arg = ctx.edges[e - 1].value;
+            let raw = value_of(arg);
+            var slot_readonly = raw.readonly || (raw.place.past == 0 && ctx.types[raw.ty].kind != T_REFERENCE);
+            if (ctx.nodes[arg].tag == N_MEMBER || ctx.nodes[arg].tag == N_INDEX) && ctx.nodes[arg].a.past > 0 { slot_readonly = slot_readonly || decay(value_of(the_node(ctx.nodes[arg].a))).readonly; }
+            // A slice's elements lie where it points, as writable as it is.
+            let t = ctx.types[rendered.ty];
+            if t.kind == T_SLICE && formatter_for(rendered.ty, token).past == 0 { prepare_rendering(the_type(t.element), now.visit, token, raw.readonly || t.flags & 1 != 0, n, scope); }
+            else { prepare_rendering(rendered.ty, now.visit, token, slot_readonly, n, scope); }
+            // A variable a format overload takes by a writable reference may
+            // change: it marks no length any more (spec 5.2).
+            let user = formatter_for(decay(raw).ty, token);
+            if user.past > 0 && ctx.nodes[arg].tag == N_NAME && ctx.nodes[arg].symbol.past > 0 {
+                let p = ctx.types[symbol_type(the_symbol(ctx.nodes[second_child(ctx.specializations[the_spec(user)].parameters)].symbol))];
+                let marked = the_symbol(ctx.nodes[arg].symbol);
+                if p.kind == T_REFERENCE && p.flags & 1 == 0 && ctx.symbols[marked].length_root.past > 0 {
+                    ctx.symbols[marked].length_root = MaybeSymbol {};
+                    if marked < now.loop_mark { now.held_revision++; }
+                }
+            }
             e = ctx.edges[e - 1].next.past;
         }
         if name == "str" { ctx.nodes[n].builtin = 21; return Value { ty: text_type() }; }
@@ -1509,26 +1538,138 @@ fn check_embed(n: NodeId, scope: ScopeId) -> Value {
     ctx.nodes[n].builtin = 28;
     return Value { ty: slice_type(byte_type(), true), readonly: true, bits: index as u64 };
 }
-// Whether rendering a type reaches a struct that a `format(out, value)` of
-// the program names as its second parameter's type (by name: refusing a
-// namesake too is safe).
-recursive fn renders_custom_format(ty: TypeId, visit: i64) -> bool {
-    if ctx.types[ty].view_visit == visit { return false; }
+// Rendering a type (spec 3.7): each type it reaches, where the user has a
+// `format(out, v)` for it, is rendered by that function, which is checked
+// here; the others render structurally, their parts in turn.
+// A user's format runs in the middle of the rendering: what it shrinks is
+// checked as a call's shrinks are, against what the call holds (spec 3.7,
+// 5.1); one taking its value by reference is checked as writable as the
+// storage it is given, a read-only one where that is (spec 9.5).
+recursive fn prepare_rendering(ty: TypeId, visit: i64, token: TokenId, readonly: bool, call: NodeId, scope: ScopeId) {
+    let user = formatter_for(ty, token);
+    if user.past > 0 {
+        var id = the_spec(user);
+        if readonly { id = read_only_formatter(id, ty, token); }
+        ctx.checked_calls.push(CheckedCall { node: call, scope: scope, callee: id, caller: now.checking_function, statement: now.statement });
+        check_shrinks(id, call, scope);
+        // What it shrinks may not be what a rendered argument lies in or
+        // refers into, nor the builder it renders into (spec 3.7).
+        var e = ctx.specializations[id].shrinks.past;
+        while e > 0 {
+            let shrunk = some_symbol(ctx.shrinks[e - 1].root);
+            var a = ctx.nodes[call].first.past;
+            while a > 0 {
+                let v = value_of(ctx.edges[a - 1].value);
+                if v.root == shrunk || v.held == shrunk || v.place == shrunk { error_at(token, "a format overload shrinks what the rendering is walking"); }
+                a = ctx.edges[a - 1].next.past;
+            }
+            e = ctx.shrinks[e - 1].next.past;
+        }
+        if ctx.specializations[id].shrinks_out && ctx.nodes[call].builtin == 22 {
+            let builder = decay(value_of(the_node(first_child(call))));
+            if builder.root.past > 0 { check_shrink(the_symbol(builder.root), byte_type(), scope, token, false, true); }
+        }
+        return;
+    }
+    if ctx.types[ty].view_visit == visit { return; }
     ctx.types[ty].view_visit = visit;
     let t = ctx.types[ty];
-    if t.kind == T_REFERENCE || t.kind == T_ARRAY || t.kind == T_SLICE { return renders_custom_format(the_type(t.element), visit); }
-    if t.kind != T_STRUCT { return false; }
-    let name = ctx.nodes[the_node(t.decl)].token;
-    for n in ctx.declarations {
-        let d = ctx.nodes[n];
-        if d.tag != N_FUNCTION || ctx.tokens[d.token].text != "format" || child_count(the_node(d.a)) != 2 { continue; }
-        var typed = ctx.nodes[second_child(the_node(d.a))].a.past;
-        while typed > 0 && ctx.nodes[typed - 1].tag != N_TYPE && ctx.nodes[typed - 1].a.past > 0 { typed = ctx.nodes[typed - 1].a.past; }
-        if typed > 0 && ctx.nodes[typed - 1].tag == N_TYPE && same_name(ctx.nodes[typed - 1].token, name) { return true; }
-    }
+    if t.kind == T_REFERENCE || t.kind == T_SLICE { prepare_rendering(the_type(t.element), visit, token, t.flags & 1 != 0, call, scope); return; }
+    if t.kind == T_ARRAY { prepare_rendering(the_type(t.element), visit, token, readonly, call, scope); return; }
+    if t.kind != T_STRUCT { return; }
     var f = t.first.past;
-    while f > 0 { if renders_custom_format(ctx.fielddefs[f - 1].ty, visit) { return true; } f = ctx.fielddefs[f - 1].next.past; }
-    return false;
+    while f > 0 { prepare_rendering(ctx.fielddefs[f - 1].ty, visit, token, readonly || ctx.fielddefs[f - 1].flags & (2 | FIELD_CONST_TYPE) != 0, call, scope); f = ctx.fielddefs[f - 1].next.past; }
+}
+// The user's format of a type taking its value by a writable reference,
+// given a read-only value: specialized for that, as a call with a read-only
+// argument would be.
+recursive fn read_only_formatter(id: SpecId, ty: TypeId, token: TokenId) -> SpecId {
+    let symbol = ctx.specializations[id].symbol;
+    let parameter = the_symbol(ctx.nodes[second_child(ctx.specializations[id].parameters)].symbol);
+    let pt = ctx.types[symbol_type(parameter)];
+    if pt.kind != T_REFERENCE || pt.flags & 1 != 0 { return id; }
+    // A call of two arguments, an out and the value, both checked already.
+    let scope = scope_new(some_scope(global_scope()), MaybeSpec {});
+    ctx.symbols.push(Symbol { token: token, ns: MaybeToken {}, kind: 4, decl: MaybeNode {}, scope: scope, ty: some_type(text_type()), state: 2 });
+    let out_place = MaybeSymbol { ctx.symbols.len as SymbolEnd };
+    ctx.symbols.push(Symbol { token: token, ns: MaybeToken {}, kind: 4, decl: MaybeNode {}, scope: scope, ty: some_type(ty), state: 2 });
+    let value_place = MaybeSymbol { ctx.symbols.len as SymbolEnd };
+    let call = node(N_CALL, token);
+    ctx.nodes[call].a = some_node(node(N_NAME, ctx.symbols[symbol].token));
+    let out = node(N_NAME, token);
+    ctx.nodes[out].ty = some_type(text_type()); ctx.nodes[out].place = out_place; ctx.nodes[out].root = out_place; ctx.nodes[out].checked = true;
+    let value = node(N_NAME, token);
+    ctx.nodes[value].ty = some_type(ty); ctx.nodes[value].place = value_place; ctx.nodes[value].root = value_place; ctx.nodes[value].readonly = true; ctx.nodes[value].checked = true;
+    child(call, out); child(call, value);
+    return check_function(symbol, some_node(call), scope);
+}
+// The spelling of a type a format overload's parameter may name, as its
+// syntax is written; empty where none is.
+fn rendered_name(ty: TypeId) -> const u8[:] {
+    let t = ctx.types[ty];
+    if t.kind == T_STRUCT { return ctx.tokens[ctx.nodes[the_node(t.decl)].token].text; }
+    if t.kind == T_BOOL { return "bool"; }
+    if t.kind == T_FLOAT { return if t.bytes == 4 { "f32" } else { "f64" }; }
+    if t.kind == T_INTEGER && !is_index(ty) {
+        let u = t.flags & INT_UNSIGNED != 0;
+        if t.bytes == 1 { return if u { "u8" } else { "i8" }; }
+        if t.bytes == 2 { return if u { "u16" } else { "i16" }; }
+        if t.bytes == 4 { return if u { "u32" } else { "i32" }; }
+        return if u { "u64" } else { "i64" };
+    }
+    return "";
+}
+// The user's `format(out: u8[>..]&, v: T)` for a type, T by value or by
+// reference, in the namespace the type is declared in, then global (spec
+// 3.7): its specialization, checked. A generic one whose value parameter
+// is a pattern of the type's generic struct is not supported yet; one of a
+// bare type variable changes no rendering.
+recursive fn formatter_for(ty: TypeId, token: TokenId) -> MaybeSpec {
+    let state = ctx.types[ty].format_state;
+    if state == 2 { return ctx.types[ty].formatter; }
+    if state != 0 { return MaybeSpec {}; }
+    ctx.types[ty].format_state = 1;
+    let t = ctx.types[ty];
+    let name = rendered_name(ty);
+    var ns = MaybeToken {};
+    if t.kind == T_STRUCT { ns = ctx.nodes[the_node(t.decl)].ns; }
+    let limit = ctx.symbols.len;
+    var found = MaybeSymbol {};
+    for pass in 2 {
+        if pass == 0 && ns.past == 0 { continue; }
+        for i in limit {
+            let s = ctx.symbols[i];
+            if s.kind != 3 || s.scope != 0 || ctx.tokens[s.token].text != "format" || s.decl.past == 0 { continue; }
+            if pass == 0 && !same_namespace(s.ns, ns) { continue; }
+            if pass == 1 && s.ns.past > 0 { continue; }
+            let d = ctx.nodes[the_node(s.decl)];
+            if d.tag != N_FUNCTION || child_count(the_node(d.a)) != 2 || d.flags & 2 != 0 { continue; }
+            // The value parameter's type, through a reference.
+            var core = ctx.nodes[second_child(the_node(d.a))].a;
+            if core.past == 0 { continue; }
+            if ctx.nodes[the_node(core)].tag == N_TYPE_REF { core = ctx.nodes[the_node(core)].a; }
+            let c = ctx.nodes[the_node(core)];
+            let plausible = (c.tag == N_TYPE && name.len > 0 && ctx.tokens[c.token].text == name) || (c.tag == N_TYPE_SLICE && t.kind == T_SLICE) || (c.tag == N_TYPE_ARRAY && t.kind == T_ARRAY);
+            if !plausible { continue; }
+            if d.first.past > 0 {
+                if c.tag == N_TYPE && c.first.past > 0 && t.kind == T_STRUCT && t.template.past > 0 { error_at(token, "not supported by goose-goose yet: a generic format overload of a generic struct"); }
+                continue;
+            }
+            let out_param = ctx.nodes[the_node(first_child(the_node(d.a)))].a;
+            if out_param.past == 0 { continue; }
+            let first = resolve_type(the_node(out_param), s.scope);
+            let second = resolve_type(the_node(ctx.nodes[second_child(the_node(d.a))].a), s.scope);
+            let out = ctx.types[first];
+            if out.kind != T_REFERENCE || the_type(out.element) != text_type() { continue; }
+            if second == ty || (ctx.types[second].kind == T_REFERENCE && the_type(ctx.types[second].element) == ty) { found = some_symbol(i as SymbolId); break; }
+        }
+        if found.past > 0 { break; }
+    }
+    if found.past == 0 { return MaybeSpec {}; }
+    if ctx.nodes[the_node(ctx.symbols[the_symbol(found)].decl)].flags & 4 != 0 { error_at(token, "thread_fn format is spawned with thread_spawn, not called"); }
+    let id = check_function(the_symbol(found), MaybeNode {}, global_scope());
+    ctx.types[ty].format_state = 2; ctx.types[ty].formatter = some_spec(id);
+    return some_spec(id);
 }
 recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: ScopeId) -> SpecId {
     let decl = the_node(ctx.symbols[symbol].decl);
@@ -1696,9 +1837,6 @@ recursive fn recheck_nested(id: SpecId) {
 fn check_program() {
     for n in ctx.declarations {
         let d = ctx.nodes[n];
-        // A format of the program's own, which goose checks whole and
-        // print dispatches to; a library's is refused where it is used.
-        if d.tag == N_FUNCTION && ctx.tokens[d.token].text == "format" && ctx.packages[ctx.sources[ctx.tokens[d.token].file].package].kind == PACKAGE_PROGRAM { error_at(d.token, "not supported by goose-goose yet: custom formatting dispatch"); }
         if d.tag == N_EXTERN_BLOCK { error_at(d.token, "not supported by goose-goose yet: extern blocks"); }
         if d.tag == N_NS_ALIAS { error_at(d.token, "not supported by goose-goose yet: namespace aliases"); }
         if d.tag == N_BIND && d.b.past == 0 { error_at(d.token, "not supported by goose-goose yet: a global without an initializer"); }

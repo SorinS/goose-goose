@@ -233,11 +233,25 @@ fn converted(v: CValue, target: TypeId) -> CValue {
 }
 fn c_render(out: CValue, v: CValue) {
     let a = c_decay(v); let t = ctx.types[a.ty]; let dst = c_reference(out);
+    let base = save_text(str("frame.base + ", now.c_slots));
+    // A type the user formats is rendered by the user's function, given the
+    // storage the value lies in, or a temporary (spec 3.7); a resizable
+    // array's whole reference.
+    let user = ctx.types[a.ty].formatter.past;
+    if user > 0 && stacked(a.ty) {
+        let parameter = the_symbol(ctx.nodes[second_child(ctx.specializations[user - 1].parameters)].symbol);
+        let by_reference = ctx.types[symbol_type(parameter)].kind == T_REFERENCE;
+        emit(str("  gg_function_", user - 1, "(", dst, ", ", if by_reference { c_reference(a) } else { a.code }, ", ", base, ");\n")); return;
+    }
+    if user > 0 || !(t.kind == T_INTEGER || t.kind == T_FLOAT || t.kind == T_BOOL || element_type(a.ty) == some_type(byte_type())) {
+        let place = if a.address.len > 0 { a.address } else { snapshot(a).address };
+        emit(str("  gg_render_", a.ty, "(", dst, ", ", place, ", ", base, ");\n")); return;
+    }
     if t.kind == T_INTEGER { emit(str("  ", if t.flags & INT_UNSIGNED != 0 { "gg_unsigned" } else { "gg_integer" }, "(", dst, ", ", a.code, ");\n")); }
     else if t.kind == T_FLOAT { emit(str("  gg_float", if t.bytes == 4 { "32" } else { "" }, "(", dst, ", ", a.code, ");\n")); }
     else if t.kind == T_BOOL { emit(str("  gg_bool(", dst, ", ", a.code, ");\n")); }
     else if element_type(a.ty) == some_type(byte_type()) { emit(str("  gg_text(", dst, ", ", c_view(a), ");\n")); }
-    else { emit(str("  gg_render_", a.ty, "(", dst, ",", a.code, ");\n")); }
+    else { emit(str("  gg_render_", a.ty, "(", dst, ", ", snapshot(a).address, ", ", base, ");\n")); }
 }
 recursive fn c_expression(n: NodeId) -> CValue {
     let x = ctx.nodes[n];
@@ -799,7 +813,7 @@ fn generate_c() {
     }
     let type_start = ctx.c_output.len;
     for t, i in ctx.types { emit_type(i as TypeId); }
-    c_format_helpers(); c_frames(); ctx.c_final.append(ctx.c_output[type_start..]);
+    c_format_prototypes(); c_frames(); c_format_helpers(); ctx.c_final.append(ctx.c_output[type_start..]);
     for spec, i in ctx.specializations { emit_function(i as SpecId); }
     for k in 0..ctx.islands.len { if ctx.islands[k].used { emit_island(k); } }
     now.c_function = MaybeSpec {}; now.c_slots = 0;

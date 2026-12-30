@@ -36,6 +36,10 @@ struct Type {
     view_visit: i64 = 0,
     slots: i64 = 0,
     c_state: i64 = 0,
+    // The user's `format(out, v)` that renders a value of the type (spec
+    // 3.7), once looked for: 1 none, 2 formatter.
+    format_state: i64 = 0,
+    formatter: MaybeSpec = MaybeSpec {},
 }
 // Size classes are 0 for fixed, 1 for variable, 2 for resizable, and this
 // for a root struct. Its resizable fields each have a data stack: `slots` of
@@ -458,7 +462,8 @@ recursive fn struct_type(decl: NodeId, scope: ScopeId) -> TypeId {
         // bytes its layout does not count.
         if ctx.types[ft].kind == T_ARRAY && ctx.types[ft].count == 0 && (ctx.types[ft].flags == 0 || ctx.types[ft].flags == 2) { error_at(field.token, str("field ", ctx.tokens[field.token].text, " cannot be a zero-length array")); }
         if size_class > 0 && !(root && size_class == 2) { error_at(field.token, "not supported by goose-goose yet: nonfixed struct fields"); }
-        ctx.fielddefs.push(Field { token: field.token, ty: ft, initializer: field.b, flags: field.flags, slot: slots });
+        // A field of a const type is read-only, as a const field is.
+        ctx.fielddefs.push(Field { token: field.token, ty: ft, initializer: field.b, flags: field.flags | (if syntax_readonly(field.a, scope) && ctx.types[ft].kind != T_SLICE && ctx.types[ft].kind != T_REFERENCE { FIELD_CONST_TYPE } else { 0 }), slot: slots });
         if size_class == 2 { slots++; }
         let added = ctx.fielddefs.len as FieldEnd;
         if last > 0 { ctx.fielddefs[last - 1].next.past = added; } else { ctx.types[id].first.past = added; }

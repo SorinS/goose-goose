@@ -134,6 +134,8 @@ const CALL_RESULTS = 4096;
 // Flags of a field besides 1 (let) and 2 (const): its declared default is
 // being checked in a construction.
 const FIELD_EXPANDING = 4;
+// A field whose type is const (`b: const Tag`): its contents are read-only.
+const FIELD_CONST_TYPE = 8;
 const FOR_PARALLEL = 2;
 const FOR_TYPED = 4;
 const GENERIC_LITERAL = 1;
