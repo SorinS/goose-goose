@@ -22,7 +22,7 @@ root struct Compiler {
     held_edges: HeldEdge[>..] = [],
     carried: Carried[>..] = [],
     embeds: Embed[>..] = [],
-    live_views: LiveView[>..<] = [],
+    live_views: LiveView[>..] = [],
     global_order: NodeId[>..] = [],
     c_output: u8[>..] = [],
     c_declarations: u8[>..] = [],
@@ -96,6 +96,7 @@ type SymbolId = u32 in ctx.symbols;
 type SpecId = u32 in ctx.specializations;
 type ValueId = u32 in ctx.ir_values;
 type PackageId = u32 in ctx.packages;
+type EmbedId = u32 in ctx.embeds;
 
 // An id that may be absent. No value of an index type can say so, as each
 // is an element's, and an element cannot hold an id of its own table before
@@ -178,6 +179,9 @@ struct Progress {
     held_revision: i64 = 0,
     // A count of all changes to what a variable holds or views.
     view_revision: i64 = 0,
+    // The for loops being checked, the first of ctx.live_views: a stack that
+    // never shrinks, so that no table of ctx does while the checker runs.
+    live_count: i64 = 0,
     c_temporary: i64 = 0,
     c_function: MaybeSpec = MaybeSpec {},
     c_result: i64 = 0,

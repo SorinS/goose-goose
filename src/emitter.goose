@@ -454,7 +454,7 @@ recursive fn c_call(n: NodeId, destination: CValue) -> CValue {
         return CValue { code: save_text(str("gg_view(", view, ".data, ", view, ".len * (int64_t)sizeof(", c_type(the_type(element_type(decay(value_of(the_node(first_child(n)))).ty))), "))")), ty: ty };
     }
     // embed_file: the file's bytes, static data of their own (generate_c).
-    if builtin == 28 { return CValue { code: save_text(str("gg_view((void *)gg_embed_", x.bits, ", ", ctx.embeds[x.bits].data.len, ")")), ty: ty }; }
+    if builtin == 28 { let k = x.bits as EmbedId; return CValue { code: save_text(str("gg_view((void *)gg_embed_", k, ", ", ctx.embeds[k].data.len, ")")), ty: ty }; }
     if builtin == 27 {
         let name = temporary(ty); emit(str("  memset(&", name, ", 0, sizeof(", name, "));\n"));
         return CValue { code: name, ty: ty, address: save_text(str("&", name)) };

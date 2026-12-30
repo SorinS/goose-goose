@@ -253,8 +253,8 @@ fn check_shrink(root: SymbolId, element: TypeId, scope: ScopeId, token: TokenId,
     }
     // The for loops around the shrink walk the views they iterate in place
     // (an array itself the loop reads the length of again).
-    for w in ctx.live_views {
-        if balanced && at_call { break; }
+    for w, k in ctx.live_views {
+        if (balanced && at_call) || k >= now.live_count { break; }
         if !scope_contains(w.scope, scope) { continue; }
         let t = ctx.types[decay(value_of(w.over)).ty];
         if t.kind == T_SLICE && view_into(t.element, shape) && may_view(w.over, shrunk) { error_at(token, "shrink while a for loop walks a view of the array"); }
@@ -1196,10 +1196,13 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
             if ctx.types[binding_type].kind != T_REFERENCE { ctx.symbols[s].readonly = true; }
             ctx.symbols[s].held = held_of(value_of(over));
         }
-        // Borrow once: the watermark and restore share a stable reference path.
-        let views = ctx.live_views;
-        let view_mark = views.len;
-        if ctx.nodes[over].tag != N_RANGE && element_type(decay(value_of(over)).ty).past > 0 { views.push(LiveView { over: over, scope: inner }); }
+        let view_mark = now.live_count;
+        if ctx.nodes[over].tag != N_RANGE && element_type(decay(value_of(over)).ty).past > 0 {
+            let walked = LiveView { over: over, scope: inner };
+            let k = now.live_count;
+            if k >= 0 && k < ctx.live_views.len { ctx.live_views[k] = walked; } else { ctx.live_views.push(walked); }
+            now.live_count++;
+        }
         let counter = x.first.past;
         if counter > 0 {
             let index = ctx.edges[counter - 1].value; let i = register_symbol(ctx.nodes[index].token, MaybeToken {}, 2, some_node(n), inner, 0);
@@ -1207,7 +1210,7 @@ recursive fn check_loop(n: NodeId, scope: ScopeId) -> Value {
         }
         check_expression(the_node(x.c), inner, some_type(void_type()));
         if now.held_revision != revision { check_expression(the_node(x.c), inner, some_type(void_type())); }
-        views.resize(view_mark);
+        now.live_count = view_mark;
     }
     now.loop_mark = outer_mark;
     now.loop_depth--;
@@ -1454,7 +1457,8 @@ recursive fn check_call(n: NodeId, scope: ScopeId) -> Value {
     // (a slice), as an overload beside it would.
     var user_copy = false;
     if !member && name == "copy" && child_count(n) == 1 && lookup(callee, scope, 3).past > 0 {
-        user_copy = ctx.types[decay(check_expression(the_node(first_child(n)), scope, MaybeType {})).ty].kind == T_SLICE;
+        let given = decay(check_expression(the_node(first_child(n)), scope, MaybeType {})).ty;
+        user_copy = ctx.types[given].kind == T_SLICE;
         if user_copy { ctx.nodes[n].flags |= 512; }
     }
     // A block given after a call's arguments is a function value.
@@ -1545,9 +1549,11 @@ fn check_embed(n: NodeId, scope: ScopeId) -> Value {
     for e, i in ctx.embeds { if e.path == path { index = i; } }
     if index == ctx.embeds.len {
         let name = own_text(path);
-        let begin = ctx.text_storage.len;
-        if !read_file(name, ctx.text_storage) { error_at(token, str("embed_file: cannot open ", text)); }
-        ctx.embeds.push(Embed { path: name, data: ctx.text_storage[begin..] });
+        // Read apart: an extern given a growable array may shrink it, and no
+        // table of ctx shrinks while the checker runs.
+        var bytes: u8[>..] = [];
+        if !read_file(name, bytes) { error_at(token, str("embed_file: cannot open ", text)); }
+        ctx.embeds.push(Embed { path: name, data: own_text(bytes) });
     }
     ctx.nodes[n].builtin = 28;
     return Value { ty: slice_type(byte_type(), true), readonly: true, bits: index as u64 };
