@@ -71,6 +71,10 @@ struct Symbol {
     inexact: bool = false,
     capture_limit: i64 = -1,
     slot: i64 = -1,
+    // A named constant used as a literal, at another type; and where one is
+    // bound to a writable reference (spec 3.1).
+    adapted: bool = false,
+    written: MaybeToken = MaybeToken {},
 }
 
 // The first scope and the first type, which register_declarations makes.

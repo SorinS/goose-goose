@@ -112,6 +112,8 @@ fn c_adapt(v: CValue, target: TypeId) -> const u8[:] {
     if ctx.types[target].kind == T_REFERENCE { return c_reference(v); }
     let a = c_decay(v);
     if ctx.types[target].kind == T_SLICE { return c_view(a); }
+    // A float to an integer: truncated, then wrapped (spec 6.3).
+    if ctx.types[target].kind == T_INTEGER && ctx.types[a.ty].kind == T_FLOAT { return save_text(str("((", c_type(target), ")gg_float_wrap(", a.code, "))")); }
     if numeric(target) { return save_text(str("((", c_type(target), ")(", a.code, "))")); }
     if limited(target) && a.ty != target { let made = c_stored(temporary(target), target); c_limited_copy(a, made); return made.code; }
     return a.code;

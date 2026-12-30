@@ -331,6 +331,8 @@ fn fits_plain(v: Value, target: TypeId) -> bool {
         return (a.flags & INT_UNSIGNED == b.flags & INT_UNSIGNED && a.bytes <= b.bytes) || (a.flags & INT_UNSIGNED != 0 && b.flags & INT_UNSIGNED == 0 && a.bytes < b.bytes);
     }
     if a.kind == T_FLOAT && b.kind == T_FLOAT { return a.bytes <= b.bytes || v.known; }
+    // Every integer type becomes either float type implicitly (spec 6.3).
+    if a.kind == T_INTEGER && b.kind == T_FLOAT { return true; }
     if (a.kind == T_ARRAY || a.kind == T_SLICE) && (b.kind == T_ARRAY || b.kind == T_SLICE) && a.element == b.element {
         if b.kind == T_SLICE { return !v.readonly || b.flags & 1 != 0; }
         if b.flags == 0 { return a.kind == T_ARRAY && a.flags == 0 && a.count == b.count; }
@@ -349,6 +351,16 @@ fn parameter_type(v: Value, expected: TypeId) -> TypeId {
     if t.kind == T_REFERENCE { return reference_type(the_type(t.element), true); }
     return expected;
 }
+// The named constant, or untyped float `let`, an expression reads (through
+// parentheses, `-` and `~`), whose uses adapt as literals (spec 3.1, 6.3).
+recursive fn named_constant(n: NodeId) -> MaybeSymbol {
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && x.a.past > 0 && (ctx.tokens[x.token].text == "(" || ctx.tokens[x.token].text == "-" || ctx.tokens[x.token].text == "~") { return named_constant(the_node(x.a)); }
+    if x.tag != N_NAME || x.symbol.past == 0 { return MaybeSymbol {}; }
+    let s = ctx.symbols[the_symbol(x.symbol)];
+    if !s.known || s.flags & 1 != 0 || s.decl.past == 0 || ctx.nodes[the_node(s.decl)].tag != N_BIND || ctx.nodes[the_node(s.decl)].a.past > 0 { return MaybeSymbol {}; }
+    return x.symbol;
+}
 // A slot says what it holds (spec 9.5): a read-only view, which a read-only
 // instantiation may give a writable view's type, is stored only in a slot
 // of a const type, or one that is read-only itself.
@@ -357,6 +369,7 @@ fn check_slot(v: Value, slot: TypeId, slot_readonly: bool, token: TokenId) {
     if v.readonly && !slot_readonly && (t.kind == T_SLICE || t.kind == T_REFERENCE) && t.flags & 1 == 0 { error_at(token, "storing a read-only view in a slot of a writable type"); }
 }
 fn require_fit(n: NodeId, v: Value, target: TypeId) {
+    if v.known && v.ty != target { let c = named_constant(n); if c.past > 0 { ctx.symbols[the_symbol(c)].adapted = true; } }
     if !fits(v, target) { error_at(ctx.nodes[n].token, str("incompatible types (type ", v.ty, " kind ", ctx.types[v.ty].kind, " width ", ctx.types[v.ty].bytes, " -> ", target, " kind ", ctx.types[target].kind, " width ", ctx.types[target].bytes, ")")); }
     literal_within(n, v, target);
     ctx.nodes[n].target = some_type(target);
@@ -382,6 +395,9 @@ recursive fn literal_within(n: NodeId, v: Value, target: TypeId) {
 fn merge_numeric(a: Value, b: Value, token: TokenId) -> TypeId {
     if !numeric(a.ty) || !numeric(b.ty) { error_at(token, "numeric operands required"); }
     if a.ty == b.ty { return a.ty; }
+    // An integer becomes a float implicitly (spec 6.3).
+    let af = ctx.types[a.ty].kind == T_FLOAT; let bf = ctx.types[b.ty].kind == T_FLOAT;
+    if af != bf { return if af { a.ty } else { b.ty }; }
     if a.known && !b.known { if !fits(a, b.ty) { error_at(token, "constant operand does not fit the other operand's type"); } return b.ty; }
     if b.known && !a.known { if !fits(b, a.ty) { error_at(token, "constant operand does not fit the other operand's type"); } return a.ty; }
     if fits(a, b.ty) { return b.ty; }
@@ -441,11 +457,20 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
         v.growshrink = ctx.symbols[s].growshrink;
         v.inexact = ctx.symbols[s].inexact;
         v.known = false; v.bits = ctx.symbols[s].bits;
+        // A named constant, a `let` or `const` global of no written type and
+        // an integer constant's value, adapts as its value would; so does an
+        // untyped float `let`, local or global (spec 3.1, 6.3).
+        let decl = ctx.symbols[s].decl;
+        if ctx.symbols[s].known && ctx.symbols[s].flags & 1 == 0 && decl.past > 0 && ctx.nodes[the_node(decl)].tag == N_BIND && ctx.nodes[the_node(decl)].a.past == 0 {
+            if (ctx.symbols[s].scope == 0 && ctx.types[v.ty].kind == T_INTEGER) || ctx.types[v.ty].kind == T_FLOAT { v.known = true; }
+        }
     } else if tag == N_UNARY {
         let op = ctx.tokens[x.token].text;
         let operand = check_expression(the_node(x.a), scope, if op == "(" { expected } else { MaybeType {} });
         if op == "&" {
             if operand.place.past == 0 { error_at(x.token, "cannot take a reference to a temporary"); }
+            let c = named_constant(the_node(x.a));
+            if c.past > 0 && !operand.readonly { ctx.symbols[the_symbol(c)].written = some_token(x.token); }
             v = operand; v.ty = reference_type(decay(operand).ty, operand.readonly);
         } else {
             v = decay(operand);
@@ -474,15 +499,23 @@ recursive fn check_expression(n: NodeId, scope: ScopeId, expected: MaybeType) ->
             var common = a.ty;
             if op != "<<" && op != ">>" { common = merge_numeric(a, b, x.token); }
             else if ctx.types[a.ty].kind != T_INTEGER || ctx.types[b.ty].kind != T_INTEGER { error_at(x.token, "integer shift operands required"); }
+            // A float whose float-ness is a literal's beside an integer adapts
+            // to the float type it is wanted at (spec 6.3).
+            let literal_float = (a.known && ctx.types[a.ty].kind == T_FLOAT && ctx.types[b.ty].kind == T_INTEGER) || (b.known && ctx.types[b.ty].kind == T_FLOAT && ctx.types[a.ty].kind == T_INTEGER);
+            if literal_float && expected.past > 0 && ctx.types[the_type(expected)].kind == T_FLOAT && op != "<" && op != "<=" && op != ">" && op != ">=" { common = the_type(expected); }
             require_fit(the_node(x.a), a, common);
             if op != "<<" && op != ">>" { require_fit(the_node(x.b), b, common); }
             v.ty = common;
-            if op == "<" || op == "<=" || op == ">" || op == ">=" { v.ty = boolean_type(); }
+            // Literals' arithmetic is literal-like (spec 6.3): it adapts.
+            if ctx.types[common].kind == T_FLOAT && a.known && b.known { v.known = true; }
+            // So is a constant integer expression's, folded where its value
+            // is exact (spec 3.1).
+            if a.known && b.known && ctx.types[a.ty].kind == T_INTEGER && ctx.types[b.ty].kind == T_INTEGER && !a.complemented && !b.complemented { v = folded(op, a, b, v); }
+            if op == "<" || op == "<=" || op == ">" || op == ">=" { v.ty = boolean_type(); v.known = false; }
         }
     } else if tag == N_CAST {
         let a = decay(check_expression(the_node(x.a), scope, MaybeType {})); v.ty = resolve_type(the_node(x.b), scope);
         if !numeric(a.ty) || !numeric(v.ty) { error_at(x.token, "casts require numeric types"); }
-        if ctx.types[a.ty].kind == T_FLOAT && ctx.types[v.ty].kind == T_INTEGER { error_at(x.token, "not supported by goose-goose yet: defined wrapping float-to-integer conversion"); }
         if is_index(v.ty) {
             if ctx.types[a.ty].kind != T_INTEGER || x.flags & 1 != 0 { error_at(x.token, "an index type takes an integer, checked"); }
             if ctx.symbols[the_symbol(ctx.types[v.ty].owner)].state != 2 { error_at(x.token, "index conversion reads an uninitialized global"); }
@@ -648,6 +681,31 @@ recursive fn results_call(n: NodeId) -> MaybeNode {
     return some_node(n);
 }
 
+// A constant integer operation's value, as goose folds it (spec 3.1): the
+// operation at i64, or at u64 where an operand is one, wrapping, a shift's
+// count masked; a division by zero, or of i64's minimum by -1, is left to
+// run time.
+fn folded(op: const u8[:], a: Value, b: Value, computed: Value) -> Value {
+    var v = computed;
+    let unsigned = ctx.types[a.ty].flags & INT_UNSIGNED != 0 || ctx.types[b.ty].flags & INT_UNSIGNED != 0;
+    let x = a.bits; let y = b.bits;
+    let sx = x as! i64; let sy = y as! i64;
+    var r: u64 = 0;
+    if op == "+" { r = x + y; } else if op == "-" { r = x - y; } else if op == "*" { r = x * y; }
+    else if op == "&" { r = x & y; } else if op == "|" { r = x | y; } else if op == "^" { r = x ^ y; }
+    else if op == "<<" { r = x << (y & 63); }
+    else if op == ">>" { r = if unsigned { x >> (y & 63) } else { (sx >> (y & 63)) as! u64 }; }
+    else if op == "/" || op == "%" {
+        if y == 0 { return v; }
+        if unsigned { r = if op == "/" { x / y } else { x % y }; }
+        else if sy == -1 { if op == "/" { if sx == -9223372036854775807 - 1 { return v; } r = (0 - sx) as! u64; } else { r = 0; } }
+        else if op == "/" { r = (sx / sy) as! u64; }
+        else { var m = sx % sy; if m < 0 { m += if sy < 0 { 0 - sy } else { sy }; } r = m as! u64; }
+    }
+    else { return v; }
+    v.known = true; v.bits = r; v.ty = if unsigned { integer_type(8, true) } else { default_integer() };
+    return v;
+}
 // An if (in parentheses or not) whose value an operand is.
 recursive fn constant_choice(n: NodeId) -> bool {
     let x = ctx.nodes[n];
@@ -992,9 +1050,13 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     if x.b.past > 0 {
         let source = the_node(x.b);
         if tag != N_NAME { ctx.nodes[source].standalone = false; }
-        let rhs = check_expression(source, scope, some_type(dest.ty));
+        let op = ctx.tokens[x.token].text;
+        let shift = op == "<<=" || op == ">>=";
+        let rhs = check_expression(source, scope, if shift { MaybeType {} } else { some_type(dest.ty) });
         if !direct { check_stored_view(received(rhs, dest.ty), x.token); }
-        require_fit(source, rhs, dest.ty);
+        // A shift's count is any integer, whatever the shifted type.
+        if shift { if ctx.types[decay(rhs).ty].kind != T_INTEGER || ctx.types[dest.ty].kind != T_INTEGER { error_at(x.token, "integer shift operands required"); } }
+        else { require_fit(source, rhs, dest.ty); }
         check_slot(rhs, dest.ty, dest.readonly, x.token);
         // A view stored in a field or an element is held by what that field
         // or element is part of: the root of the value it is reached from,
@@ -1477,6 +1539,7 @@ recursive fn check_function(symbol: SymbolId, call: MaybeNode, caller_scope: Sco
             let arg = ctx.edges[actual - 1].value;
             let v = if call_flags & 512 != 0 || (actual == arguments.past && call_flags & 256 != 0) { value_of(arg) } else { check_expression(arg, caller_scope, some_type(expected)) };
             require_fit(arg, v, if ctx.nodes[decl].flags & 2 != 0 { expected } else { parameter_type(v, expected) });
+            if ctx.types[expected].kind == T_REFERENCE && ctx.types[expected].flags & 1 == 0 && !v.readonly { let c = named_constant(arg); if c.past > 0 { ctx.symbols[the_symbol(c)].written = some_token(ctx.nodes[arg].token); } }
             // A C function's parameter has exactly its declared constness.
             if ctx.nodes[decl].flags & 2 != 0 { check_slot(v, expected, false, ctx.nodes[arg].token); }
             if ctx.types[expected].size_class > 0 && v.place.past > 0 { error_at(ctx.nodes[arg].token, "nonfixed value parameter needs a fresh value or explicit copy"); }
@@ -1648,6 +1711,11 @@ fn check_program() {
         }
     }
     settle_held();
+    // A named constant used as a literal keeps its value: no writable
+    // reference may be bound to it (spec 3.1, 6.3).
+    for s in ctx.symbols {
+        if s.adapted && s.written.past > 0 { error_at(the_token(s.written), str(ctx.tokens[s.token].text, " is bound to a writable reference here, through which it may change, while a use as a literal relies on it keeping its initializer's value")); }
+    }
     // Replay after bodies have closed, including recursive back edges whose
     // eventual shrink effects were not known on the first traversal.
     var changed = true;

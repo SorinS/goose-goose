@@ -95,6 +95,9 @@ fn runtime_source() -> const u8[:] {
         r=a%b; if(r<0) return (int64_t)((uint64_t)r + (b<0 ? (uint64_t)0-(uint64_t)b : (uint64_t)b)); return r;
     }
     static uint64_t gg_udiv(uint64_t a,uint64_t b) { if(!b)gg_fail("division by zero");return a/b; }
+    /* A float to an integer as goose defines it: toward zero, then modulo
+       2^64; NaN and the infinities are 0. */
+    static uint64_t gg_float_wrap(double x) { double m; if(x!=x||isinf(x))return 0; m=fmod(trunc(x),18446744073709551616.0); if(m<0)return (uint64_t)0-(uint64_t)(-m); return (uint64_t)m; }
     static uint64_t gg_umod(uint64_t a,uint64_t b) { if(!b)gg_fail("division by zero");return a%b; }
     static int gg_equal(gg_slice a, gg_slice b, size_t element) { return a.len==b.len && (!a.len || !memcmp(a.data,b.data,(size_t)a.len*element)); }
     static void gg_text(gg_reference out, gg_slice v) { gg_append(out,v.data,v.len,1); }
