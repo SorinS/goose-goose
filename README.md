@@ -1393,8 +1393,8 @@ file of goose-crypto that goose accepts.
 
 goose-goose accepts what goose accepts, or refuses it as its own limit: a
 form it parses and does not compile yet is "not supported by goose-goose
-yet: X" (defer, const for, match, enums, optional references, function
-values, ...), never a language error goose would not give; goose's
+yet: X" (defer, match, enums, optional references, long-distance
+returns, ...), never a language error goose would not give; goose's
 rejection tests in make goosetests are the check. Default parameter values,
 a literal's `..`, function qualifiers (deprecated, inline, simd, pure, with
 goose's rules for them), digit separators and a byte-order mark compile;
@@ -1497,12 +1497,68 @@ writable as what it is given, its shrinks at the call. A scope's symbols
 are chained, so that a lookup walks its own scope's (checking ed25519's
 test took 47 s, and takes 1.1).
 
+Since F4 (tests/f4) the front end also compiles:
+
+- **Function values** (spec 7.6): a block literal or a function's name,
+  a call's last arguments, bound in order to the generic parameters its
+  arguments leave unbound, as a type of their own that keys the instance;
+  values passed on, named functions keeping their defaults, `it`, typed
+  and untyped block parameters, a block's constant adapting where the
+  call's value goes. Each specialization has an env symbol for each
+  value, a hidden parameter holding the frame the value reaches its
+  variables through, named as the parameter. A block's call is an
+  instance, a function of its own whose names resolve where the block is
+  written, whose function's frame is its parent; a return in a block
+  leaves the named function it is written in, its value that function's
+  result, each call in between returning at once (gg_unwind names the
+  frame). The backend declines what uses them. std's HOFs (format_uint's
+  each_rev, all, any, count) compile.
+- **Definite assignment** (spec 4.4) as goose's flow has it: a local
+  declared without a value is assigned on every path before it is read,
+  a `let` once, through branches, && and ||, loops (their bodies checked
+  again from their heads widened by a turn), blocks, breaks, continues,
+  returns, nested functions and blocks called, calls that never return,
+  recursive cycles. Filling one part by part is not supported yet.
+- **Whole assignment** of a global's array, the one a reference refers
+  to, a root struct's field and a captured local (spec 4.4), with goose's
+  errors for a value that uses the array, through any function it calls
+  where the array may be any of its type; a constructed array appended to
+  a root struct's field.
+- **const for over fields<T>** (spec 6.5), a field's name, accessor and
+  read type; variants<E> needs enums, which goose-goose does not check
+  yet. A global's `.len` and a limited array's `.cap` in a constant
+  expression, where its declaration fixes it (spec 3.3); a string literal
+  making a fixed byte array of its length.
+
+goose's rejection tests of these showed checks goose-goose lacked
+whatever the construct: a call into a recursive cycle whose result not
+fixed in size lands in a temporary; a thread_fn called; a reference
+parameter bound to a slot in read-only storage; a generic call's
+arguments, which a loop's second pass did not check again; a field of a
+const type assigned whole; .= on a const reference; a block-like
+expression as an operand or followed by an operator (`10 + block { 5 }`,
+which goose's parser refuses); an if of arrays of other lengths. A copy
+of an element that is a view points where the elements do (spec 9.2), so
+goose-crypto's vector tests that assign a buffer while reading lines no
+longer stop at a shrink. A temporary array (print's, str's, a call's
+value) is opened empty each time it is made: a loop of many turns grew
+its stack until the function returned.
+
+A call looks for its specialization among its function's own, comparing
+what its arguments give, computed once; the global scope's symbols are
+bucketed by name; Tarjan's components walk each function's calls; and
+specializations whose C is the same (those of a function for arguments
+of other provenance, whose calls are alike) share one C function
+(share_specializations). goose-crypto's hash_vectors checks in 1.2 s,
+where it took 12, and its C is 1.7 MB, where it was 157 MB.
+
 The front end keeps the bounds checks goose proves at what they were:
 `goose check --claims src/main.goose` keeps 448 of the whole compiler's
 3,549 index checks with B2.4's backend, as many as before F2 (of 3,157),
-and 446 of 3,723 with B2.5's, and with F3's front end 446 of 4,124 (444 of
-4,316 with B2.6's backend); in the checker, types, generics and render
-files none, in the parser F1's two.
+and 446 of 3,723 with B2.5's, with F3's front end 446 of 4,124 (444 of
+4,316 with B2.6's backend), and with F4's front end on B2.6's backend 444
+of 4,653; in the checker, types, generics and render files none, in the
+parser F1's two.
 
 ## goose's test suite
 
@@ -1518,9 +1574,14 @@ fail `--check`. tests/goosetests.go prints the outcomes by folder and why
 programs are rejected, writes build/goosetests/results.tsv, and fails if
 anything in tests/goosetests.baseline is lost; `-update` rewrites it.
 
-At goose 55c1b442 (v2026.7-109), goose-goose accepts 107 of the 1,035
-programs that run, matches goose's output on 101 (36 of them also with
-assembly, 58 functions) and accepts 62 of the 2,663 rejection tests; with
+At goose 7c8d016b, which tests/goosetests.baseline records since F4,
+goose-goose accepts 126 of the 1,073 programs that run, matches goose's
+output on 119 (44 of them also with assembly, 70 functions) and accepts
+58 of the 2,773 rejection tests. At goose 55c1b442 (v2026.7-109) it
+accepts 123 of the 1,035 programs, matches 116 (42 also with assembly,
+67 functions) and accepts 58 of the 2,663 rejection tests with F4's front
+end; with F3's it accepted 107, matched 101 (36 also with assembly, 58
+functions) and accepted 62; with
 F2's front end it accepted 91 and matched 85 (35 also with assembly, 57
 functions, on B2.5's backend: 28 and 46 on B2.4's, 18 and 38 with B2.5's
 backend on B2.4's front end); before F2 it accepted 60, matched 53 (17 with
@@ -1536,11 +1597,14 @@ syntax/namespaces_lib, typing/let_contents, a third function of
 typing/nested_call_depth and optimizer/bce_slice_always_aborts, whose
 assembly path prints the C path's panic, which differs from goose's
 wording). The commonest reasons it rejects a
-program are an import of goose's standard library (228: goosetests gives
-stage 1 no GOOSE_STDLIB), relative and optional references (108), struct
-fields that are not fixed-size (54), enums (50), block arguments (23) and
-goose's builtins it lacks (threads, queues, pools); no program is refused
-with a language error of the kinds F3 removed. Since B2.4 make goosetests builds with
+program (at 7c8d016b) are an import of goose's standard library (239:
+goosetests gives stage 1 no GOOSE_STDLIB), relative and optional
+references (110), struct fields that are not fixed-size (56), enums (51),
+root structs other than a global's literal (25), long-distance returns
+(19), match (17), arrays of variable-size elements (17) and goose's
+builtins it lacks (threads, queues, pools); no program is refused for
+block arguments, and none with a language error of the kinds F3 and F4
+removed. Since B2.4 make goosetests builds with
 `--all`, as make difftest does: goose's test programs call their functions
 from main, once each, and main's C would inline them, so B2.4's callers
 rule ships none of them. With `--all` 15 programs match through assembly,
@@ -1569,13 +1633,13 @@ them) a run against goose run's output and exit status.
 
 At goose-crypto 03ddabd (v1.0.0), with goose v2026.6's standard library:
 
-| layer | before F1 | F1 | F2 | F3 |
-|---|---|---|---|---|
-| files goose accepts | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 |
-| parse | 2 | 177 | 177 | 177 |
-| check | 0 | 14 | 28 | 37 |
-| C compiles | 0 of 156 programs | 0 of 156 | 12 of 156 | 19 of 156 |
-| unit tests run as with goose | 0 of 84 | 0 of 84 | 3 of 84 | 4 of 84 |
+| layer | before F1 | F1 | F2 | F3 | F4 |
+|---|---|---|---|---|---|
+| files goose accepts | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 | 177 of 231 |
+| parse | 2 | 177 | 177 | 177 | 177 |
+| check | 0 | 14 | 28 | 37 | 58 |
+| C compiles | 0 of 156 programs | 0 of 156 | 12 of 156 | 19 of 156 | 42 of 156 |
+| unit tests run as with goose | 0 of 84 | 0 of 84 | 3 of 84 | 4 of 84 | 4 of 84 |
 
 (goose rejects 54 library modules below the package root checked alone, as
 their imports of sibling modules find nothing; goose-goose rejects them too.)
@@ -1591,13 +1655,17 @@ whose C compiles (and links not, cpu.c again); hash_vectors and
 kdf_vectors check, and their C, of some 30,000 specializations, takes
 stage 1 or the C compiler more than the minute cryptotests allows each
 step under load, as hash_edge's 51 MB of C can (its C layer and their
-check are left out of the baseline). Every file that stops at the check
-now stops at a construct goose-goose does not support yet, by files: struct
-fields that are not fixed-size (110: bignum's `BigInt { neg: bool, mag:
-u32[>..] }`, which the files F3's walls stopped first now reach), block
-arguments (24: std's format_uint), a shrink while a holder's view may
-point into the array as far as this checker's roots tell (3), arrays of
-variable-size elements (1), a call that shrinks within a larger
+check are left out of the baseline). F4 adds 24 files whose C compiles:
+those that stopped at block arguments (std's format_uint, `all` and its
+kind: aes, gcm, x25519_rfc, x448_rfc and xcrypto vectors, 15 examples),
+slhdsa_vectors, which a shrink stopped, and hash_vectors, kdf_vectors and
+hash_edge, whose C is 1.7 MB where it was up to 157 MB
+(share_specializations), within the minute; the unit tests among them
+link not, cpu.c again.
+Every file that stops at the check stops at a construct goose-goose does
+not support yet, by files: struct fields that are not fixed-size (113:
+bignum's `BigInt { neg: bool, mag: u32[>..] }`), arrays of variable-size
+elements (4: asn1.goose's), a call that shrinks within a larger
 expression (1) and a recursion that broadens provenance (1).
 
 ## Plan

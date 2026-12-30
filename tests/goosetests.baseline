@@ -4,17 +4,19 @@
 # as does one on an asm line whose C-and-assembly path no longer matches or
 # has fewer functions in assembly, and a rejection test goose-goose accepts
 # that has no accepts line. go run tests/goosetests.go -update rewrites it.
-commit 55c1b442f617f9d57e5a05b0d0d897b94e636b23
+commit 7c8d016b6624bdb9ba64dd2606ae519a20866625
 
-# 101 programs whose C path matches
+# 119 programs whose C path matches
 match codegen/array_length_overflow_runtime.goose
 match codegen/byte_run_equality.goose
 match codegen/call_array_capacity.goose
 match codegen/codegen_implicit_callees.goose
+match codegen/conditional_argument_assignment.goose
 match codegen/const_global_folding.goose
 match codegen/extern_libm.goose
 match codegen/fixed_array_bulk_fill.goose
 match codegen/format_hook_provenance.goose
+match codegen/growth_seen_through_function_value.goose
 match codegen/growth_seen_through_holder.goose
 match codegen/growth_through_two_parameters.goose
 match codegen/index_call_cached_counts.goose
@@ -23,6 +25,7 @@ match codegen/index_cast_ref_cached_counts.goose
 match codegen/large_fixed_fills.goose
 match codegen/local_name_suffixes.goose
 match codegen/local_type_name_collision.goose
+match codegen/named_fn_value_scope.goose
 match codegen/named_result_rvalues.goose
 match codegen/named_result_sibling_read.goose
 match codegen/narrow_resize_counts.goose
@@ -41,11 +44,13 @@ match codegen/string_trigraphs.goose
 match codegen/view_aliases.goose
 match codegen/zero_length_values.goose
 match lifetimes/balanced_shrink_mark_reads.goose
+match lifetimes/block_call_roots.goose
 match lifetimes/byteview_global_lists.goose
 match lifetimes/byteview_global_stores.goose
 match lifetimes/byteview_global_tables.goose
 match lifetimes/cycle_holder_results.goose
 match lifetimes/cycle_threaded_before_join.goose
+match lifetimes/cycle_threaded_context.goose
 match lifetimes/cycle_threaded_results.goose
 match lifetimes/cycle_threaded_slices.goose
 match lifetimes/for_sequence_shrinks.goose
@@ -57,11 +62,14 @@ match lifetimes/reached_through_const_ref.goose
 match lifetimes/rebind_chain_loop.goose
 match lifetimes/return_root_merge.goose
 match lifetimes/shrink_before_exit.goose
+match lifetimes/shrink_callee_value_region.goose
 match lifetimes/shrink_global_let_views.goose
+match lifetimes/shrink_local_cycle_unused.goose
 match lifetimes/shrink_pending_own_local.goose
 match lifetimes/slice_ref_loads.goose
 match lifetimes/slice_ref_stores.goose
 match optimizer/basecase_copied_shrink.goose
+match optimizer/bce_callback_steps.goose
 match optimizer/bce_element_refs.goose
 match optimizer/bce_inlined_class_arg.goose
 match optimizer/bce_inlined_early_return.goose
@@ -70,10 +78,12 @@ match optimizer/bce_slice_always_aborts.goose
 match optimizer/bce_slice_empty_range.goose
 match optimizer/bce_slice_index_step.goose
 match optimizer/bce_slice_start_reference.goose
+match optimizer/bce_unborn_variables.goose
 match optimizer/constant_f32_casts.goose
 match optimizer/dividend_order.goose
 match optimizer/format_divisor_receiver.goose
 match optimizer/inline_nested_calls.goose
+match optimizer/loop_counts.goose
 match optimizer/loop_shapes_countdown_abort.goose
 match optimizer/loop_shapes_strip_abort.goose
 match optimizer/loop_shapes_sum_abort.goose
@@ -88,10 +98,13 @@ match runtime/float_text_digits.goose
 match runtime/pop_empty_lim.goose
 match runtime/resize_fill_overflow.goose
 match runtime/resize_negative.goose
+match storage/relative_loop_sequence.goose
 match storage/resizable_assign_break_empties.goose
 match storage/resizable_assign_continue_empties.goose
+match storage/resizable_assign_global_empties.goose
 match storage/resizable_assign_named_break_empties.goose
 match storage/resizable_assign_named_return_other.goose
+match storage/resizable_assign_return_empties.goose
 match syntax/float_literal_spelling.goose
 match syntax/namespace_comparisons.goose
 match syntax/namespaces_lib.goose
@@ -99,9 +112,14 @@ match syntax/numeric_separators.goose
 match syntax/raw_strings_crlf.goose
 match syntax/root_identifier.goose
 match syntax/utf8_bom.goose
+match typing/block_constant_branches.goose
+match typing/block_constant_destinations.goose
+match typing/block_constant_result.goose
 match typing/diverging_if_initializer.goose
 match typing/extern_symbol_deprecated.goose
 match typing/for_end_global_names.goose
+match typing/generic_ref_argument.goose
+match typing/let_assigned_in_argument.goose
 match typing/let_contents.goose
 match typing/nested_call_depth.goose
 match typing/polymorphic_recursion.goose
@@ -109,7 +127,7 @@ match typing/redundant_casts.goose
 match typing/return_locals_after_calls.goose
 match typing/typed_loop_binders.goose
 
-# 36 programs whose C-and-assembly path matches, and their functions in assembly
+# 44 programs whose C-and-assembly path matches, and their functions in assembly
 asm codegen/byte_run_equality.goose 1
 asm codegen/local_name_suffixes.goose 3
 asm codegen/local_type_name_collision.goose 1
@@ -119,12 +137,17 @@ asm codegen/reftops_call_sync.goose 1
 asm codegen/view_aliases.goose 1
 asm codegen/zero_length_values.goose 2
 asm lifetimes/balanced_shrink_mark_reads.goose 1
+asm lifetimes/block_call_roots.goose 3
+asm lifetimes/cycle_threaded_context.goose 1
 asm lifetimes/growshrink_literal_views.goose 2
 asm lifetimes/shrink_pending_own_local.goose 1
 asm optimizer/basecase_copied_shrink.goose 1
+asm optimizer/bce_callback_steps.goose 1
 asm optimizer/bce_inlined_early_return.goose 3
 asm optimizer/bce_slice_always_aborts.goose 1
 asm optimizer/bce_slice_empty_range.goose 2
+asm optimizer/bce_slice_start_reference.goose 1
+asm optimizer/bce_unborn_variables.goose 2
 asm optimizer/dividend_order.goose 1
 asm optimizer/inline_nested_calls.goose 1
 asm optimizer/negate_minimum_expression.goose 1
@@ -140,14 +163,17 @@ asm syntax/namespace_comparisons.goose 2
 asm syntax/namespaces_lib.goose 1
 asm syntax/numeric_separators.goose 1
 asm syntax/root_identifier.goose 3
+asm typing/block_constant_destinations.goose 1
 asm typing/extern_symbol_deprecated.goose 1
+asm typing/generic_ref_argument.goose 2
+asm typing/let_assigned_in_argument.goose 1
 asm typing/let_contents.goose 2
 asm typing/nested_call_depth.goose 3
 asm typing/polymorphic_recursion.goose 1
 asm typing/redundant_casts.goose 3
 asm typing/typed_loop_binders.goose 1
 
-# 62 rejection tests goose-goose accepts
+# 58 rejection tests goose-goose accepts
 accepts errors/extern_symbol_twice.goose
 accepts errors_tc/array_fill_limit.goose
 accepts errors_tc/balanced_shrink_mark_nested_written.goose
@@ -162,8 +188,6 @@ accepts errors_tc/const_slice_field_reference.goose
 accepts errors_tc/copy_ref_across_recursive_cycle.goose
 accepts errors_tc/cycle_argument_branch.goose
 accepts errors_tc/cycle_construction_print.goose
-accepts errors_tc/cycle_result_argument.goose
-accepts errors_tc/cycle_result_discarded.goose
 accepts errors_tc/cycle_temporary_condition.goose
 accepts errors_tc/cycle_temporary_earlier.goose
 accepts errors_tc/cycle_temporary_sequence.goose
@@ -204,9 +228,7 @@ accepts errors_tc/shrink_temporary_growonly_block_value.goose
 accepts errors_tc/slice_ref_byref_field_return.goose
 accepts errors_tc/slice_ref_elem_return.goose
 accepts errors_tc/slice_ref_holder_return.goose
-accepts errors_tc/slice_ref_readonly_slot_global.goose
 accepts errors_tc/slice_ref_readonly_slot_result.goose
-accepts errors_tc/thread_fn_member_call.goose
 accepts errors_tc/zero_length_element.goose
 accepts errors_tc/zero_length_inferred_element.goose
 accepts errors_tc/zero_length_slice_element.goose
