@@ -19,7 +19,7 @@ test suite (`test/run_tests.py`); here `make bootstrap` makes the same check.
 make                    # build/stage1: goose-goose built by the host goose
 make bootstrap          # stages 2 and 3 from goose-goose's own C: identical C, and a self-check
 make difftest           # tests/b1 to tests/b5 and tests/bench through goose run, goose-goose's C, and its C with assembly
-make frontend           # tests/f1, the front end's tests, through goose run and goose-goose's C
+make frontend           # tests/f1 and tests/f2, the front end's tests, through goose run and goose-goose's C
 make goosetests         # goose's own test suite through stage 1 (with --all), against tests/goosetests.baseline
 make cryptotests        # goose-crypto (GOOSE_CRYPTO) through stage 1, layer by layer, against tests/cryptotests.baseline
 make bench              # each function in assembly timed against its C version: the speed gate
@@ -1203,7 +1203,12 @@ nothing. The standard library is goose's own Goose source, as goose compiles
 it: `import std;` reads std.goose from GOOSE_STDLIB (the make targets set it
 to the host goose's standard library). The program's own package is checked
 whole, as goose checks it; the standard library's and the declared
-packages' functions are checked where the program uses them.
+packages' functions are checked where the program uses them. Checked
+whole, std.goose and 14 more of the standard library's 18 modules pass
+now; base64 does not (this checker keeps a view live to its scope's end,
+where goose's ends at its last use), nor json (optional and relative
+references) and regex (enums), and goose-crypto's package stops at
+BigInt's resizable field, so the libraries stay checked where used.
 
 The lexer's number scanning and the parser's statement and declaration
 dispatch, with the forms goose_in_goose did not parse (several assignment
@@ -1219,17 +1224,64 @@ file of goose-crypto that goose accepts.
 
 goose-goose accepts what goose accepts, or refuses it as its own limit: a
 form it parses and does not compile yet is "not supported by goose-goose
-yet: X" (multiple results, variable and limited arrays, defer, const for,
-...), never a language error goose would not give; goose's rejection tests
-in make goosetests are the check. Default parameter values, a literal's
-`..`, function qualifiers (deprecated, inline, simd, pure, with goose's
-rules for them), digit separators and a byte-order mark compile; floats
-print as goose prints them (the shortest digits that read back, an f32 by
-its own); default<T>() applies declared field defaults, which it zeroed.
+yet: X" (defer, const for, match, enums, optional references, function
+values, ...), never a language error goose would not give; goose's
+rejection tests in make goosetests are the check. Default parameter values,
+a literal's `..`, function qualifiers (deprecated, inline, simd, pure, with
+goose's rules for them), digit separators and a byte-order mark compile;
+floats print as goose prints them (the shortest digits that read back, an
+f32 by its own); default<T>() applies declared field defaults, which it
+zeroed.
+
+Since F2 (tests/f2) the front end also compiles:
+
+- **Limited arrays** of a static capacity, `T[..k]` (spec 3.3, 5.3):
+  fixed-size, the smallest length field that holds k, then k slots, inline
+  (spec C.2); built from literals (which must fit), fills, strings, other
+  arrays and slices (checked as the program runs); push, append, resize,
+  clear and pop in place, anywhere; fields, elements, parameters, results.
+- **Variable arrays**, `T[]`, `T[u8]` to `T[u64]` and `T[varint]`: a value
+  is its header with its elements on a data stack (spec C.3), as a
+  resizable array's, its length checked against its field's range. Arrays
+  of variable-size elements and `T[..]` are not supported yet.
+- **Several results** (spec 7.1), to the checker and the backends a struct
+  of one field for each: `return a, b`, `return f()` forwarding them, `let
+  a, b = f();`, `x, y[i] = f();`, the first result where a call is a value,
+  goose's count errors; results that are not fixed-size beside others,
+  which need a destination each, are not supported yet. The backend takes
+  such functions as it takes struct results (tests/f2/results: 9 functions
+  in assembly, matching their C on random calls).
+- **embed_file** and **bytes_of** (spec 12); goose's numbers (spec 3.1,
+  6.3): integers becoming floats implicitly, floats becoming integers by a
+  cast as goose defines it, float literals and untyped float `let`s
+  adapting to the type they are wanted at, constant integer expressions
+  folded as goose folds them, named constants adapting; parameters and
+  results generic over constness (spec 9.5); a user's `format(out, v)`
+  rendering its type wherever print, str and format meet it (spec 3.7).
+- **The C layer**: a prototype for each extern function called, and the
+  runtime's own definitions of what std, os and math name as externs (bit
+  operations, float bits, math, time, randomness, standard input, files).
+
+goose's rejection tests of the new constructs showed checks goose-goose
+lacked whatever the array, which the refusal of limited arrays had hidden:
+a shrink now sees a view of a part of an element; a view stored in a field
+is held by the value the field is part of; what is stored from one
+variable into another follows the first; a loop body is checked again
+where its first pass changed what an outer variable views, and a nested
+function where a variable it captures changed; a reference to a slice
+variable refers to its slot; a loop's copy of an element and a field of a
+const type are read-only; a slice variable keeps its first binding's
+depth; a for loop's slice is live for its body; a nonfixed temporary may
+not be live across a call into a recursive cycle; byte views count
+against the array they view exactly; and a user's format is checked as
+writable as what it is given, its shrinks at the call. A scope's symbols
+are chained, so that a lookup walks its own scope's (checking ed25519's
+test took 47 s, and takes 1.1).
+
 The front end keeps the bounds checks goose proves at what they were:
 `goose check --claims src/main.goose` keeps 448 of the whole compiler's
-3,157 index checks, as many as on main (of 2,901), and in the checker,
-parser, types and generics files none but the parser's two.
+3,549 index checks, as many as before F2 (of 3,157), and in the checker,
+types, generics and render files none, in the parser F1's two.
 
 ## goose's test suite
 
@@ -1243,9 +1295,12 @@ fail `--check`. tests/goosetests.go prints the outcomes by folder and why
 programs are rejected, writes build/goosetests/results.tsv, and fails if
 anything in tests/goosetests.baseline is lost; `-update` rewrites it.
 
-At goose 55c1b442 (v2026.7-109), goose-goose accepts 60 of the 1,035
-programs that run, matches goose's output on 53 and accepts 90 of the
-2,663 rejection tests. Before the front end's growth it accepted 54,
+At goose 55c1b442 (v2026.7-109), goose-goose accepts 91 of the 1,035
+programs that run, matches goose's output on 85 (28 of them also with
+assembly, 46 functions) and accepts 62 of the 2,663 rejection tests; before
+F2 it accepted 60, matched 53 (17 with assembly, 31 functions) and accepted
+90 rejection tests. A program's output is compared, as goose's runner
+compares it, without the newlines at its end. Before the front end's growth it accepted 54,
 matched 46 and accepted 98: the growth added floats printed as goose prints
 them, digit separators, the byte-order mark and deprecated, among others,
 and refuses eight rejection tests more. Of the 46, nine also matched with
@@ -1257,9 +1312,9 @@ typing/nested_call_depth and optimizer/bce_slice_always_aborts, whose
 assembly path prints the C path's panic, which differs from goose's
 wording). The commonest reasons it rejects a
 program are an import of goose's standard library (221: goosetests gives
-stage 1 no GOOSE_STDLIB), variable and limited arrays (95), relative and
-optional references (88) and goose's builtins it lacks (threads, queues,
-pools). Since B2.4 make goosetests builds with
+stage 1 no GOOSE_STDLIB), relative and optional references (105), struct
+fields that are not fixed-size (52), enums (41) and goose's builtins it
+lacks (threads, queues, pools). Since B2.4 make goosetests builds with
 `--all`, as make difftest does: goose's test programs call their functions
 from main, once each, and main's C would inline them, so B2.4's callers
 rule ships none of them. With `--all` 15 programs match through assembly,
@@ -1285,27 +1340,29 @@ them) a run against goose run's output and exit status.
 
 At goose-crypto 03ddabd (v1.0.0), with goose v2026.6's standard library:
 
-| layer | before | now |
-|---|---|---|
-| files goose accepts | 177 of 231 | 177 of 231 |
-| parse | 2 | 177 |
-| check | 0 | 14 |
-| C compiles | 0 of 156 programs | 0 of 156 |
-| unit tests run as with goose | 0 of 84 | 0 of 84 |
+| layer | before F1 | F1 | F2 |
+|---|---|---|---|
+| files goose accepts | 177 of 231 | 177 of 231 | 177 of 231 |
+| parse | 2 | 177 | 177 |
+| check | 0 | 14 | 28 |
+| C compiles | 0 of 156 programs | 0 of 156 | 12 of 156 |
+| unit tests run as with goose | 0 of 84 | 0 of 84 | 3 of 84 |
 
 (goose rejects 54 library modules below the package root checked alone, as
 their imports of sibling modules find nothing; goose-goose rejects them too.)
-The files that check are crypto.goose, bignum/test/kmac_vectors.goose and
-twelve self-contained bignum modules (cast5, des, md4, md5, p256_table,
-rc2, rc4, ripemd160, salsa20, sha3, tea, twofish). kmac_vectors's C
-calls std's rotl, which is goose's runtime function gs_rotl64, which
-goose-goose's runtime does not define. What stops the others at the check,
-by files: variable and limited arrays (94: bignum's `u32[..18]` fields in
-ec and rsa, std's `u8[..64]`), multiple results (30: `let v, ok =
-parse_int(...)`, `-> u64, u64`), the embed_file builtin (22 tests'
-vectors), struct fields of resizable arrays (7: bignum's `BigInt { neg:
-bool, mag: u32[>..] }`) and a print of a BigInt, whose format of its own
-goose calls (4).
+At F1 the files that checked were crypto.goose, bignum/test/kmac_vectors.goose
+and twelve self-contained bignum modules. F2 adds blake2, blowfish and cpu,
+ten unit tests and an example; the unit tests kmac_vectors, sha3_sponge
+and mlkem_arith run as with goose, through goose-goose's C and runtime
+alone. The C of eight more compiles and does not link: they call
+goose-crypto's cpu.c (`gslc_*`), C written to goose's C ABI, whose types
+goose-goose's C does not share. Every file that stops at the check now
+stops at a construct goose-goose does not support yet, by files: struct
+fields that are not fixed-size (104: bignum's `BigInt { neg: bool, mag:
+u32[>..] }`), several results one of which is not fixed-size (17: `->
+u8[>..], bool`), block arguments (13: std's format_uint), whole assignments
+of resizable arrays (8), const for (4), appending a call's constructed
+array (2) and a recursion that broadens provenance (1).
 
 ## Plan
 
