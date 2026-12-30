@@ -798,14 +798,16 @@ fn expand_results(n: NodeId, edge: EdgeId) -> i64 {
         // As many values as names, one each, or none (a typed `var`).
         let values = if x.b.past > 0 { child_count(the_node(x.b)) } else { 0 };
         if x.b.past > 0 && values != count { error_at(x.token, str(count, " name(s) with ", values, " initializer(s)")); }
-        let first_name = x.first.past;
-        var e = ctx.edges[first_name - 1].next.past;
-        ctx.edges[first_name - 1].next = MaybeEdge {}; ctx.nodes[s].last = MaybeEdge { first_name };
+        // The statement keeps its first name and value, the others follow.
+        let first_name = the_edge(x.first);
+        var e = ctx.edges[first_name].next.past;
+        ctx.edges[first_name].next = MaybeEdge {}; ctx.nodes[s].last = x.first;
         var v = 0 as EdgeEnd;
         if x.b.past > 0 {
-            let first_value = ctx.nodes[the_node(x.b)].first.past;
-            v = ctx.edges[first_value - 1].next.past;
-            ctx.edges[first_value - 1].next = MaybeEdge {}; ctx.nodes[the_node(x.b)].last = MaybeEdge { first_value };
+            let values_node = the_node(x.b);
+            let first_value = the_edge(ctx.nodes[values_node].first);
+            v = ctx.edges[first_value].next.past;
+            ctx.edges[first_value].next = MaybeEdge {}; ctx.nodes[values_node].last = ctx.nodes[values_node].first;
         }
         while e > 0 {
             let name = ctx.edges[e - 1].value;
