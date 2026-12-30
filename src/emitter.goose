@@ -794,6 +794,44 @@ fn emit_island(k: i64) {
     ctx.c_final.append(ctx.c_declarations[declaration_start..]); ctx.c_final.append(ctx.c_output[body_start..]);
     now.c_function = MaybeSpec {}; now.c_slots = 0;
 }
+// An extern function's C name: its foreign name, else its own.
+fn foreign_name(spec: SpecId) -> const u8[:] {
+    let decl = ctx.nodes[the_node(ctx.symbols[ctx.specializations[spec].symbol].decl)];
+    return ctx.tokens[the_token(if decl.foreign_name.past > 0 { decl.foreign_name } else { some_token(decl.token) })].text;
+}
+// Whether text holds part.
+fn holds_text(text: const u8[:], part: const u8[:]) -> bool {
+    if part.len > text.len { return false; }
+    for i in text.len - part.len + 1 { if text[i..i + part.len] == part { return true; } }
+    return false;
+}
+// A prototype for each extern function the program calls (spec 7.10), in
+// goose-goose's C types, but for those the runtime defines and the C
+// library's that its headers declare.
+fn c_extern_prototypes() {
+    let runtime = runtime_source();
+    for spec, i in ctx.specializations {
+        let id = i as SpecId;
+        if ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)].flags & 2 == 0 { continue; }
+        let name = foreign_name(id);
+        if holds_text(runtime, str(" ", name, "(")) { continue; }
+        var library = false;
+        for c in ["floor", "ceil", "round", "trunc", "copysign", "floorf", "ceilf", "roundf", "truncf", "copysignf", "fabs", "fabsf", "frexp", "ldexp", "sqrt", "sqrtf", "fmod", "exp", "log", "pow", "sin", "cos", "tan"] { if name == c { library = true; } }
+        if library { continue; }
+        var earlier = false;
+        for j in i { if ctx.nodes[the_node(ctx.symbols[ctx.specializations[j].symbol].decl)].flags & 2 != 0 && foreign_name(j as SpecId) == name { earlier = true; } }
+        if earlier { continue; }
+        emit(str(c_type(the_type(spec.result)), " ", name, "("));
+        var e = ctx.nodes[spec.parameters].first.past; var comma = false;
+        while e > 0 {
+            if comma { emit(", "); } comma = true;
+            emit(c_type(symbol_type(the_symbol(ctx.nodes[ctx.edges[e - 1].value].symbol))));
+            e = ctx.edges[e - 1].next.past;
+        }
+        if !comma { emit("void"); }
+        emit(");\n");
+    }
+}
 fn generate_c() {
     prepare_emission();
     ctx.c_final.append(runtime_source()); ctx.c_final.push('\n');
@@ -813,7 +851,7 @@ fn generate_c() {
     }
     let type_start = ctx.c_output.len;
     for t, i in ctx.types { emit_type(i as TypeId); }
-    c_format_prototypes(); c_frames(); c_format_helpers(); ctx.c_final.append(ctx.c_output[type_start..]);
+    c_format_prototypes(); c_frames(); c_extern_prototypes(); c_format_helpers(); ctx.c_final.append(ctx.c_output[type_start..]);
     for spec, i in ctx.specializations { emit_function(i as SpecId); }
     for k in 0..ctx.islands.len { if ctx.islands[k].used { emit_island(k); } }
     now.c_function = MaybeSpec {}; now.c_slots = 0;

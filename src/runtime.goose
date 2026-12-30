@@ -19,6 +19,7 @@ fn runtime_source() -> const u8[:] {
     #else
     #include <sys/mman.h>
     #include <unistd.h>
+    #include <time.h>
     #endif
     typedef struct { void *data; int64_t len; } gg_slice;
     typedef struct { unsigned char *base; int64_t len; } gg_header;
@@ -172,6 +173,139 @@ fn runtime_source() -> const u8[:] {
     static void gs_os_write_stderr(gg_slice s) { gg_write(stderr,s); }
     static void gs_os_flush_stdout(void) { fflush(stdout); }
     static int64_t gs_os_arg_count(void) { return gg_argc; }
+    /* The functions goose's standard library names as externs (its std, os
+       and math modules), written from what their declarations say: each
+       takes its arguments as goose-goose's C passes them (a slice as a
+       gg_slice, a growable u8 array as a gg_reference). */
+    static int64_t gs_popcount(uint64_t x) { int64_t n=0; while(x){x&=x-1;n++;} return n; }
+    static int64_t gs_clz(uint64_t x) { int64_t n=0; if(!x)return 64; while(!(x>>63)){x<<=1;n++;} return n; }
+    static int64_t gs_ctz(uint64_t x) { int64_t n=0; if(!x)return 64; while(!(x&1)){x>>=1;n++;} return n; }
+    static uint64_t gs_mul_wide(uint64_t a,uint64_t b,uint64_t *lo) {
+    #if defined(__SIZEOF_INT128__)
+        unsigned __int128 p=(unsigned __int128)a*b; *lo=(uint64_t)p; return (uint64_t)(p>>64);
+    #else
+        uint64_t al=a&0xffffffffu,ah=a>>32,bl=b&0xffffffffu,bh=b>>32,ll=al*bl,lh=al*bh,hl=ah*bl,hh=ah*bh;
+        uint64_t mid=(ll>>32)+(lh&0xffffffffu)+(hl&0xffffffffu);
+        *lo=(mid<<32)|(ll&0xffffffffu); return hh+(lh>>32)+(hl>>32)+(mid>>32);
+    #endif
+    }
+    static uint64_t gs_mul_hi(uint64_t a,uint64_t b) { uint64_t lo; return gs_mul_wide(a,b,&lo); }
+    static uint64_t gs_add_carry(uint64_t a,uint64_t b,uint64_t c,uint64_t *k) { uint64_t s=a+b,t=s+(c!=0); *k=(uint64_t)((s<a)|(t<s)); return t; }
+    static uint64_t gs_sub_borrow(uint64_t a,uint64_t b,uint64_t c,uint64_t *k) { uint64_t d=a-b,e=d-(c!=0); *k=(uint64_t)((a<b)|(d<(uint64_t)(c!=0))); return e; }
+    static uint32_t gs_rotl32(uint32_t x,int64_t n) { n&=31; return n?(x<<n)|(x>>(32-n)):x; }
+    static uint32_t gs_rotr32(uint32_t x,int64_t n) { n&=31; return n?(x>>n)|(x<<(32-n)):x; }
+    static uint64_t gs_rotl64(uint64_t x,int64_t n) { n&=63; return n?(x<<n)|(x>>(64-n)):x; }
+    static uint64_t gs_rotr64(uint64_t x,int64_t n) { n&=63; return n?(x>>n)|(x<<(64-n)):x; }
+    static uint16_t gs_byte_swap16(uint16_t x) { return (uint16_t)((x>>8)|(x<<8)); }
+    static uint32_t gs_byte_swap32(uint32_t x) { return (x>>24)|((x>>8)&0xff00u)|((x<<8)&0xff0000u)|(x<<24); }
+    static uint64_t gs_byte_swap64(uint64_t x) { return ((uint64_t)gs_byte_swap32((uint32_t)x)<<32)|gs_byte_swap32((uint32_t)(x>>32)); }
+    static float gs_f32_from_bits(uint32_t b) { float f; memcpy(&f,&b,4); return f; }
+    static double gs_f64_from_bits(uint64_t b) { double f; memcpy(&f,&b,8); return f; }
+    static uint32_t gs_f32_to_bits(float f) { uint32_t b; memcpy(&b,&f,4); return b; }
+    static uint64_t gs_f64_to_bits(double f) { uint64_t b; memcpy(&b,&f,8); return b; }
+    static double gs_mul_add(double x,double y,double z) { return fma(x,y,z); }
+    static float gs_mul_addf(float x,float y,float z) { return fmaf(x,y,z); }
+    static double gs_sqrt(double x) { return sqrt(x); } static float gs_sqrtf(float x) { return sqrtf(x); }
+    static double gs_sin(double x) { return sin(x); } static float gs_sinf(float x) { return sinf(x); }
+    static double gs_cos(double x) { return cos(x); } static float gs_cosf(float x) { return cosf(x); }
+    static double gs_tan(double x) { return tan(x); } static float gs_tanf(float x) { return tanf(x); }
+    static double gs_asin(double x) { return asin(x); } static float gs_asinf(float x) { return asinf(x); }
+    static double gs_acos(double x) { return acos(x); } static float gs_acosf(float x) { return acosf(x); }
+    static double gs_atan(double x) { return atan(x); } static float gs_atanf(float x) { return atanf(x); }
+    static double gs_atan2(double y,double x) { return atan2(y,x); } static float gs_atan2f(float y,float x) { return atan2f(y,x); }
+    static double gs_exp(double x) { return exp(x); } static float gs_expf(float x) { return expf(x); }
+    static double gs_log(double x) { return log(x); } static float gs_logf(float x) { return logf(x); }
+    static double gs_log2(double x) { return log2(x); } static float gs_log2f(float x) { return log2f(x); }
+    static double gs_log10(double x) { return log10(x); } static float gs_log10f(float x) { return log10f(x); }
+    static double gs_pow(double x,double y) { return pow(x,y); } static float gs_powf(float x,float y) { return powf(x,y); }
+    static double gs_hypot(double x,double y) { return hypot(x,y); } static float gs_hypotf(float x,float y) { return hypotf(x,y); }
+    static double gs_cbrt(double x) { return cbrt(x); } static float gs_cbrtf(float x) { return cbrtf(x); }
+    static double gs_exp2(double x) { return exp2(x); } static float gs_exp2f(float x) { return exp2f(x); }
+    static double gs_expm1(double x) { return expm1(x); } static float gs_expm1f(float x) { return expm1f(x); }
+    static double gs_log1p(double x) { return log1p(x); } static float gs_log1pf(float x) { return log1pf(x); }
+    static double gs_sinh(double x) { return sinh(x); } static float gs_sinhf(float x) { return sinhf(x); }
+    static double gs_cosh(double x) { return cosh(x); } static float gs_coshf(float x) { return coshf(x); }
+    static double gs_tanh(double x) { return tanh(x); } static float gs_tanhf(float x) { return tanhf(x); }
+    /* The shortest digits of a finite, nonzero x, as print writes them, into
+       out: their count, x being 0.d1 d2 ... dn * 10^point. */
+    static int64_t gs_f64_digits(double x,gg_slice out,int64_t *point) {
+        char e[64],d[24];int p,c=0,k=0,i;char *m;double a=fabs(x);
+        for(p=1;p<=17;p++){
+            snprintf(e,sizeof e,"%.*e",p-1,a);
+            c=0;for(m=e;*m&&*m!='e';m++)if(*m!='.')d[c++]=*m;
+            k=atoi(m+1);
+            if(gg_float_reads(d,c,k,a,0))break;
+            gg_float_step(d,c,&k,strtod(e,NULL)<a);
+            if(gg_float_reads(d,c,k,a,0))break;
+        }
+        while(c>1&&d[c-1]=='0')c--;
+        if(c>out.len)gg_fail("float digits need 17 bytes");
+        for(i=0;i<c;i++)((char*)out.data)[i]=d[i];
+        *point=k+1; return c;
+    }
+    /* The first i with s[i] in a byte set (its 256 members first), -1 if none;
+       of a pair, with s[i + d] in the second set too. */
+    static int64_t gs_find_any(gg_slice s,const void *set) { const uint8_t *m=(const uint8_t*)set; int64_t i; for(i=0;i<s.len;i++)if(m[((uint8_t*)s.data)[i]])return i; return -1; }
+    static int64_t gs_find_pair(gg_slice s,const void *a,int64_t d,const void *b) { const uint8_t *x=(const uint8_t*)a,*y=(const uint8_t*)b; int64_t i; for(i=0;i+d<s.len;i++)if(x[((uint8_t*)s.data)[i]]&&y[((uint8_t*)s.data)[i+d]])return i; return -1; }
+    static uint8_t gs_trim_memory(void) { return 1; }
+    static int64_t gs_os_time_ns(void) {
+    #ifdef _WIN32
+        FILETIME f; ULARGE_INTEGER u; GetSystemTimePreciseAsFileTime(&f); u.LowPart=f.dwLowDateTime; u.HighPart=f.dwHighDateTime; return (int64_t)((u.QuadPart-116444736000000000ULL)*100);
+    #else
+        struct timespec t; clock_gettime(CLOCK_REALTIME,&t); return (int64_t)t.tv_sec*1000000000+t.tv_nsec;
+    #endif
+    }
+    static int64_t gs_os_clock_ns(void) {
+    #ifdef _WIN32
+        LARGE_INTEGER c,f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (int64_t)((double)c.QuadPart*1e9/(double)f.QuadPart);
+    #else
+        struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (int64_t)t.tv_sec*1000000000+t.tv_nsec;
+    #endif
+    }
+    static void gs_os_sleep_ms(int64_t ms) {
+        if(ms<=0)return;
+    #ifdef _WIN32
+        Sleep((DWORD)ms);
+    #else
+        { struct timespec t; t.tv_sec=ms/1000; t.tv_nsec=(ms%1000)*1000000; nanosleep(&t,NULL); }
+    #endif
+    }
+    static uint8_t gs_os_random_bytes(gg_slice out) {
+    #ifdef _WIN32
+        (void)out; return 0;
+    #else
+        FILE *f=fopen("/dev/urandom","rb"); size_t n; if(!f)return 0; n=out.len?fread(out.data,1,(size_t)out.len,f):0; fclose(f); return (uint8_t)(n==(size_t)out.len);
+    #endif
+    }
+    static uint64_t gs_os_random_u64(void) { uint64_t v=0; if(!gs_os_random_bytes(gg_view(&v,8)))v=(uint64_t)gs_os_time_ns()^(uint64_t)gs_os_clock_ns(); return v; }
+    static uint8_t gs_os_read_line(gg_reference out) {
+        int c, any=0; while((c=getchar())!=EOF){ any=1; if(c=='\n')break; { unsigned char b=(unsigned char)c; gg_append(out,&b,1,1); } }
+        if(any&&out.header->len>0&&((unsigned char*)out.header->base)[out.header->len-1]=='\r')out.header->len--, out.stack->top--;
+        return (uint8_t)any;
+    }
+    static void gs_os_read_stdin(gg_reference out) { unsigned char b[16384]; size_t n; while((n=fread(b,1,sizeof b,stdin))!=0)gg_append(out,b,(int64_t)n,1); }
+    static uint8_t gs_os_read_stdin_max(gg_reference out,int64_t max) { unsigned char b[16384]; size_t n,want; int64_t got=0; while(got<max){ want=(size_t)(max-got<(int64_t)sizeof b?max-got:(int64_t)sizeof b); n=fread(b,1,want,stdin); if(!n)break; gg_append(out,b,(int64_t)n,1); got+=(int64_t)n; } return (uint8_t)(got>0); }
+    static uint8_t gs_os_append_file(gg_slice path,gg_slice data) {
+        char *p=gg_cstring(path);FILE *f=fopen(p,"ab");int ok;free(p);if(!f)return 0;
+        ok=!data.len || fwrite(data.data,1,(size_t)data.len,f)==(size_t)data.len;if(fclose(f))ok=0;return (uint8_t)ok;
+    }
+    static uint8_t gs_os_remove_file(gg_slice path) { char *p=gg_cstring(path); int ok=remove(p)==0; free(p); return (uint8_t)ok; }
+    static uint8_t gs_os_rename_file(gg_slice from,gg_slice to) { char *a=gg_cstring(from),*b=gg_cstring(to); int ok; ok=rename(a,b)==0; free(a); free(b); return (uint8_t)ok; }
+    static uint8_t gs_os_write_file_atomic(gg_slice path,gg_slice data) {
+        char *p=gg_cstring(path), *t=malloc((size_t)path.len+8); FILE *f; int ok;
+        if(!t){free(p);return 0;} memcpy(t,p,(size_t)path.len); memcpy(t+path.len,".gg_tmp",8);
+        f=fopen(t,"wb"); if(!f){free(p);free(t);return 0;}
+        ok=!data.len || fwrite(data.data,1,(size_t)data.len,f)==(size_t)data.len; if(fflush(f))ok=0; if(fclose(f))ok=0;
+        if(ok)ok=rename(t,p)==0; if(!ok)remove(t); free(p); free(t); return (uint8_t)ok;
+    }
+    static int64_t gs_os_read_file_range(gg_slice path,int64_t offset,int64_t max,gg_reference out) {
+        char *p=gg_cstring(path); FILE *f=fopen(p,"rb"); unsigned char b[16384]; size_t n,want; int64_t got=0; free(p);
+        if(!f||offset<0||max<0){ if(f)fclose(f); return -1; }
+        if(fseek(f,(long)offset,SEEK_SET)){ fclose(f); return -1; }
+        while(got<max){ want=(size_t)(max-got<(int64_t)sizeof b?max-got:(int64_t)sizeof b); n=fread(b,1,want,f); if(!n)break; gg_append(out,b,(int64_t)n,1); got+=(int64_t)n; }
+        if(ferror(f)){ fclose(f); return -1; } fclose(f); return got;
+    }
+    static uint8_t gs_os_resource_dir(gg_reference out) { (void)out; return 0; }
     /* Before gs_os_arg, which ends the runtime: difftest takes what follows it as the C's types. */
     static uint8_t gs_os_getenv(gg_slice name,gg_reference out) { char*n=gg_cstring(name);const char*v=getenv(n);free(n);if(!v)return 0;gg_append(out,v,(int64_t)strlen(v),1);return 1; }
     static void gs_os_arg(int64_t i,gg_reference out) { if(i>=0 && i<gg_argc)gg_append(out,gg_argv[i],(int64_t)strlen(gg_argv[i]),1); }
