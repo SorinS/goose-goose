@@ -131,6 +131,12 @@ root struct Compiler {
     goose_types: u8[>..] = [],
     // The types of the extern fns no call reaches (boundary.goose).
     goose_unused: TypeId[>..<] = [],
+    // Whether each specialization is of an extern crossing goose's boundary
+    // (prepare_boundary), and the externs' C names known to be the
+    // runtime's or not.
+    goose_crossing: bool[>..<] = [],
+    goose_runtime_names: (const u8[:])[>..<] = [],
+    goose_runtime_known: bool[>..<] = [],
 }
 var ctx = Compiler {};
 

@@ -15,7 +15,10 @@ fn user_format_call(user: SpecId, pointer: const u8[:], stacked_value: bool) -> 
     let spec = ctx.specializations[user];
     let parameter = the_symbol(ctx.nodes[second_child(spec.parameters)].symbol);
     let by_reference = ctx.types[symbol_type(parameter)].kind == T_REFERENCE;
-    let before = if !by_reference { "*" } else if stacked_value { "gg_ref(" } else { "" };
+    // A framed struct's reference holds its frame object's address where
+    // an array's holds its header's.
+    let framed_value = stacked_value && framed(the_type(ctx.types[symbol_type(parameter)].element));
+    let before = if !by_reference { "*" } else if framed_value { "gg_ref((gg_header *)" } else if stacked_value { "gg_ref(" } else { "" };
     let after = if by_reference && stacked_value { ", NULL)" } else { "" };
     return save_text(str(function_symbol(user), "(out, ", before, pointer, after, ", base);"));
 }

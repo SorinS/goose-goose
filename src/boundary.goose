@@ -213,8 +213,21 @@ fn runtime_extern(name: const u8[:]) -> bool {
     return false;
 }
 fn is_extern(spec: SpecId) -> bool { return ctx.nodes[the_node(ctx.symbols[ctx.specializations[spec].symbol].decl)].flags & 2 != 0; }
-// An extern fn whose calls cross goose's boundary.
-fn boundary_extern(spec: SpecId) -> bool { return is_extern(spec) && !runtime_extern(foreign_name(spec)); }
+// runtime_extern, each name looked up once (a program may have thousands
+// of specializations of an extern, one for each provenance it is given).
+fn runtime_extern_cached(name: const u8[:]) -> bool {
+    let names = ctx.goose_runtime_names;
+    for n, i in names { if n == name && i < ctx.goose_runtime_known.len { return ctx.goose_runtime_known[i]; } }
+    let known = runtime_extern(name);
+    ctx.goose_runtime_names.push(name); ctx.goose_runtime_known.push(known);
+    return known;
+}
+// An extern fn whose calls cross goose's boundary: prepare_boundary's
+// table once it is made.
+fn boundary_extern(spec: SpecId) -> bool {
+    if spec < ctx.goose_crossing.len { return ctx.goose_crossing[spec]; }
+    return is_extern(spec) && !runtime_extern_cached(foreign_name(spec));
+}
 // goose's Sanitize (codegen_types.h): a name of the program with `_g`, a
 // namespaced one as ns_name_g followed by the namespace's length.
 fn goose_sanitized(ns: MaybeToken, name: const u8[:]) -> const u8[:] {
@@ -332,14 +345,15 @@ recursive fn plain_type_syntax(n: NodeId, scope: ScopeId) -> bool {
 // C even where the function is unused, for a header that implements it),
 // where they are plain (plain_type_syntax), into ctx.goose_unused.
 fn unused_extern_types() {
-    for n in ctx.declarations {
+    let limit = ctx.symbols.len;
+    for i in limit {
+        let sym = ctx.symbols[i];
+        if sym.kind != 3 || sym.decl.past == 0 || sym.first_spec > 0 { continue; }
+        let n = the_node(sym.decl);
         let x = ctx.nodes[n];
         if x.tag != N_FUNCTION || x.flags & 2 == 0 || x.a.past == 0 { continue; }
-        if runtime_extern(ctx.tokens[the_token(if x.foreign_name.past > 0 { x.foreign_name } else { some_token(x.token) })].text) { continue; }
-        var symbol = MaybeSymbol {};
-        for s, i in ctx.symbols { if s.kind == 3 && s.decl == some_node(n) { symbol = some_symbol(i as SymbolId); } }
-        if symbol.past == 0 || ctx.symbols[the_symbol(symbol)].first_spec > 0 { continue; }
-        let scope = ctx.symbols[the_symbol(symbol)].scope;
+        if runtime_extern_cached(ctx.tokens[the_token(if x.foreign_name.past > 0 { x.foreign_name } else { some_token(x.token) })].text) { continue; }
+        let scope = sym.scope;
         var plain = true;
         var p = ctx.nodes[the_node(x.a)].first.past;
         while p > 0 { let q = ctx.nodes[ctx.edges[p - 1].value]; if q.a.past == 0 || !plain_type_syntax(the_node(q.a), scope) { plain = false; } p = ctx.edges[p - 1].next.past; }
@@ -356,6 +370,9 @@ fn unused_extern_types() {
 fn prepare_boundary() {
     unused_extern_types();
     now.boundary = has_c_headers() || ctx.goose_unused.len > 0;
+    var crossing: bool[>..<] = [];
+    for spec, i in ctx.specializations { crossing.push(is_extern(i as SpecId) && !runtime_extern_cached(foreign_name(i as SpecId))); }
+    ctx.goose_crossing.append(crossing);
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         if !boundary_extern(id) { continue; }
@@ -418,8 +435,11 @@ fn boundary_typedefs() {
 }
 // A path relative to a directory (both normalized, the directory in
 // as_directory's form), where that can be told from the paths alone: both
-// absolute, or both relative and the directory not above the current one.
-// Else the path as it is.
+// relative, the directory not above the current one; both absolute, the
+// path under the directory (goose's std::filesystem::relative resolves
+// symbolic links, which a path's `..` would cross wrongly from a directory
+// reached through one, as macOS's /tmp; this cannot). Else the path as it
+// is.
 fn relative_to(path: const u8[:], dir: const u8[:]) -> const u8[:] {
     let absolute = path.len > 0 && (path[0] == '/' || (path.len > 1 && path[1] == ':'));
     let dir_absolute = dir.len > 0 && (dir[0] == '/' || (dir.len > 1 && dir[1] == ':'));
@@ -433,7 +453,7 @@ fn relative_to(path: const u8[:], dir: const u8[:]) -> const u8[:] {
     while j < dir.len {
         let start = j;
         while j < dir.len && dir[j] != '/' { j++; }
-        if dir[start..j] == ".." { return path; }
+        if dir[start..j] == ".." || absolute { return path; }
         out.append("../");
         j++;
     }
@@ -471,13 +491,15 @@ fn c_includes() {
 // declare: in goose's C types, as goose writes it (CodeGen::ExternProto).
 fn c_extern_prototypes() {
     var any = false;
+    var written: (const u8[:])[>..<] = [];
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         if !boundary_extern(id) { continue; }
         let name = foreign_name(id);
         var earlier = false;
-        for j in i { if boundary_extern(j as SpecId) && foreign_name(j as SpecId) == name { earlier = true; } }
+        for w in written { if w == name { earlier = true; } }
         if earlier { continue; }
+        written.push(name);
         if !any { emit("\n/* ---- extern prototypes ---- */\n"); any = true; }
         let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
         let result = the_type(spec.result);
