@@ -37,7 +37,7 @@ GOOSE_CRYPTO ?= ../goose-crypto.git
 # The standard library stage 1 reads for the tests: GOOSE_STDLIB, else the
 # host goose's, which goose names among the places it looked for a module
 # it cannot find.
-GOOSE_STDLIB ?= $(shell dir=$$(mktemp -d 2>/dev/null) && printf 'import goose_goose_probe;\nfn main() {}\n' > "$$dir/p.goose" && "$(GOOSE)" check "$$dir/p.goose" 2>&1 | sed -n 's|^ *\(.*\)/goose_goose_probe\.goose$$|\1|p' | tail -n 1; rm -rf "$$dir")
+GOOSE_STDLIB ?= $(shell dir=$$(mktemp -d 2>/dev/null) && printf 'import goose_goose_probe;\nfn main() {}\n' > "$$dir/p.goose" && "$(GOOSE)" check "$$dir/p.goose" 2>&1 | sed -n 's|^ *\(.*\)/goose_goose_probe\.goose$$|\1|p' | while read d; do if [ -f "$$d/std.goose" ]; then echo "$$d"; fi; done | tail -n 1; rm -rf "$$dir")
 NASM  ?= nasm
 GOOSE_ASM_VERSION ?= v0.4.0
 GOOSE_ASM_GIT ?= https://github.com/SorinS/goose-asm.git

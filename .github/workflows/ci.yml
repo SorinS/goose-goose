@@ -8,7 +8,7 @@
 # made against; on macOS its assembly path runs only where Rosetta does,
 # which it finds out itself. cryptotests runs goose-crypto, at the commit
 # tests/cryptotests.baseline was made against, through stage 1, layer by
-# layer, beside goose v2026.6's own verdicts. make bench runs on Linux in
+# layer, beside goose v2026.6's own verdicts, after make frontend. make bench runs on Linux in
 # report-only mode, in one layout: a call is timed to the cycle on a base of
 # about five, so one cycle is 20%, and a shared, unpinned runner cannot hold
 # that still enough to gate on it. The gate (eight layouts) is for a quiet
@@ -124,4 +124,5 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - run: make frontend
       - run: make cryptotests GOOSE_CRYPTO=goose-crypto

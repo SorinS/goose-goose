@@ -1228,7 +1228,7 @@ print as goose prints them (the shortest digits that read back, an f32 by
 its own); default<T>() applies declared field defaults, which it zeroed.
 The front end keeps the bounds checks goose proves at what they were:
 `goose check --claims src/main.goose` keeps 448 of the whole compiler's
-3,156 index checks, as many as on main (2,901), and in the checker,
+3,157 index checks, as many as on main (of 2,901), and in the checker,
 parser, types and generics files none but the parser's two.
 
 ## goose's test suite
@@ -1244,18 +1244,18 @@ programs are rejected, writes build/goosetests/results.tsv, and fails if
 anything in tests/goosetests.baseline is lost; `-update` rewrites it.
 
 At goose 55c1b442 (v2026.7-109), goose-goose accepts 60 of the 1,035
-programs that run and matches goose's output on 53 (46 before the front
-end's growth: floats printed as goose prints them, digit separators, the
-byte-order mark, deprecated, ...), and accepts 90 of the 2,663 rejection
-tests (98 before). Before that it accepted 54 and matched 46, nine of them also with
+programs that run, matches goose's output on 53 and accepts 90 of the
+2,663 rejection tests. Before the front end's growth it accepted 54,
+matched 46 and accepted 98: the growth added floats printed as goose prints
+them, digit separators, the byte-order mark and deprecated, among others,
+and refuses eight rejection tests more. Of the 46, nine also matched with
 assembly (19 functions; four and nine before B2.1, which adds
 codegen/narrow_shift_sign and optimizer/reassoc_discarded_value; B2.2
 adds none, with `-ggflags --all` or without; B2.3 adds
 syntax/namespaces_lib, typing/let_contents, a third function of
 typing/nested_call_depth and optimizer/bce_slice_always_aborts, whose
 assembly path prints the C path's panic, which differs from goose's
-wording). It accepts 98 of the 2,663
-rejection tests. The commonest reasons it rejects a
+wording). The commonest reasons it rejects a
 program are an import of goose's standard library (221: goosetests gives
 stage 1 no GOOSE_STDLIB), variable and limited arrays (95), relative and
 optional references (88) and goose's builtins it lacks (threads, queues,
