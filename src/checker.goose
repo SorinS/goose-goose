@@ -1107,7 +1107,17 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         if ctx.types[raw.ty].kind != T_REFERENCE { error_at(x.token, ".= rebinds references only"); }
         error_at(x.token, "not supported by goose-goose yet: reference rebinding analysis");
     }
-    if ctx.types[dest.ty].size_class >= 2 { error_at(x.token, "not supported by goose-goose yet: whole resizable assignment analysis"); }
+    // A whole resizable array is emptied, then its new contents are built
+    // in its place (spec 4.4): a local variable of the function's own.
+    let whole = ctx.types[dest.ty].size_class == 2;
+    if ctx.types[dest.ty].size_class == SIZE_ROOT { error_at(x.token, "not supported by goose-goose yet: a whole assignment of a root struct"); }
+    if whole && ctx.tokens[x.token].text != "=" { error_at(x.token, "not supported by goose-goose yet: elementwise compound assignment"); }
+    if whole && (!direct || ctx.symbols[place].scope == 0 || ctx.scopes[ctx.symbols[place].scope].function != now.checking_function) {
+        if ctx.symbols[place].scope == 0 {
+            for t in ctx.types { if t.kind == T_INTEGER && t.owner == dest.place && t.part.past == 0 { error_at(x.token, str("cannot assign ", ctx.tokens[ctx.symbols[place].token].text, ": an index type names ", ctx.tokens[ctx.symbols[place].token].text, ", so its length never goes down")); } }
+        }
+        error_at(x.token, "not supported by goose-goose yet: a whole assignment of a resizable array other than a local variable's");
+    }
     if is_index(dest.ty) && ctx.tokens[x.token].text != "=" { error_at(x.token, "an index cannot be computed in place; make one with `as`"); }
     if ctx.symbols[place].flags & 32 != 0 { error_at(x.token, "cannot write a by-value iteration binding"); }
     if tag == N_MEMBER && ctx.nodes[target].field.past > 0 && ctx.fielddefs[the_field(ctx.nodes[target].field)].flags & 1 != 0 { error_at(x.token, "cannot reassign a let field"); }
@@ -1117,6 +1127,7 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
         let op = ctx.tokens[x.token].text;
         let shift = op == "<<=" || op == ">>=";
         let rhs = check_expression(source, scope, if shift { MaybeType {} } else { some_type(dest.ty) });
+        if whole { check_whole_assignment(source, rhs, dest, place, scope, x.token); }
         if !direct { check_stored_view(received(rhs, dest.ty), x.token); }
         // A shift's count is any integer, whatever the shifted type.
         if shift { if ctx.types[decay(rhs).ty].kind != T_INTEGER || ctx.types[dest.ty].kind != T_INTEGER { error_at(x.token, "integer shift operands required"); } }
@@ -1171,6 +1182,64 @@ recursive fn check_assignment(n: NodeId, scope: ScopeId) {
     // Updating an aggregate, or a field or element of one, invalidates a
     // remembered constructor mapping.
     if ctx.types[dest.ty].kind == T_STRUCT || tag == N_MEMBER || tag == N_INDEX { ctx.symbols[place].fields = MaybeEdge {}; }
+}
+// The value of a whole assignment of a local resizable array (spec 4.4),
+// which runs after the old contents are gone, while the new ones are built
+// in their place: a fresh value, a copy, a fixed-size value, or a result a
+// call of several gave (a results variable's, moved); it may not use the
+// array, and the assignment shrinks the array.
+fn check_whole_assignment(source: NodeId, rhs: Value, dest: Value, place: SymbolId, scope: ScopeId, token: TokenId) {
+    let moved = ctx.nodes[source].tag == N_MEMBER && ctx.nodes[source].a.past > 0 && is_results_name(the_node(ctx.nodes[source].a)) && ctx.types[rhs.ty].kind != T_REFERENCE;
+    if !moved && ctx.types[decay(rhs).ty].size_class > 0 && (rhs.place.past > 0 || ctx.types[rhs.ty].kind == T_REFERENCE) { error_at(ctx.nodes[source].token, "nonfixed storage is not copied implicitly; use copy or bind by reference"); }
+    shrink_array(dest, scope, token, false);
+    now.visit++;
+    whole_assignment_uses(source, place, now.visit, MaybeSpec {});
+}
+// What uses the array a whole assignment builds over, in its value: its
+// name, a reference or a holder that may refer to it, a nested function
+// that names either (through, the call of the value that reaches it), or a
+// call into a recursive cycle still being checked, which counts as using
+// every variable in scope.
+recursive fn whole_assignment_uses(n: NodeId, place: SymbolId, visit: i64, through: MaybeSpec) {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNCTION { return; }
+    if x.tag == N_NAME && x.symbol.past > 0 {
+        let s = the_symbol(x.symbol);
+        let k = if ctx.symbols[s].ty.past > 0 { ctx.types[symbol_type(s)].kind } else { T_VOID };
+        let holds = ctx.symbols[s].held == some_symbol(place) && ctx.symbols[s].ty.past > 0 && contains_view(symbol_type(s));
+        if s == place || (k == T_REFERENCE && ctx.symbols[s].root == some_symbol(place)) || holds { whole_use_error(x.token, place, s, through, false); }
+    }
+    if x.tag == N_CALL && x.callee.past > 0 {
+        let callee = the_spec(x.callee);
+        let by = if through.past > 0 { through } else { x.callee };
+        if ctx.specializations[callee].state == 1 { whole_use_error(x.token, place, place, by, true); }
+        // Only a nested function names another function's locals.
+        let body = ctx.specializations[callee].body;
+        if ctx.symbols[ctx.specializations[callee].symbol].scope != 0 && ctx.specializations[callee].visit != visit && body.past > 0 {
+            ctx.specializations[callee].visit = visit;
+            whole_assignment_uses(the_node(body), place, visit, by);
+        }
+    }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 { whole_assignment_uses(the_node(sub), place, visit, through); } }
+    var e = x.first.past;
+    while e > 0 { whole_assignment_uses(ctx.edges[e - 1].value, place, visit, through); e = ctx.edges[e - 1].next.past; }
+}
+// goose's words for a use of the array a whole assignment builds over: of
+// `used` (the array, or what may refer to it), or of a function still
+// being checked, by the value or by a call of it.
+fn whole_use_error(at: TokenId, place: SymbolId, used: SymbolId, through: MaybeSpec, checking: bool) {
+    let array = ctx.tokens[ctx.symbols[place].token].text;
+    let name = ctx.tokens[ctx.symbols[used].token].text;
+    let after = str("that value is built over the old contents of ", array, " (§4.4); build it in a variable of its own, and assign copy() of that");
+    if through.past > 0 {
+        let callee = ctx.tokens[ctx.symbols[ctx.specializations[the_spec(through)].symbol].token].text;
+        let call = str("cannot call ", callee, " in the value assigned to ", array, ": ", callee);
+        if checking { error_at(at, str(call, ", still being checked, may use ", array, ", and ", after)); }
+        if used == place { error_at(at, str(call, " uses ", array, ", and ", after)); }
+        error_at(at, str(call, " uses ", name, ", which may refer to ", array, ", and ", after));
+    }
+    if used == place { error_at(at, str("cannot use ", array, " in the value assigned to ", array, ": ", after)); }
+    error_at(at, str("cannot use ", name, " in the value assigned to ", array, ": ", name, " may refer to ", array, ", and ", after));
 }
 // A variable of the function being checked, declared in its body.
 fn own_local(root: MaybeSymbol) -> bool {

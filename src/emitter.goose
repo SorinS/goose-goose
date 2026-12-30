@@ -340,6 +340,17 @@ recursive fn c_expression(n: NodeId) -> CValue {
     }
     c_statement(n); return no_c_value();
 }
+// Whether an expression may leave itself by a break, a continue or a
+// return (a nested function's are its own).
+recursive fn c_exits(n: NodeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag == N_FUNCTION { return false; }
+    if x.tag == N_BREAK || x.tag == N_CONTINUE || x.tag == N_RETURN { return true; }
+    for sub in [x.a, x.b, x.c] { if sub.past > 0 && c_exits(the_node(sub)) { return true; } }
+    var e = x.first.past;
+    while e > 0 { if c_exits(ctx.edges[e - 1].value) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
 // Makes the array that is alone on its stack an empty one.
 fn c_open_array(array: CValue) {
     emit(str("  ", array.stack, "->top = 0;\n  ", array.code, ".base = ", array.stack, "->base; ", array.code, ".len = 0;\n"));
@@ -605,6 +616,19 @@ recursive fn c_statement(n: NodeId) {
     }
     if x.tag == N_ASSIGN {
         let raw = c_expression(the_node(x.a)); let dest = c_decay(raw); let op = ctx.tokens[x.token].text;
+        // A whole resizable array (a local's, alone on its stack) is emptied,
+        // then its new contents are built in its place (spec 4.4); a value
+        // that may exit partway is built apart first, so that the exit
+        // leaves the array empty.
+        if op == "=" && stacked(dest.ty) && ctx.types[dest.ty].size_class == 2 {
+            c_open_array(dest);
+            if !c_exits(the_node(x.b)) { c_into(the_node(x.b), dest); return; }
+            let apart = c_array_temp(dest.ty); c_open_array(apart);
+            c_into(the_node(x.b), apart);
+            let view = c_view(apart);
+            emit(str("  gg_append(", c_reference(dest), ", (", view, ").data, (", view, ").len, sizeof(", c_type(the_type(element_type(dest.ty))), "));\n"));
+            return;
+        }
         if op == "=" { c_into(the_node(x.b), dest); return; }
         if op == ".=" { let rhs = c_expression(the_node(x.b)); emit(str("  ", raw.code, " = ", c_reference(rhs), ";\n")); return; }
         let old = snapshot(dest);
