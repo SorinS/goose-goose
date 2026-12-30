@@ -53,7 +53,9 @@ struct Field {
     slot: i64,
     next: MaybeField = MaybeField {},
 }
-struct Scope { parent: MaybeScope, function: MaybeSpec, depth: i64 }
+// A scope's symbols are chained from its latest, `last`, through each one's
+// `earlier`, so that a lookup walks its own scope's alone.
+struct Scope { parent: MaybeScope, function: MaybeSpec, depth: i64, last: SymbolEnd = 0 as SymbolEnd }
 struct Symbol {
     token: TokenId,
     ns: MaybeToken,
@@ -79,6 +81,8 @@ struct Symbol {
     // bound to a writable reference (spec 3.1).
     adapted: bool = false,
     written: MaybeToken = MaybeToken {},
+    // The symbol of the same scope added before it (Scope's chain).
+    earlier: SymbolEnd = 0 as SymbolEnd,
 }
 
 // The first scope and the first type, which register_declarations makes.
@@ -183,13 +187,22 @@ fn scope_new(parent: MaybeScope, function: MaybeSpec) -> ScopeId {
     return id as ScopeId;
 }
 fn find_symbol(token: TokenId, ns: MaybeToken, scope: ScopeId, kind: i64) -> MaybeSymbol {
-    var i = ctx.symbols.len;
+    var i = ctx.scopes[scope].last;
     while i > 0 {
-        i--;
-        let s = ctx.symbols[i];
-        if s.scope == scope && (kind == 0 || s.kind == kind) && same_name(s.token, token) && (scope != 0 || same_namespace(s.ns, ns)) { return some_symbol(i as SymbolId); }
+        let s = ctx.symbols[i - 1];
+        if (kind == 0 || s.kind == kind) && same_name(s.token, token) && (scope != 0 || same_namespace(s.ns, ns)) { return MaybeSymbol { i }; }
+        i = s.earlier;
     }
     return MaybeSymbol {};
+}
+// A symbol added to the table and to its scope's chain.
+fn add_symbol(symbol: Symbol) -> SymbolId {
+    var s = symbol;
+    s.earlier = ctx.scopes[symbol.scope].last;
+    ctx.symbols.push(s);
+    let added = ctx.symbols.len as SymbolEnd;
+    ctx.scopes[symbol.scope].last = added;
+    return (added - 1) as SymbolId;
 }
 fn lookup(n: NodeId, scope: ScopeId, kind: i64) -> MaybeSymbol {
     let x = ctx.nodes[n];
@@ -217,9 +230,7 @@ fn lookup(n: NodeId, scope: ScopeId, kind: i64) -> MaybeSymbol {
 fn register_symbol(token: TokenId, ns: MaybeToken, kind: i64, decl: MaybeNode, scope: ScopeId, flags: i64) -> SymbolId {
     let previous = find_symbol(token, ns, scope, kind).past;
     if previous > 0 && !(kind == 3 && ctx.symbols[previous - 1].kind == 3) { error_at(token, "name already declared in this scope"); }
-    let id = ctx.symbols.len;
-    ctx.symbols.push(Symbol { token: token, ns: ns, kind: kind, decl: decl, scope: scope, flags: flags });
-    return id as SymbolId;
+    return add_symbol(Symbol { token: token, ns: ns, kind: kind, decl: decl, scope: scope, flags: flags });
 }
 fn register_declarations() {
     scope_new(MaybeScope {}, MaybeSpec {});

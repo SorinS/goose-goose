@@ -691,8 +691,7 @@ fn temporary_value(n: NodeId, value: Value, scope: ScopeId) -> Value {
     var v = value;
     if (ctx.types[v.ty].kind != T_ARRAY && ctx.types[v.ty].kind != T_STRUCT) || v.place.past > 0 { return v; }
     let temporary_scope = scope_new(some_scope(scope), now.checking_function);
-    ctx.symbols.push(Symbol { token: ctx.nodes[n].token, ns: MaybeToken {}, kind: 4, decl: some_node(n), scope: temporary_scope, ty: some_type(v.ty), state: 2 });
-    v.root = MaybeSymbol { ctx.symbols.len as SymbolEnd };
+    v.root = some_symbol(add_symbol(Symbol { token: ctx.nodes[n].token, ns: MaybeToken {}, kind: 4, decl: some_node(n), scope: temporary_scope, ty: some_type(v.ty), state: 2 }));
     if ctx.nodes[n].tag != N_CALL || ctx.nodes[n].builtin == 27 { v.readonly = true; }
     return v;
 }
@@ -1590,10 +1589,8 @@ recursive fn read_only_formatter(id: SpecId, ty: TypeId, token: TokenId) -> Spec
     if pt.kind != T_REFERENCE || pt.flags & 1 != 0 { return id; }
     // A call of two arguments, an out and the value, both checked already.
     let scope = scope_new(some_scope(global_scope()), MaybeSpec {});
-    ctx.symbols.push(Symbol { token: token, ns: MaybeToken {}, kind: 4, decl: MaybeNode {}, scope: scope, ty: some_type(text_type()), state: 2 });
-    let out_place = MaybeSymbol { ctx.symbols.len as SymbolEnd };
-    ctx.symbols.push(Symbol { token: token, ns: MaybeToken {}, kind: 4, decl: MaybeNode {}, scope: scope, ty: some_type(ty), state: 2 });
-    let value_place = MaybeSymbol { ctx.symbols.len as SymbolEnd };
+    let out_place = some_symbol(add_symbol(Symbol { token: token, ns: MaybeToken {}, kind: 4, decl: MaybeNode {}, scope: scope, ty: some_type(text_type()), state: 2 }));
+    let value_place = some_symbol(add_symbol(Symbol { token: token, ns: MaybeToken {}, kind: 4, decl: MaybeNode {}, scope: scope, ty: some_type(ty), state: 2 }));
     let call = node(N_CALL, token);
     ctx.nodes[call].a = some_node(node(N_NAME, ctx.symbols[symbol].token));
     let out = node(N_NAME, token);
