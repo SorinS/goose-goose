@@ -4100,6 +4100,9 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     // arguments of the calls, rsp 16-byte aligned at each call.
     now.flow_out = if now.flow_max_args > 6 { now.flow_max_args - 6 } else { 0 };
     now.flow_frame = 8 * (now.flow_slots + now.flow_out) + now.flow_area + 8 * now.flow_spills;
+    // (The spill slots the measuring run took; the code written takes no
+    // more, or it stays in C: its frame would be short.)
+    let framed_spills = now.flow_spills;
     if now.flow_calls > 0 && (8 + 8 * pushed_count() + now.flow_frame) % 16 != 0 { now.flow_frame = now.flow_frame + 8; }
     // The file.
     let start = ctx.asm_text.len;
@@ -4156,6 +4159,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         let fits = assemble_block(b, now.opt_first, ret, b == entry);
         if !fits { ok = false; }
     }
+    if now.flow_spills > framed_spills { ok = false; }
     now.cur_block = -1;
     now.asm_eliminable = false;
     if has_epilogue() {
