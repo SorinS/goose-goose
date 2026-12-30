@@ -61,6 +61,10 @@ root struct Compiler {
     asm_candidates: AsmCandidate[>..<] = [],
     asm_callees: SpecId[>..<] = [],
     slot_held: i64[>..<] = [],
+    // B2.5: the constant each register is known to hold (reg_known), in a
+    // block of a function with control flow.
+    reg_value: u64[>..<] = [],
+    reg_known: bool[>..<] = [],
     asm_buffer_p: i64[>..<] = [],
     // B2.5: statements run in C for assembly (flow.goose's islands), the
     // locals each reads, and those of the function being lowered and of

@@ -82,14 +82,17 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
     // What writes the flags forgets the comparison they held (flow mode's
     // reuse of a comparison by a second cmov, setcc or jcc).
     if !(mnemonic == "mov" || mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd" || mnemonic == "lea" || mnemonic == "push" || mnemonic == "pop" || (mnemonic.len > 4 && mnemonic[..4] == "cmov") || (mnemonic.len > 3 && mnemonic[..3] == "set") || mnemonic[0] == 'j') { now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; now.flags_arith = -1; }
-    // A register the instruction writes no longer holds a slot's value.
+    // A register the instruction writes no longer holds a slot's value, nor
+    // a constant it was known to hold.
     if ctx.slot_held.len == 16 {
         if mnemonic == "call" || mnemonic == "div" || mnemonic == "mul" || mnemonic == "idiv" || mnemonic == "cqo" || mnemonic == "cdq" {
-            for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] { ctx.slot_held[r] = -1; }
+            for r in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] { ctx.slot_held[r] = -1; if ctx.reg_known.len == 16 { ctx.reg_known[r] = false; } }
         } else if !(mnemonic == "cmp" || mnemonic == "test" || mnemonic == "push" || mnemonic[0] == 'j' || mnemonic == "ret" || mnemonic == "nop") {
             var k = 0;
             while k < operands.len && operands[k] != ',' { k++; }
-            slot_forget(register_number(operands[..k]));
+            let w = register_number(operands[..k]);
+            slot_forget(w);
+            if w >= 0 && w < 16 && ctx.reg_known.len == 16 { ctx.reg_known[w] = false; }
         }
     }
     if mnemonic.len > 3 && mnemonic[..3] == "set" { now.flow_setcc++; }
@@ -731,9 +734,33 @@ fn hints(first: i64, last: i64, parameters: i64) {
 // the 64-bit field (movabsq) where it does not.
 fn load_constant(value: u64, r: i64) {
     // A function with control flow zeroes with xor where no flags are live.
-    if value == 0 && now.flow_mode && !now.flags_live { x86("xor", str(x86_register(r, 32), ", ", x86_register(r, 32))); set_bits(r, value_bits(0, 32)); return; }
-    if value <= 4294967295 { x86("mov", str(x86_register(r, 32), ", ", value)); set_bits(r, value_bits(value, 32)); }
-    else { x86("mov", str(x86_register(r, 64), ", ", value as! i64)); set_bits(r, value_bits(value, 64)); }
+    if value == 0 && now.flow_mode && !now.flags_live { x86("xor", str(x86_register(r, 32), ", ", x86_register(r, 32))); set_bits(r, value_bits(0, 32)); known_constant(r, 0); return; }
+    if value <= 4294967295 { x86("mov", str(x86_register(r, 32), ", ", value)); set_bits(r, value_bits(value, 32)); known_constant(r, value); return; }
+    // B2.5: a 64-bit constant no 32-bit immediate holds, within 2^31 of one a
+    // register is known to hold in a block: lea of that register, 7 bytes for
+    // movabs's 10, which takes two of the µop cache's slots (spills'
+    // keep_params: its inlined leaf's x * K, read with a * 3 and b * 5, gives
+    // K + 3 and K + 5, which GCC derives one from the other).
+    if now.flow_mode && ctx.reg_known.len == 16 && !immediate_fits(value, 64) {
+        for q in [RAX, RCX, RDX, RBX, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15] {
+            if !ctx.reg_known[q] || (q == RBP && !now.flow_rbp) { continue; }
+            let delta = value - ctx.reg_value[q];
+            if delta != 0 && immediate_fits(delta, 64) {
+                lea(r, 64, q, -1, 1, delta as! i64);
+                set_bits(r, value_bits(value, 64));
+                known_constant(r, value);
+                return;
+            }
+        }
+    }
+    x86("mov", str(x86_register(r, 64), ", ", value as! i64)); set_bits(r, value_bits(value, 64));
+    known_constant(r, value);
+}
+// Register r holds constant c (zero-extended), in a block of flow mode.
+fn known_constant(r: i64, c: u64) {
+    if !now.flow_mode { return; }
+    while ctx.reg_known.len < 16 { ctx.reg_known.push(false); ctx.reg_value.push(0); }
+    ctx.reg_known[r] = true; ctx.reg_value[r] = c;
 }
 // The register an operand is in at instruction i: its own, or for a
 // constant one it is loaded into for i alone, of the bits an operation
@@ -2556,6 +2583,8 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     now.flags_from = -1; now.flags_logic = -1; now.flags_key = ""; now.flags_arith = -1;
     while ctx.slot_held.len < 16 { ctx.slot_held.push(-1); }
     for r in 16 { ctx.slot_held[r] = -1; }
+    while ctx.reg_known.len < 16 { ctx.reg_known.push(false); ctx.reg_value.push(0); }
+    for r in 16 { ctx.reg_known[r] = false; }
     // B2.5: at the entry, a register argument whose variable lives in a slot
     // (entry_moves stored it there) is still in its register, unless the
     // entry's moves gave that register to another parameter: read from it,
