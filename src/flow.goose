@@ -1523,7 +1523,8 @@ fn flow_wide_scan() -> bool {
                 let base = now.opt_first;
                 if base < 0 { continue; }
                 var live: bool[>..<] = [];
-                for v0 in (base as ValueId)..(t + 1) { live.push(false); }
+                let top = t as i64;
+                for v0 in base..(top + 1) { live.push(false); }
                 var k = live.len - 1;
                 while k >= 0 {
                     let x = ctx.ir_values[(base + k) as ValueId];

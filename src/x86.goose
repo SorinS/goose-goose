@@ -3918,7 +3918,8 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     flow_analyze();
     // B2.6: the loops' 64-bit constants in registers (flow.goose's FlowWide):
     // one not hoisted yet lowers the function again.
-    if flow_wide_scan() { flow_live(); }
+    let scanned = flow_wide_scan();
+    if scanned { flow_live(); }
     if now.flow_sroa_retry { return false; }
     var fo = now.flow_order; let fv = now.flow_vars;
     let cl = flow_needs_cl();

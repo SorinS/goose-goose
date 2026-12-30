@@ -1706,10 +1706,9 @@ fn list_latency(x: IrValue) -> i64 {
 struct ListItem { height: i64 = 0, done: bool = false, work: bool = false, finish: i64 = 0 }
 fn list_schedule(first: i64, last: i64) {
     if first < 0 || last <= first || last >= ctx.ir_values.len { return; }
-    let f = first as ValueId;
     let l = last as ValueId;
     var items: ListItem[>..<] = [];
-    for v0 in f..l { items.push(ListItem {}); }
+    for v0 in first..last { items.push(ListItem {}); }
     // Each value's longest path to the end: its readers' (with theirs)
     // and its own latency, from the end back.
     var k = items.len;
