@@ -82,6 +82,13 @@ root struct Compiler {
     // (flow.goose's loc_in; empty where every variable keeps its own), and
     // the blocks' counts of predecessors.
     flow_loc: i64[>..<] = [],
+    // B2.6: the outermost loops of the function being lowered, the 64-bit
+    // constants hoisted before them (flow.goose's FlowLoop and FlowWide),
+    // and the constants a loop's optimized blocks load, while they are
+    // counted (flow_wide_scan).
+    flow_loops: FlowLoop[>..<] = [],
+    flow_wides: FlowWide[>..<] = [],
+    wide_reads: WideRead[>..<] = [],
 }
 var ctx = Compiler {};
 

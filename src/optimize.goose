@@ -1603,6 +1603,9 @@ fn optimize_block(b: i64) -> ValueId {
     // A struct result's second eightbyte (memory.goose).
     var tb = MaybeValue {};
     if t.op == IR_RETURN && t.b.past > 0 { tb = some_value(rebuilt(the_value(t.b))); }
+    // B2.6: the 64-bit constants hoisted before the loop read from their
+    // registers (flow.goose's FlowWide).
+    wide_substitute(b, now.opt_first);
     i = first;
     while i < last {
         let x = ctx.ir_values[i];

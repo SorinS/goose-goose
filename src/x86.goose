@@ -2755,6 +2755,9 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             ctx.ir_values[i].home = r;
             if entry && v.parameter >= 0 { set_bits(r, argument_bits(v)); }
             else { set_bits(r, v.facts); }
+            // B2.6: a hoisted constant's register holds it (load_constant's
+            // lea of a constant near it).
+            if v.hoisted && r >= 0 { known_constant(r, v.hoist_value); }
         }
         // A call's result, in rax: nothing is known above its bits (a C
         // callee need not extend a 32-bit result).
@@ -3366,7 +3369,9 @@ fn flow_calls_kept(id: SpecId) -> bool {
 fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     // B2.4: a local array kept in variables that a use sends to the frame
     // (flow_sroa_fail) is lowered again from the start, with it there.
+    // B2.6: and a loop's 64-bit constant to hoist (flow_wide_scan).
     ctx.flow_memory_syms.resize(0);
+    ctx.flow_wides.resize(0);
     now.flow_no_residency = false;
     var taken = false;
     var tries = 0;
@@ -3433,10 +3438,15 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     if !lowered { return false; }
     flow_constants();
     flow_analyze();
+    // B2.6: the loops' 64-bit constants in registers (flow.goose's FlowWide):
+    // one not hoisted yet lowers the function again.
+    if flow_wide_scan() { flow_live(); }
+    if now.flow_sroa_retry { return false; }
     var fo = now.flow_order; let fv = now.flow_vars;
     let cl = flow_needs_cl();
     let colored = flow_color(cl);
     if !colored { return false; }
+    flow_wide_used();
     // B2.5: a crowded loop's variables at its blocks' edges (flow_residency).
     let planned = flow_residency();
     if now.asm_x & 4 != 0 { flow_dump(ctx.tokens[ctx.symbols[ctx.specializations[id].symbol].token].text); }

@@ -167,6 +167,7 @@ const FLOW_VARIABLES = 512;
 struct VarSet { w: u64[8] = [0; 8] }
 fn vs_has(s: VarSet, v: i64) -> bool { let k = v - now.flow_vars; return (s.w[k >> 6] >> (k & 63)) & 1 != 0; }
 fn vs_with(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; t.w[k >> 6] |= (1 as u64) << (k & 63); return t; }
+fn vs_without(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; t.w[k >> 6] &= ~((1 as u64) << (k & 63)); return t; }
 fn vs_union(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] |= b.w[k]; } return t; }
 fn vs_minus(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] &= ~b.w[k]; } return t; }
 fn vs_meets(a: VarSet, b: VarSet) -> bool { for k in 8 { if a.w[k] & b.w[k] != 0 { return true; } } return false; }
@@ -200,6 +201,10 @@ struct IrVariable {
     // B2.5: how many of a crowded loop's blocks read or keep it, where two
     // or more do (flow_residency).
     reads: i64 = 0,
+    // B2.6: one of an outermost loop's placeholders for a 64-bit constant
+    // (FlowWide), and the constant it holds once filled.
+    hoisted: bool = false,
+    hoist_value: u64 = 0,
 }
 // A value of the open block kept for after a call that a later operand
 // makes: a constant (variable -1) is made again, anything else is a
@@ -1391,6 +1396,7 @@ recursive fn flow_hoist_in(part: MaybeNode, mark: i64, room: i64) -> i64 {
 // flow_unhoist after the loop.
 fn flow_hoist(n: NodeId, a: MaybeNode, b: MaybeNode) -> i64 {
     let mark = ctx.flow_hoists.len;
+    flow_wide_open(n);
     let vmark = ctx.flow_variant.len;
     flow_variants(some_node(n));
     var room = 4;
@@ -1400,6 +1406,201 @@ fn flow_hoist(n: NodeId, a: MaybeNode, b: MaybeNode) -> i64 {
     return mark;
 }
 fn flow_unhoist(mark: i64) { ctx.flow_hoists.resize(mark); }
+
+// ---- B2.6: 64-bit constants in registers across a loop ------------------------
+
+// A 64-bit constant no immediate holds, which an outermost loop's optimized
+// code reads as an operand (the factor of an imul, an addend, a mask), is
+// loaded at each turn (`mov r, imm64`) unless a register holds it for the
+// whole loop. The lowering notes each outermost loop (FlowLoop: its node,
+// and its blocks, from..to but its exit), and flow_wide_scan counts the
+// constants its optimized blocks load (wide_operand) before the registers
+// are chosen; a constant not hoisted yet (FlowWide, at most FLOW_WIDES a
+// loop, the most loaded first) sends the function to be lowered again
+// (flow_sroa_retry), now with each hoisted constant written into a
+// variable of its own before its loop. Such a variable is live where a
+// block loads its constant, takes a register after every other variable,
+// or none (flow_color: then the constant stays where it is), and those
+// blocks read it in place of the constant (optimize_block's
+// wide_substitute). A function whose loops load no such constant is
+// lowered as before. fnv's and mix's main loaded their inlined leaves'
+// constants on every turn: the lowering hoisted only the loop's own
+// expressions (flow_hoist_in), and flow_constants made its 64-bit
+// constants constants again.
+struct FlowLoop { node: NodeId, from: i64, to: i64 = -1, exit: i64 = -1 }
+struct FlowWide { node: NodeId, constant: u64, variable: i64 = -1, from: i64 = -1, to: i64 = -1, exit: i64 = -1, used: bool = false }
+// A constant a loop's block loads, as flow_wide_scan counts them.
+struct WideRead { at: BlockId, constant: u64 }
+const FLOW_WIDES = 6;
+// The outermost loop n starting now: noted, and the constants hoisted for
+// it written in the open block, before it.
+fn flow_wide_open(n: NodeId) {
+    if now.flow_depth != 0 || !flow_open() || now.flow_failed { return; }
+    ctx.flow_loops.push(FlowLoop { node: n, from: ctx.ir_blocks.len });
+    for w in 0..ctx.flow_wides.len {
+        if ctx.flow_wides[w].node != n { continue; }
+        let v = flow_hidden(64, false);
+        ctx.ir_vars[v].hoisted = true;
+        ctx.ir_vars[v].hoist_value = ctx.flow_wides[w].constant;
+        flow_write(v, flow_constant(64, false, ctx.flow_wides[w].constant));
+        ctx.flow_wides[w].variable = v;
+        ctx.flow_wides[w].from = ctx.ir_blocks.len;
+    }
+}
+// The end of the outermost loop being lowered: its blocks are those made
+// since it started, but its exit.
+fn flow_wide_close(exit: i64) {
+    if now.flow_depth != 0 || ctx.flow_loops.len == 0 { return; }
+    let k = ctx.flow_loops.len - 1;
+    if ctx.flow_loops[k].to >= 0 { return; }
+    ctx.flow_loops[k].to = ctx.ir_blocks.len; ctx.flow_loops[k].exit = exit;
+    let n = ctx.flow_loops[k].node;
+    for w in 0..ctx.flow_wides.len {
+        if ctx.flow_wides[w].node == n && ctx.flow_wides[w].variable >= 0 { ctx.flow_wides[w].to = ctx.ir_blocks.len; ctx.flow_wides[w].exit = exit; }
+    }
+}
+// A lowering starts: no loop noted, no hoisted constant written yet (the
+// constants to hoist, ctx.flow_wides, are the function's, kept from one
+// lowering to the next).
+fn flow_wide_reset() {
+    ctx.flow_loops.resize(0);
+    for w in 0..ctx.flow_wides.len { ctx.flow_wides[w].variable = -1; ctx.flow_wides[w].used = false; ctx.flow_wides[w].to = -1; }
+}
+// Whether operand o of value x of an optimized block is a constant the
+// backend loads into a register for it: + - * & | ^ of 64 bits, of a
+// constant no immediate holds and (a product) none decomposed into shifts
+// and leas (optimize.goose's decomposed).
+fn wide_operand(x: IrValue, o: MaybeValue) -> bool {
+    if o.past == 0 || x.bits != 64 { return false; }
+    if !(x.op == IR_ADD || x.op == IR_SUB || x.op == IR_MUL || x.op == IR_AND || x.op == IR_OR || x.op == IR_XOR) { return false; }
+    let y = ctx.ir_values[the_value(o)];
+    if y.op != IR_CONST || immediate_fits(y.constant, 64) { return false; }
+    return !(x.op == IR_MUL && product_decomposes(y.constant));
+}
+// Whether a 64-bit product by c is decomposed (decomposed's forms of a
+// constant no immediate holds): m * 2^k for m of 3, 5 or 9, 2^k - 1,
+// 2^k + 1, or 1 - 2^k; or a power of two, a shift.
+fn product_decomposes(c: u64) -> bool {
+    let v = c as! i64;
+    if v == -9223372036854775807 - 1 { return true; }
+    let a = if v < 0 { 0 - v } else { v };
+    if power_of_two(a) { return true; }
+    if v < 0 { return a >= 7 && power_of_two(a + 1); }
+    for m in [3, 5, 9] { if a % m == 0 && power_of_two(a / m) && a / m >= 2 { return true; } }
+    return power_of_two(a + 1) || power_of_two(a - 1);
+}
+// Each outermost loop's optimized blocks, before the registers are chosen:
+// the constants they load (wide_operand). One the loop does not hoist yet,
+// of the FLOW_WIDES it loads most, is hoisted from the next lowering on
+// (flow_sroa_retry); each block that loads a hoisted one reads its
+// variable (its `uses`), so that the liveness makes it live through the
+// loop from its write before the loop. False where no block reads one.
+fn flow_wide_scan() -> bool {
+    if ctx.flow_loops.len == 0 { return false; }
+    // (No block's own places yet: flow_residency makes them later.)
+    ctx.flow_loc.resize(0);
+    var any = false;
+    for l in 0..ctx.flow_loops.len {
+        let lp = ctx.flow_loops[l];
+        ctx.wide_reads.resize(0);
+        if lp.to > lp.from {
+            for b in lp.from..lp.to {
+                if b == lp.exit || !ctx.ir_blocks[b].reached || ctx.ir_blocks[b].first < 0 { continue; }
+                now.cur_block = b;
+                let t = optimize_block(b);
+                // The values the block's roots read (the optimizer leaves
+                // some it replaced: next_byte's 64-bit product, narrowed).
+                let base = now.opt_first;
+                let top = t as i64;
+                var live: bool[>..<] = [];
+                for j0 in base..(top + 1) { live.push(false); }
+                var i = top;
+                while i >= base {
+                    let x = ctx.ir_values[i];
+                    if x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || i == top { live[i - base] = true; }
+                    if live[i - base] {
+                        for o in [x.a, x.b, x.c] { if o.past > 0 && the_value(o) >= base { live[the_value(o) - base] = true; } }
+                        for o in [x.a, x.b] { if wide_operand(x, o) { ctx.wide_reads.push(WideRead { at: b as BlockId, constant: ctx.ir_values[the_value(o)].constant }); } }
+                    }
+                    i--;
+                }
+            }
+            now.cur_block = -1;
+        }
+        // The constants it loads most, each hoisted from the next lowering
+        // on, as many as FLOW_WIDES.
+        var hoisted = 0;
+        for w in ctx.flow_wides { if w.node == lp.node { hoisted++; } }
+        while hoisted < FLOW_WIDES {
+            var best = -1; var most = 0;
+            for r in 0..ctx.wide_reads.len {
+                let c = ctx.wide_reads[r].constant;
+                var taken = false;
+                for w in ctx.flow_wides { if w.node == lp.node && w.constant == c { taken = true; } }
+                if taken { continue; }
+                var count = 0;
+                for r2 in ctx.wide_reads { if r2.constant == c { count++; } }
+                if count > most { most = count; best = r; }
+            }
+            if best < 0 { break; }
+            ctx.flow_wides.push(FlowWide { node: lp.node, constant: ctx.wide_reads[best].constant });
+            now.flow_sroa_retry = true;
+            hoisted++;
+        }
+        // The blocks that load a constant hoisted in this lowering read its
+        // variable.
+        for w in ctx.flow_wides {
+            if w.node != lp.node || w.variable < 0 { continue; }
+            for r in ctx.wide_reads { if r.constant == w.constant { ctx.ir_blocks[r.at].uses = vs_with(ctx.ir_blocks[r.at].uses, w.variable); any = true; } }
+        }
+    }
+    return any;
+}
+// The hoisted constants that found a register, which the blocks read.
+fn flow_wide_used() {
+    for w in 0..ctx.flow_wides.len {
+        let v = ctx.flow_wides[w].variable;
+        ctx.flow_wides[w].used = v >= 0 && ctx.ir_vars[v].register >= 0;
+    }
+}
+// A hoisted constant that found no register: live nowhere, so that its
+// constant stays a constant in each block (wide_variable finds it unused).
+fn flow_wide_drop(v: i64) {
+    let fb = now.flow_blocks;
+    for b in fb..ctx.ir_blocks.len {
+        ctx.ir_blocks[b].live_in = vs_without(ctx.ir_blocks[b].live_in, v);
+        ctx.ir_blocks[b].live_out = vs_without(ctx.ir_blocks[b].live_out, v);
+        ctx.ir_blocks[b].uses = vs_without(ctx.ir_blocks[b].uses, v);
+    }
+}
+// Whether block b reads hoisted constant c from its register (flow_color
+// gave it one): its variable, else -1.
+fn wide_variable(b: i64, c: u64) -> i64 {
+    for w in ctx.flow_wides {
+        if !w.used || b < w.from || b >= w.to || b == w.exit { continue; }
+        if w.constant == c { return w.variable; }
+    }
+    return -1;
+}
+// The optimized values of block b from `first` on, each operand a hoisted
+// constant (wide_operand) read from its placeholder's register instead.
+fn wide_substitute(b: i64, first: i64) {
+    if ctx.flow_wides.len == 0 { return; }
+    let end = ctx.ir_values.len;
+    var i = first;
+    while i < end {
+        let x = ctx.ir_values[i];
+        if wide_operand(x, x.a) {
+            let v = wide_variable(b, ctx.ir_values[the_value(x.a)].constant);
+            if v >= 0 { ctx.ir_values[i].a = some_value(block_leaf(v - now.flow_vars)); }
+        }
+        if wide_operand(x, x.b) {
+            let v = wide_variable(b, ctx.ir_values[the_value(x.b)].constant);
+            if v >= 0 { ctx.ir_values[i].b = some_value(block_leaf(v - now.flow_vars)); }
+        }
+        i++;
+    }
+}
 
 // The control that `continue` reaches: the innermost loop's.
 fn flow_again() -> i64 {
@@ -1543,6 +1744,7 @@ recursive fn flow_statement_at(n: NodeId) {
         flow_condition(the_node(x.a), body, exit);
         now.flow_depth--;
         ctx.flow_hoists.resize(hmark);
+        flow_wide_close(exit);
         flow_enter(exit);
         return;
     }
@@ -1561,6 +1763,7 @@ recursive fn flow_statement_at(n: NodeId) {
         if flow_open() { flow_jump(body); }
         now.flow_depth--;
         ctx.flow_hoists.resize(hmark);
+        flow_wide_close(exit);
         flow_enter(exit);
         return;
     }
@@ -1706,6 +1909,7 @@ recursive fn flow_for(n: NodeId) {
         }
         now.flow_depth--;
         ctx.flow_hoists.resize(hmark);
+        flow_wide_close(exit);
         flow_enter(exit);
         return;
     }
@@ -1772,6 +1976,7 @@ recursive fn flow_for(n: NodeId) {
     }
     now.flow_depth--;
     ctx.flow_hoists.resize(hmark);
+    flow_wide_close(exit);
     flow_enter(exit);
 }
 // B2.4: `for x in s` and `for x, i in s` over a slice (a slice variable) or
@@ -1824,6 +2029,7 @@ recursive fn flow_for_each(n: NodeId) {
     flow_variants(some_node(n));
     let steady = array || !flow_is_variant(the_symbol(ctx.nodes[over].symbol), vmark);
     ctx.flow_variant.resize(vmark);
+    flow_wide_open(n);
     let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
     ctx.ir_blocks[body].header = true;
     ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
@@ -1852,6 +2058,7 @@ recursive fn flow_for_each(n: NodeId) {
         flow_each_test(over, array, t.count, index, body, exit);
     }
     now.flow_depth--;
+    flow_wide_close(exit);
     flow_enter(exit);
 }
 // The test of a for-each loop: the index below the iterable's length, a
@@ -1912,7 +2119,7 @@ fn flow_function(id: SpecId) -> bool {
     }
     now.flow_blocks = ctx.ir_blocks.len as BlockEnd; now.flow_vars = ctx.ir_vars.len as VarEnd; now.flow_names = ctx.flow_names.len;
     now.flow_controls = ctx.flow_controls.len; now.flow_failed = false; now.flow_block = -1; now.flow_assigned = ctx.flow_assigned.len;
-    ctx.flow_hoists.resize(0); ctx.flow_variant.resize(0);
+    ctx.flow_hoists.resize(0); ctx.flow_variant.resize(0); flow_wide_reset();
     ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0); ctx.flow_call_slots.resize(0); ctx.flow_islands.resize(0);
     now.flow_base_var = -1; now.flow_calls = 0; now.flow_divides = false; now.flow_helpers = 0; now.flow_max_args = 0;
     now.flow_fields = ctx.flow_fields.len; ctx.flow_struct_values.resize(0);
@@ -2073,6 +2280,13 @@ fn flow_analyze() {
         }
         ctx.ir_blocks[b].uses = uses; ctx.ir_blocks[b].defs = defs;
     }
+    flow_live();
+}
+// The variables live into and out of each block reached, from what each
+// reads before it assigns and what it assigns (B2.6: run again once the
+// hoisted constants' readers are known, flow_wide_fill).
+fn flow_live() {
+    let first = now.flow_blocks; let limit = ctx.ir_blocks.len;
     var changed = true;
     while changed {
         changed = false;
@@ -2109,7 +2323,7 @@ fn flow_constants() {
     let count = ctx.ir_vars.len - now.flow_vars;
     for k in 0..count {
         let v = now.flow_vars + k;
-        if ctx.ir_vars[v].parameter >= 0 { continue; }
+        if ctx.ir_vars[v].parameter >= 0 || ctx.ir_vars[v].hoisted { continue; }
         var seen = false; var same = true; var c = 0 as u64;
         for b in fb..ctx.ir_blocks.len {
             let blk = ctx.ir_blocks[b];
@@ -2222,11 +2436,16 @@ fn flow_color(cl: bool) -> bool {
     // through a loop unread (the block's pointers) takes a slot first.
     var order: i64[>..<] = [];
     for q in 0..count { order.push(q); }
+    // B2.6: a hoisted constant (flow_wide_fill) is no variable the crowding
+    // counts: it takes a register after all of them, or none.
+    var hoisted = VarSet {};
+    let fv0 = now.flow_vars;
+    for v in fv0..ctx.ir_vars.len { if ctx.ir_vars[v].hoisted { hoisted = vs_with(hoisted, v); } }
     var crowded = false;
     for b in fb..ctx.ir_blocks.len {
         if !ctx.ir_blocks[b].reached { continue; }
         var live = 0;
-        for w in 8 { live += popcount(ctx.ir_blocks[b].live_in.w[w] | ctx.ir_blocks[b].live_out.w[w]); }
+        for w in 8 { live += popcount((ctx.ir_blocks[b].live_in.w[w] | ctx.ir_blocks[b].live_out.w[w]) & ~hoisted.w[w]); }
         if live > 14 { crowded = true; }
     }
     now.flow_rbp = crowded;
@@ -2271,6 +2490,12 @@ fn flow_color(cl: bool) -> bool {
             p++;
         }
     }
+    // The hoisted constants last, in order: every other variable's register
+    // is the one it had without them.
+    var moved: i64[>..<] = [];
+    for q in 0..count { if !ctx.ir_vars[fv0 + order[q]].hoisted { moved.push(order[q]); } }
+    for q in 0..count { if ctx.ir_vars[fv0 + order[q]].hoisted { moved.push(order[q]); } }
+    for q in 0..count { order[q] = moved[q]; }
     // B2.5: where in each block each variable's kept value is computed
     // (def_at, -1 where the block keeps none), and where the block last reads
     // its value at the start (read_at), by the lowering's order of values; a
@@ -2408,6 +2633,7 @@ fn flow_color(cl: bool) -> bool {
                 if n >= now.flow_budget { pick = -1; }
             }
             if pick >= 0 { ctx.ir_vars[v].register = pick; }
+            else if x.hoisted { flow_wide_drop(v); }
             else if x.stack_param < 0 {
                 // A stack slot of its own (none is shared).
                 ctx.ir_vars[v].slot = now.flow_slots;
