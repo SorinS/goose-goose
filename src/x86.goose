@@ -3483,7 +3483,11 @@ fn flow_loops_why() -> const u8[:] {
             i++;
         }
     }
-    if tests > 1 { return "eligibility: a loop that branches but to go round again"; }
+    // (B2.6: one test for each loop; a short loop unrolled is two loops, its
+    // remainder's and its unrolled turns', flow_unrolled.)
+    var headers = 0;
+    for k in fo..ctx.flow_order.len { if ctx.ir_blocks[ctx.flow_order[k]].header { headers++; } }
+    if tests > headers { return "eligibility: a loop that branches but to go round again"; }
     if !recurrence { return "eligibility: a loop of sums or reductions the C compilers close or vectorize"; }
     // And a loop of few instructions a turn moves only where it runs many
     // turns: the C compilers unroll a short loop, close an affine recurrence
@@ -3499,7 +3503,7 @@ fn flow_loops_why() -> const u8[:] {
         let blk = ctx.ir_blocks[ctx.flow_order[k]];
         if blk.header { loops++; if blk.trips < 65536 { long_runs = false; } }
     }
-    if now.loop_insns < 24 * loops && !long_runs { return "eligibility: a loop of few instructions a turn and few turns, which the C compilers unroll or close"; }
+    if now.loop_insns < 24 * loops && !long_runs && now.asm_x & 2048 == 0 { return "eligibility: a loop of few instructions a turn and few turns, which the C compilers unroll or close"; }
     return "";
 }
 // Whether a variable kept by `keep` in a loop's block changes by a

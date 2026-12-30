@@ -342,7 +342,9 @@ struct Progress {
     // each function's blocks and registers on stderr (flow_dump), 128 no
     // per-block places of a crowded loop's variables (flow_residency), 256
     // the cost of each lowering of a function whose block did not fit, on
-    // stderr (B2.6's flow_assemble_tries).
+    // stderr (B2.6's flow_assemble_tries), 1024 no short loop unrolled
+    // (flow_unroll_factor), 2048 the loop rule's size condition lifted (for
+    // timing the loops it keeps).
     asm_x: i64 = 0,
     // B2.6: spills inside a block (x86.goose's spill_victim) allowed, and
     // not now (a block's end); the most spill slots a block of the chosen

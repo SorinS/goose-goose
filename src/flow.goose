@@ -1823,6 +1823,137 @@ fn flow_unrollable(body: MaybeNode, trips: u64) -> bool {
     if flow_has_jump(body) || flow_has_loop(body) { return false; }
     return estimate_nodes(body) * (trips as! i64) <= UNROLL_NODES;
 }
+// ---- B2.6: short loops unrolled ----------------------------------------------
+
+// A counted loop of a short straight body (no break, continue or return,
+// no loop, call or memory in it, and few nodes) is unrolled, as clang
+// unrolls one, where its trips are not few and known (then it is unrolled
+// whole, flow_unrollable) nor many and known (2^16 or more: the loop rule
+// takes it as it is): the turns' overhead (the count's decrement and test)
+// is paid once for u copies, the copies' moves of variables that rotate
+// go, and the optimizer folds an affine step's copies into one (countdown's
+// range_u32, h * K + 1 eight times: one imul and one add, as clang's). The
+// factor u, 8 or 4, or 0 for none.
+fn flow_unroll_factor(body: MaybeNode, lo: ValueId, hi: ValueId, signed: bool) -> i64 {
+    if now.asm_x & 1024 != 0 { return 0; }
+    if flow_has_jump(body) || flow_has_loop(body) || !flow_unroll_shape(body) { return 0; }
+    let l = ctx.ir_values[lo]; let h = ctx.ir_values[hi];
+    if l.op == IR_CONST && h.op == IR_CONST && flow_trips(l.constant, h.constant, signed) >= 65536 { return 0; }
+    let size = estimate_nodes(body);
+    if size <= 16 { return 8; }
+    if size <= 40 { return 4; }
+    return 0;
+}
+// Whether part holds no call the lowering would not inline straight (a
+// call ends a block), no element or field (memory: the loop rule keeps
+// such loops in C, where the C compilers vectorize them), no `match` and
+// no nested function.
+recursive fn flow_unroll_shape(part: MaybeNode) -> bool {
+    if part.past == 0 { return true; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_FUNCTION || x.tag == N_INDEX || x.tag == N_MEMBER || x.tag == N_MATCH { return false; }
+    if x.tag == N_CALL {
+        if x.builtin != 0 || x.callee.past == 0 { return false; }
+        let id = the_spec(x.callee);
+        if !flow_inlinable(id) || !inline_straight(id) { return false; }
+    }
+    if !flow_unroll_shape(x.a) || !flow_unroll_shape(x.b) || !flow_unroll_shape(x.c) { return false; }
+    var e = x.first.past;
+    while e > 0 { if !flow_unroll_shape(some_node(ctx.edges[e - 1].value)) { return false; } e = ctx.edges[e - 1].next.past; }
+    return true;
+}
+// The loop of `body` from lo to hi (bits of the binding's type, signed or
+// not) unrolled u times (a power of two): `count` (a hidden 64-bit
+// variable) holds hi - lo, the turns where lo < hi; `index` (-1 for none) is
+// the binding's variable, which each copy adds 1 to. As clang lays it out:
+// the remainder of the count by u first, a turn at a time, then u turns at
+// a time; each a counted loop of its own, which counts down. Where the
+// count is known, the remainder's turns are copies, and a loop of no turns
+// is none.
+fn flow_unrolled(body: NodeId, count: i64, index: i64, lo: ValueId, hi: ValueId, signed: bool, u: i64) {
+    now.flow_new = true;
+    let lc = ctx.ir_values[lo]; let hc = ctx.ir_values[hi];
+    let known = lc.op == IR_CONST && hc.op == IR_CONST;
+    let trips = if known { flow_trips(lc.constant, hc.constant, signed) } else { -1 };
+    var shift = 0 as u64;
+    while ((1 as i64) << shift) < u { shift++; }
+    let exit = flow_new_block();
+    if known && trips == 0 { flow_jump(exit); flow_enter(exit); return; }
+    let rem = flow_hidden(64, false);
+    let big = flow_hidden(64, false);
+    // The remainder: its turns' count and the big turns'. (A test that goes
+    // to it is the loop's own, as one to a counted loop's header.)
+    let pre = flow_new_block();
+    ctx.ir_blocks[pre].counted = true;
+    if !known {
+        let runs = flow_compare(IR_LT, lo, hi);
+        if ctx.ir_values[runs].op == IR_CONST { flow_jump(if ctx.ir_values[runs].constant != 0 { pre } else { exit }); }
+        else { flow_end(IR_BRANCH, some_value(runs), pre, exit); }
+    } else { flow_jump(pre); }
+    flow_enter(pre);
+    if !flow_open() { flow_enter(exit); return; }
+    if known { flow_write(big, mem_constant64((trips / u) as! u64)); }
+    else {
+        flow_write(rem, ir_value(IrValue { op: IR_AND, bits: 64, signed: false, a: some_value(flow_read(count)), b: some_value(mem_constant64((u - 1) as! u64)) }));
+        flow_write(big, ir_value(IrValue { op: IR_SHR, bits: 64, signed: false, a: some_value(flow_read(count)), b: some_value(mem_constant64(shift)) }));
+    }
+    let mguard = flow_new_block();
+    if known {
+        // A known remainder: its copies, straight.
+        for k in (trips % u) {
+            if !flow_open() || now.flow_failed { break; }
+            flow_into(body, FLOW_DISCARD);
+            if index >= 0 && flow_open() { flow_unroll_step(index); }
+        }
+        flow_jump(mguard);
+    } else {
+        let rbody = flow_new_block(); let rlatch = flow_new_block();
+        ctx.ir_blocks[rbody].header = true; ctx.ir_blocks[rbody].counted = true;
+        ctx.ir_blocks[rbody].depth = now.flow_depth + 1; ctx.ir_blocks[rlatch].depth = now.flow_depth + 1;
+        flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, flow_read(rem), mem_constant64(0))), rbody, mguard);
+        now.flow_depth++;
+        flow_enter(rbody);
+        flow_into(body, FLOW_DISCARD);
+        if index >= 0 && flow_open() { flow_unroll_step(index); }
+        flow_enter(rlatch);
+        if flow_open() {
+            let left = ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(flow_read(rem)), b: some_value(mem_constant64(1)) });
+            flow_write(rem, left);
+            flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, left, mem_constant64(0))), rbody, mguard);
+        }
+        now.flow_depth--;
+    }
+    // u turns at a time.
+    flow_enter(mguard);
+    if !flow_open() { flow_enter(exit); return; }
+    if known && trips / u == 0 { flow_jump(exit); flow_enter(exit); return; }
+    let mbody = flow_new_block(); let mlatch = flow_new_block();
+    ctx.ir_blocks[mbody].header = true; ctx.ir_blocks[mbody].counted = true;
+    ctx.ir_blocks[mbody].depth = now.flow_depth + 1; ctx.ir_blocks[mlatch].depth = now.flow_depth + 1;
+    if known { ctx.ir_blocks[mbody].trips = trips / u; flow_jump(mbody); }
+    else { flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, flow_read(big), mem_constant64(0))), mbody, exit); }
+    now.flow_depth++;
+    flow_enter(mbody);
+    for k in u {
+        if !flow_open() || now.flow_failed { break; }
+        flow_into(body, FLOW_DISCARD);
+        if index >= 0 && flow_open() { flow_unroll_step(index); }
+    }
+    flow_enter(mlatch);
+    if flow_open() {
+        let left = ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(flow_read(big)), b: some_value(mem_constant64(1)) });
+        flow_write(big, left);
+        flow_end(IR_BRANCH, some_value(flow_compare(IR_NE, left, mem_constant64(0))), mbody, exit);
+    }
+    now.flow_depth--;
+    flow_wide_close(exit);
+    flow_enter(exit);
+}
+// The binding's index one more, after a copy of an unrolled body.
+fn flow_unroll_step(index: i64) {
+    let x = ctx.ir_vars[index];
+    flow_write(index, ir_value(IrValue { op: IR_ADD, bits: x.bits, signed: x.signed, a: some_value(flow_read(index)), b: some_value(flow_constant(x.bits, x.signed, 1)) }));
+}
 // `for i in lo..hi` and `for i in n` (lo 0): the index a hidden variable of
 // the binding's type T, which holds every value from lo to hi and so stays
 // exact in T, where goose-goose's C counts in int64 and compares with hi's
@@ -1889,6 +2020,13 @@ recursive fn flow_for(n: NodeId) {
         flow_hoist(n, x.c, MaybeNode {});
         let count = flow_hidden(64, false);
         flow_write(count, ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(ir_convert_to(h0, 64, signed)), b: some_value(ir_convert_to(l0, 64, signed)) }));
+        // B2.6: a short straight body, unrolled (flow_unrolled).
+        let u = flow_unroll_factor(x.c, l0, h0, signed);
+        if u > 1 {
+            flow_unrolled(the_node(x.c), count, -1, l0, h0, signed, u);
+            ctx.flow_hoists.resize(hmark);
+            return;
+        }
         let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
         ctx.ir_blocks[body].header = true; ctx.ir_blocks[body].counted = true;
         ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;
@@ -1959,6 +2097,17 @@ recursive fn flow_for(n: NodeId) {
     else { bound_variable = flow_hidden(wbits, signed); flow_write(bound_variable, h); }
     let hmark = ctx.flow_hoists.len;
         flow_hoist(n, x.c, MaybeNode {});
+    // B2.6: a short straight body, unrolled (flow_unrolled), the binding's
+    // index added to after each copy.
+    let l1 = ir_convert_to(the_value(lo), bits, signed); let h1 = ir_convert_to(the_value(hi), bits, signed);
+    let u = flow_unroll_factor(x.c, l1, h1, signed);
+    if u > 1 {
+        let count = flow_hidden(64, false);
+        flow_write(count, ir_value(IrValue { op: IR_SUB, bits: 64, signed: false, a: some_value(ir_convert_to(h1, 64, signed)), b: some_value(ir_convert_to(l1, 64, signed)) }));
+        flow_unrolled(the_node(x.c), count, index, l1, h1, signed, u);
+        ctx.flow_hoists.resize(hmark);
+        return;
+    }
     let body = flow_new_block(); let latch = flow_new_block(); let exit = flow_new_block();
     ctx.ir_blocks[body].header = true; ctx.ir_blocks[body].counted = true;
     ctx.ir_blocks[body].depth = now.flow_depth + 1; ctx.ir_blocks[latch].depth = now.flow_depth + 1;

@@ -318,6 +318,19 @@ recursive fn gather(v: ValueId, count: u64, fam: i64, root: bool, mark: i64) {
         gather(the_value(x.b), if x.op == IR_SUB { 0 - count } else { count }, fam, false, mark);
         return;
     }
+    // B2.6: in a sum, a product by a constant of a sum read only there that
+    // holds a product by a constant itself is that sum's terms, counted the
+    // constant times more: an affine step unrolled, s = 3s + (i + k) eight
+    // times, gathers into 6561s, a multiple of i and a constant (loops'
+    // for_u8, as clang folds it), where each copy took a lea and an add.
+    if fam == IR_ADD && x.op == IR_MUL && x.b.past > 0 && ctx.ir_values[the_value(x.b)].op == IR_CONST && x.a.past > 0 {
+        let a = the_value(x.a);
+        let y = ctx.ir_values[a];
+        if family(y.op) == IR_ADD && y.uses == 1 && y.bits == x.bits && y.signed == x.signed && (product_term(y.a) || product_term(y.b)) {
+            gather(a, count * ctx.ir_values[the_value(x.b)].constant, fam, true, mark);
+            return;
+        }
+    }
     var n = rebuilt(v);
     var k = count;
     // In a sum, a multiple of a value is that value counted more times.
@@ -331,6 +344,12 @@ recursive fn gather(v: ValueId, count: u64, fam: i64, root: bool, mark: i64) {
         n = the_value(y.a);
     }
     gather_term(n, k, x.uses == 1, mark);
+}
+// Whether old value o is a product by a constant (a * c, a << c).
+fn product_term(o: MaybeValue) -> bool {
+    if o.past == 0 { return false; }
+    let y = ctx.ir_values[the_value(o)];
+    return (y.op == IR_MUL || y.op == IR_SHL) && y.b.past > 0 && ctx.ir_values[the_value(y.b)].op == IR_CONST;
 }
 // Term n counted k times more among the terms after `mark`.
 fn gather_term(n: ValueId, k: u64, alone: bool, mark: i64) {
