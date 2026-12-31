@@ -1,7 +1,7 @@
 # goose-goose's bootstrap on Linux x86-64 and macOS arm64, with goose's
 # v2026.6 release (checked against its SHA256SUMS) as the host compiler, and
 # on Linux the differential test of the assembly backend, whose NASM files
-# goose-asm assembles (make builds v0.5.0 from its tag), with line tables
+# goose-asm assembles (make builds v1.0.0 from its tag), with line tables
 # and unwind information, and run there natively. goosetests runs goose's
 # own test suite through stage 1, at the goose commit
 # tests/goosetests.baseline was made against, on Linux with the assembly

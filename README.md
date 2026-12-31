@@ -29,7 +29,7 @@ make clean
 The host compiler is `GOOSE` (default `goose` on the PATH), the C compiler
 `CC` (default `cc`), and `GO` runs the tools in tests/. The assembler is
 `ASM`, `goose-asm` on every platform (`GOOSE_ASM` names its binary; by
-default `make` builds build/goose-asm from goose-asm's v0.5.0 tag,
+default `make` builds build/goose-asm from goose-asm's v1.0.0 tag,
 `GOOSE_ASM_VERSION` and `GOOSE_ASM_GIT`), with DWARF line tables and
 unwind information (`-g -F dwarf --cfi`), so that debuggers, profilers and
 C++ exceptions walk through the assembly: ELF on Linux (`-f elf64`), and

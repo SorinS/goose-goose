@@ -21,7 +21,7 @@
 #
 # The backend writes NASM text, which ASM assembles: goose-asm, the default
 # everywhere (GOOSE_ASM, its binary, by default build/goose-asm, which make
-# builds from goose-asm's GOOSE_ASM_VERSION, v0.5.0, cloned from
+# builds from goose-asm's GOOSE_ASM_VERSION, v1.0.0, cloned from
 # GOOSE_ASM_GIT), with DWARF line tables (-g -F dwarf) and unwind
 # information (--cfi): as ELF on Linux, and on an Intel Mac as Mach-O (-asm
 # macho), where global symbols take a leading underscore and the C links it
@@ -47,7 +47,7 @@ GOOSE_CRYPTO ?= ../goose-crypto.git
 # it cannot find.
 GOOSE_STDLIB ?= $(shell dir=$$(mktemp -d 2>/dev/null) && printf 'import goose_goose_probe;\nfn main() {}\n' > "$$dir/p.goose" && "$(GOOSE)" check "$$dir/p.goose" 2>&1 | sed -n 's|^ *\(.*\)/goose_goose_probe\.goose$$|\1|p' | while read d; do if [ -f "$$d/std.goose" ]; then echo "$$d"; fi; done | tail -n 1; rm -rf "$$dir")
 NASM  ?= nasm
-GOOSE_ASM_VERSION ?= v0.5.0
+GOOSE_ASM_VERSION ?= v1.0.0
 GOOSE_ASM_GIT ?= https://github.com/SorinS/goose-asm.git
 GOOSE_ASM ?= $(BUILD)/goose-asm
 GG_LINES ?= --lines
