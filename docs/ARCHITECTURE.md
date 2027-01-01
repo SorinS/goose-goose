@@ -439,7 +439,7 @@ The rule: a function moves to assembly only if it is at least as fast as
 the C compilers' code for it. Otherwise it stays in C, where clang or GCC
 optimize it as today, so the program can't get slower.
 
-The design for choosing among legal writings of a function, the rule set, and the loop that uses the CPU models as a pruner and the gate as the arbiter, is in `OPTIMIZATION.md`.
+The design for choosing among legal writings of a function, the rule set, and the loop that uses the CPU models as a pruner and the gate as the arbiter, is in `OPTIMIZATION.md`. The research behind the design is in `docs/OPTIMIZATION-RESEARCH.md`.
 
 ### What the backend does today
 

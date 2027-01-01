@@ -5,7 +5,7 @@ AArch64 assembly directly, with each step checked in Lean.
 docs/ARCHITECTURE.md describes the whole pipeline, from Goose source to a
 binary whose assembly is proved, and how each step is checked, debugged,
 profiled and optimized.
-`docs/OPTIMIZATION.md` is the design for making that assembly faster.
+`docs/OPTIMIZATION.md` is the design for making that assembly faster, and `docs/OPTIMIZATION-RESEARCH.md` is the research behind that design.
 
 It began as goose's own bootstrap fixture, `test/goose_in_goose` (see
 NOTICE): a compiler for a subset of the language that parses, type-checks,
