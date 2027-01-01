@@ -41,7 +41,7 @@ fn numbered(v: IrValue) -> ValueId {
     if v.op == IR_UDIV || v.op == IR_UMOD { cost = 20; }
     if v.op == IR_MLOAD { cost = 5; }
     if v.op == IR_MSTORE || v.op == IR_CHECK { cost = 0; }
-    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD || v.op == IR_FRAME { cost = 0; }
+    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD || v.op == IR_FRAME || v.op == IR_GLOBAL { cost = 0; }
     if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
     var w = v;
     w.depth = depth + cost;
@@ -985,8 +985,10 @@ recursive fn rebuilt(v: ValueId) -> ValueId {
     if x.map.past > 0 { return the_value(x.map); }
     var n = v;
     if x.op == IR_CONST { n = constant(x.bits, x.signed, x.constant); }
-    // A frame area's address (B2.4): numbered by its offset.
+    // A frame area's address (B2.4): numbered by its offset; and (B3)
+    // gg_globals' at an offset.
     else if x.op == IR_FRAME { n = numbered(IrValue { op: IR_FRAME, bits: 64, signed: false, constant: x.constant }); }
+    else if x.op == IR_GLOBAL { n = numbered(IrValue { op: IR_GLOBAL, bits: 64, signed: false, constant: x.constant }); }
     else if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK { n = rebuilt_memory(v); }
     else if x.op == IR_SELECT {
         let c = rebuilt(the_value(x.c)); let a = rebuilt(the_value(x.a));
@@ -1043,6 +1045,13 @@ recursive fn rebuilt_memory(v: ValueId) -> ValueId {
                 y.a = base.a; y.b = base.b; y.index = 1;
             }
         }
+    }
+    // A base of gg_globals at an offset (B3: a reference to a global, an
+    // inlined callee's): gg_globals at 0, the offset in the displacement, so
+    // that every place of gg_globals has one base.
+    if (x.op == IR_MLOAD || x.op == IR_MSTORE) && y.a.past > 0 && ctx.ir_values[the_value(y.a)].op == IR_GLOBAL && ctx.ir_values[the_value(y.a)].constant != 0 {
+        let disp = (y.constant as! i64) + (ctx.ir_values[the_value(y.a)].constant as! i64);
+        if disp >= -2147483648 && disp <= 2147483647 { y.constant = disp as! u64; y.a = some_value(numbered(IrValue { op: IR_GLOBAL, bits: 64, signed: false, constant: 0 })); }
     }
     // An index q << k: q at a scale 2^k times larger, up to 8 (from_array:
     // [rdi+rsi*4]); an index q + c: q, the displacement c times the scale

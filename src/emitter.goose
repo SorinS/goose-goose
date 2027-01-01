@@ -997,8 +997,52 @@ fn c_point_results(results: CValue, receivers: MaybeNode) {
         f = ctx.fielddefs[id].next.past;
     }
 }
+// B3: gg_globals' bytes for difftest's random calls, as runs of a count and a
+// kind: i of an integer (any bits), b of a boolean (0 or 1), - of anything
+// else (pointers, the dummy, padding), which difftest leaves as they are;
+// up to the first global of a layout the backend does not know.
+fn c_global_kinds() {
+    emit("/* gg_globals bytes:");
+    var at = 0;
+    for g, i in ctx.symbols {
+        if g.kind != 2 || g.scope != 0 { continue; }
+        let off = global_offset(i as SymbolId);
+        if off < 0 { break; }
+        if off > at { emit(str(" ", off - at, "-")); }
+        // A `let` whose value the checker knows is that constant in the
+        // assembly (B2.4): its bytes stay as the C initializes them.
+        let k = ctx.types[the_type(g.ty)].kind;
+        if g.known && (k == T_INTEGER || k == T_BOOL) { emit(str(" ", c_layout_size(the_type(g.ty), 0), "-")); }
+        else { c_type_kinds(the_type(g.ty), 0); }
+        at = off + c_layout_size(the_type(g.ty), 0);
+    }
+    emit(" */\n");
+}
+recursive fn c_type_kinds(ty: TypeId, depth: i64) {
+    let t = ctx.types[ty];
+    if t.kind == T_BOOL { emit(" 1b"); return; }
+    if t.kind == T_INTEGER && ir_bits(ty) > 0 { emit(str(" ", t.bytes, "i")); return; }
+    if depth < 8 && t.kind == T_STRUCT && t.size_class == 0 && t.first.past > 0 && !is_tuple(ty) && c_layout_size(ty, 0) > 0 {
+        var f = t.first.past;
+        while f > 0 { c_type_kinds(ctx.fielddefs[f - 1].ty, depth + 1); f = ctx.fielddefs[f - 1].next.past; }
+        return;
+    }
+    if depth < 8 && t.kind == T_ARRAY && t.flags == 0 && t.count > 0 && t.element.past > 0 {
+        let e = the_type(t.element);
+        if ctx.types[e].kind == T_INTEGER && ir_bits(e) > 0 { emit(str(" ", t.count * ctx.types[e].bytes, "i")); return; }
+        if ctx.types[e].kind == T_BOOL { emit(str(" ", t.count, "b")); return; }
+        if t.count <= 64 { for k in t.count { c_type_kinds(e, depth + 1); } return; }
+    }
+    emit(str(" ", c_layout_size(ty, 0), "-"));
+}
 fn c_frames() {
-    emit("static struct {\n  unsigned char dummy;\n");
+    // B3: where a function in assembly reads or writes a global variable,
+    // gg_globals has external linkage, its type a name for offsetof, and a
+    // comment gives its bytes' kinds (difftest's random globals); each
+    // offset the assembly takes is asserted below.
+    let shared_globals = now.asm_helpers & (1 << HELPER_GLOBALS) != 0;
+    if shared_globals { c_global_kinds(); emit("struct gg_globals {\n  unsigned char dummy;\n"); }
+    else { emit("static struct {\n  unsigned char dummy;\n"); }
     for s, i in ctx.symbols { if s.kind == 2 && s.scope == 0 { emit(str("  ", c_type(the_type(s.ty)), " ", c_name(i as SymbolId), ";\n")); } }
     // A global `let` of a value the checker knows holds it from the start
     // (the program's start assigns it again): the assembly reads it as that
@@ -1015,6 +1059,12 @@ fn c_frames() {
     }
     if !first { emit(" }"); }
     emit(";\n");
+    if shared_globals {
+        for g, i in ctx.symbols {
+            let off = global_offset(i as SymbolId);
+            if off >= 0 { emit(str("_Static_assert(offsetof(struct gg_globals, ", c_name(i as SymbolId), ") == ", off, ", \"gg_globals: the offset of ", c_name(i as SymbolId), " the assembly takes\");\n")); }
+        }
+    }
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         if ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)].flags & 2 != 0 || shared(id) != id { continue; }

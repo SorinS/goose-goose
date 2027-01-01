@@ -137,6 +137,10 @@ root struct Compiler {
     goose_crossing: bool[>..<] = [],
     goose_runtime_names: (const u8[:])[>..<] = [],
     goose_runtime_known: bool[>..<] = [],
+    // B3: each symbol's byte offset in the C's gg_globals, -1 for one that is
+    // no global variable or comes after one of a layout the backend does not
+    // know (memory.goose's global_layout).
+    global_offsets: i64[>..<] = [],
 }
 var ctx = Compiler {};
 
@@ -376,6 +380,9 @@ struct Progress {
     flags_arith: i64 = -1,
     flags_arith_width: i64 = 0,
     flow_rodata: bool = false,
+    // B3: the function being lowered reads or writes a global variable, in
+    // the C's gg_globals (memory.goose's mem_global).
+    flow_globals: bool = false,
     flow_unrolled: bool = false,
     flow_narrow_inline: bool = false,
     // `--lines`: %line before each run of instructions from one Goose line.

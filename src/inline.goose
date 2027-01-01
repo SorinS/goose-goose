@@ -330,6 +330,8 @@ recursive fn flow_address_of(n: NodeId, inline: bool) -> FlowCarry {
             if inline { return FlowCarry { variable: -3, value: flow_name_index(the_symbol(x.symbol)) }; }
             flow_sroa_fail(view.root); return FlowCarry { variable: -4 };
         }
+        // A global variable (B3, --all): gg_globals at its offset.
+        if now.flow_all && view.variable < 0 && global_variable(the_symbol(x.symbol)) { return FlowCarry { variable: -2, value: mem_global(global_offset(the_symbol(x.symbol))) }; }
         return FlowCarry { variable: -4 };
     }
     if x.tag == N_MEMBER || x.tag == N_INDEX {

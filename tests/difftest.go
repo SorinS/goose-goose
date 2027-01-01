@@ -49,6 +49,13 @@
 // (cdqe, cwde, cbw) and `xchg` (its operands swapped), so that the bytes
 // decode to the program the file says.
 //
+// B3: a function that reads or writes a global variable (goose-goose's
+// `--all` alone takes one) declares `extern gg_globals`, the C's struct of
+// the globals, and addresses it `[rel gg_globals]` or `[rel
+// gg_globals+n]`, as clang addresses a global, which the check takes as an
+// element's address; no call or jump names it. Graken's reader does not
+// take that form yet.
+//
 // The `// asm:` lines of a program name the functions that must come out
 // as assembly, and none other may, so that a function falling back to C
 // fails the test rather than making it vacuous.
@@ -405,7 +412,29 @@ var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 // What an assembly function may call (B2.2): another goose function, or
 // one of the runtime's helpers the C defines with external linkage. The
 // panic of a zero divisor does not return, and may end the file.
-var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_island_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds)$`)
+var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_island_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds|gg_globals)$`)
+
+// B3: the data an assembly function may name, which it reads and writes and
+// never calls: the C's gg_globals, as `[rel gg_globals]` or `[rel
+// gg_globals+n]` (n below 2^31).
+var dataExterns = map[string]bool{"gg_globals": true}
+var globalsAddressPattern = regexp.MustCompile(`^\[rel gg_globals(?:\+([1-9][0-9]{0,9}))?\]$`)
+
+func globalsAddress(o string, externs map[string]bool) (bool, error) {
+	m := globalsAddressPattern.FindStringSubmatch(o)
+	if m == nil {
+		return false, nil
+	}
+	if !externs["gg_globals"] {
+		return true, fmt.Errorf("%s: gg_globals, which no extern line declares", o)
+	}
+	if m[1] != "" {
+		if n, err := strconv.ParseUint(m[1], 10, 64); err != nil || n >= 1<<31 {
+			return true, fmt.Errorf("%s: the displacement is out of range", o)
+		}
+	}
+	return true, nil
+}
 
 // The panic paths' calls, which do not return: of a zero divisor, and
 // (B2.3) of an index and a slice's bounds.
@@ -908,6 +937,10 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 		if !mnemonicPattern.MatchString(mnemonic) {
 			return "", nil, fmt.Errorf("%s: %q: bad mnemonic", path, line)
 		}
+		// B3: no call or jump of data.
+		if (mnemonic == "jmp" || mnemonic == "call") && dataExterns[rest] {
+			return "", nil, fmt.Errorf("%s: %q: %s is data, not a function", path, line, rest)
+		}
 			// A call: of a name the file declares extern, or of its own.
 		if mnemonic == "jmp" && externs[rest] {
 			if !allowedForms["jmp\tlabel"] {
@@ -976,14 +1009,22 @@ func checkAssembly(path string, allowedForms map[string]bool) (string, []string,
 					continue
 				}
 				if strings.HasPrefix(o, "[") && strings.HasSuffix(o, "]") && mnemonic == "lea" {
-					if err := parseAddress(o, saved); err != nil {
+					if ok, err := globalsAddress(o, externs); ok {
+						if err != nil {
+							return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
+						}
+					} else if err := parseAddress(o, saved); err != nil {
 						return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
 					}
 					ops = append(ops, operand{text: o, mem: true})
 					continue
 				}
 				if m := heapPattern.FindStringSubmatch(o); m != nil {
-					if err := parseAddress(m[2], saved); err != nil {
+					if ok, err := globalsAddress(m[2], externs); ok {
+						if err != nil {
+							return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
+						}
+					} else if err := parseAddress(m[2], saved); err != nil {
 						return "", nil, fmt.Errorf("%s: %q: %v", path, line, err)
 					}
 					bits := map[string]int{"": 0, "byte": 8, "word": 16, "dword": 32, "qword": 64}[m[1]]
@@ -1252,7 +1293,7 @@ func modelResult(result, v string) string {
 // the buffers must hold the same bytes (unless both panicked) and every
 // canary must be whole. A struct result in rax and rdx, or written where the
 // hidden pointer points (`{Nm}`), is compared by its N bytes.
-func abiProgram(sigs []signature, types string) string {
+func abiProgram(sigs []signature, types string, runs []globalRun) string {
 	var b strings.Builder
 	b.WriteString(`#include <stdint.h>
 #include <stdio.h>
@@ -1307,8 +1348,11 @@ static int canaries(int k, long n) {
 static const long lengths[] = {0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127};
 static long pick_length(void) { uint64_t r = next(); return (r & 1) ? (long)(next() % 128) : lengths[(r >> 1) % (sizeof lengths / sizeof lengths[0])]; }
 `)
+	if runs != nil {
+		b.WriteString(globalsProgram(runs))
+	}
 	for _, sig := range sigs {
-		b.WriteString(abiCheckFunction(sig))
+		b.WriteString(abiCheckFunction(sig, runs != nil))
 	}
 	b.WriteString("int main(int argc, char **argv) {\n\tlong calls = argc > 1 ? atol(argv[1]) : 1000;\n\tint bad = 0;\n")
 	for _, sig := range sigs {
@@ -1339,7 +1383,7 @@ func memoryKind(goose string) (kind string, n int, inMemory bool) {
 }
 
 // One function's check of (d).
-func abiCheckFunction(sig signature) string {
+func abiCheckFunction(sig signature, globals bool) string {
 	var b strings.Builder
 	n := len(sig.params) - 1
 	resKind, resBytes, resMemory := memoryKind(sig.gooseResult)
@@ -1364,6 +1408,12 @@ func abiCheckFunction(sig signature) string {
 		}
 	}
 	var setup, typed, format, show, after []string
+	// B3: both programs' globals the same random integers and booleans
+	// before the calls, and the same after them unless both panicked.
+	if globals {
+		setup = append(setup, "globals_fill();")
+		after = append(after, "if (!got_panic && !want_panic && !globals_same()) memory_bad = 1;")
+	}
 	buffers := 0
 	for k := 0; k <= n; k++ {
 		if k == n {
@@ -1505,7 +1555,7 @@ func abiCheckFunction(sig signature) string {
 		// A struct is its bytes: the same, or not.
 		fmt.Fprintf(&b, "\t\tgot = want = 0;\n\t\tif (memcmp(got_bytes, want_bytes, %d)) { got = 1; want = 2; }\n", resBytes)
 	}
-	fmt.Fprintf(&b, "\t\tif ((got_panic != want_panic || (!got_panic && got != want) || memory_bad) && bad++ < 3) printf(\"%s(%s) gives %%#llx%%s in the bits of rax it promises, its C %%#llx%%s%%s\\n\"%s, (unsigned long long)got, got_panic ? \" (a panic)\" : \"\", (unsigned long long)want, want_panic ? \" (a panic)\" : \"\", memory_bad ? \"; the memory differs, or a canary is broken\" : \"\");\n",
+	fmt.Fprintf(&b, "\t\tif ((got_panic != want_panic || (!got_panic && got != want) || memory_bad) && bad++ < 3) printf(\"%s(%s) gives %%#llx%%s in the bits of rax it promises, its C %%#llx%%s%%s\\n\"%s, (unsigned long long)got, got_panic ? \" (a panic)\" : \"\", (unsigned long long)want, want_panic ? \" (a panic)\" : \"\", memory_bad ? \"; the memory or the globals differ, or a canary is broken\" : \"\");\n",
 		sig.sym, strings.Join(format, ", "), strings.Join(show, ""))
 	b.WriteString("\t}\n\treturn bad;\n}\n")
 	return b.String()
@@ -1527,6 +1577,72 @@ func typeSection(cText string) string {
 	return cText[start : start+end]
 }
 
+// B3: gg_globals' bytes as goose-goose's C describes them where a function
+// in assembly reads or writes a global variable (emitter.goose's
+// c_global_kinds): runs of a count and a kind, i an integer's bytes, b a
+// boolean's, - anything else. Nil where the C has no such comment.
+type globalRun struct {
+	n    int
+	kind byte
+}
+
+var globalKindsPattern = regexp.MustCompile(`(?m)^/\* gg_globals bytes:((?: [0-9]+[ib-])*) \*/$`)
+
+func globalRuns(cText string) []globalRun {
+	m := globalKindsPattern.FindStringSubmatch(cText)
+	if m == nil {
+		return nil
+	}
+	runs := []globalRun{}
+	for _, f := range strings.Fields(m[1]) {
+		n, err := strconv.Atoi(f[:len(f)-1])
+		if err != nil {
+			return nil
+		}
+		runs = append(runs, globalRun{n, f[len(f)-1]})
+	}
+	return runs
+}
+
+// (d)'s globals: before each call, the same random bits in both programs'
+// gg_globals (the assembly's, h.c's, and its C's, c.c's) wherever its bytes
+// are an integer's, 0 or 1 where they are a boolean's, the rest as it is;
+// after both calls (unless both panicked) those bytes must be the same.
+func globalsProgram(runs []globalRun) string {
+	var b strings.Builder
+	b.WriteString("extern void *gg_test_globals_h(void);\nextern void *gg_test_globals_c(void);\nextern unsigned long gg_test_globals_size(void);\n")
+	b.WriteString("static const struct { unsigned long n; char kind; } global_runs[] = {")
+	for k, r := range runs {
+		if k > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "{%d, '%c'}", r.n, r.kind)
+	}
+	if len(runs) == 0 {
+		b.WriteString("{0, '-'}")
+	}
+	b.WriteString(`};
+static void globals_fill(void) {
+	unsigned char *h = gg_test_globals_h(), *c = gg_test_globals_c();
+	unsigned long size = gg_test_globals_size(), at = 0;
+	for (unsigned long r = 0; r < sizeof global_runs / sizeof global_runs[0]; r++)
+		for (unsigned long k = 0; k < global_runs[r].n && at < size; k++, at++) {
+			if (global_runs[r].kind == 'i') { unsigned char v = (unsigned char)next(); h[at] = v; c[at] = v; }
+			else if (global_runs[r].kind == 'b') { unsigned char v = (unsigned char)(next() & 1); h[at] = v; c[at] = v; }
+		}
+}
+static int globals_same(void) {
+	unsigned char *h = gg_test_globals_h(), *c = gg_test_globals_c();
+	unsigned long size = gg_test_globals_size(), at = 0;
+	for (unsigned long r = 0; r < sizeof global_runs / sizeof global_runs[0]; r++)
+		for (unsigned long k = 0; k < global_runs[r].n && at < size; k++, at++)
+			if (global_runs[r].kind != '-' && h[at] != c[at]) return 0;
+	return 1;
+}
+`)
+	return b.String()
+}
+
 // (d) for a program whose C is cFile and whose assembly objects h.c
 // declares.
 func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
@@ -1536,8 +1652,16 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 	if err != nil {
 		return err
 	}
+	// B3: a program whose assembly reads or writes global variables (h.c
+	// describes gg_globals' bytes then): each C file gives the address of
+	// its own gg_globals, which (d) fills alike before each call.
+	runs := globalRuns(string(hText))
 	hRenamed := filepath.Join(dir, "hfuncs.c")
-	if err := os.WriteFile(hRenamed, append([]byte("#define main gg_program_main_h\n"), hText...), 0o644); err != nil {
+	hUnit := append([]byte("#define main gg_program_main_h\n"), hText...)
+	if runs != nil {
+		hUnit = append(hUnit, []byte("\nvoid *gg_test_globals_h(void) { return (void *)&gg_globals; }\nunsigned long gg_test_globals_size(void) { return sizeof gg_globals; }\n")...)
+	}
+	if err := os.WriteFile(hRenamed, hUnit, 0o644); err != nil {
 		return err
 	}
 	sigs, err := externs(hFile)
@@ -1565,10 +1689,13 @@ func abiCheck(dir, cFile, hFile string, objects []string, mode string) error {
 		return err
 	}
 	cFuncs, abiFile, abiExe := filepath.Join(dir, "cfuncs.c"), filepath.Join(dir, "abi.c"), filepath.Join(dir, "abi")
+	if runs != nil {
+		renamed += "\nvoid *gg_test_globals_c(void) { return (void *)&gg_globals; }\n"
+	}
 	if err := os.WriteFile(cFuncs, []byte(renamed), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(abiFile, []byte(abiProgram(sigs, typeSection(string(cText)))), 0o644); err != nil {
+	if err := os.WriteFile(abiFile, []byte(abiProgram(sigs, typeSection(string(cText)), runs)), 0o644); err != nil {
 		return err
 	}
 	// gg_fail's exit, in both C files, returns to the check that panicked.

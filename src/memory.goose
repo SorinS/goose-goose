@@ -41,6 +41,12 @@ const IR_CHECK = 37;
 // struct result's buffer): rsp plus its offset, `constant` the area's
 // offset among the areas, which x86.goose places after the stack slots.
 const IR_FRAME = 38;
+// B3: the address of the C's gg_globals plus `constant` bytes (global_offset):
+// a global variable's place is gg_globals at 0, its offset the
+// displacement, so that every global of a block has one base (disjoint
+// places, forwarding); its address, where a callee or a slice takes it,
+// gg_globals at its offset. x86.goose addresses it `[rel gg_globals+n]`.
+const IR_GLOBAL = 39;
 
 // The kinds of a parameter's or local's type beyond integers and booleans.
 const MEM_NONE = 0;
@@ -158,6 +164,142 @@ fn flow_frame_area(bytes: i64) -> i64 {
     return off;
 }
 fn mem_frame(off: i64) -> ValueId { return ir_value(IrValue { op: IR_FRAME, bits: 64, signed: false, constant: off as! u64 }); }
+
+// ---- Global variables (B3) ----------------------------------------------------
+//
+// goose-goose's C keeps every global variable in one struct, gg_globals
+// (emitter.goose's c_frames): an `unsigned char dummy`, then each global of
+// the program in the order of its symbols, of its C type (c_type), as a C
+// struct lays its members out: each at the next multiple of its type's
+// alignment, as SysV's psABI has it and both C compilers do on Linux and
+// macOS. The initializers run in the C, in gg_program before main, in the
+// order goose gives them (spec 11.1: a file's in declaration order, the
+// files it imports first: checker.goose's initialization_order); the
+// assembly reads and writes the globals where gg_globals has them, and the
+// C, which then gives gg_globals external linkage, asserts each offset
+// (c_frames), so that a layout this got wrong does not compile.
+//
+// Only with --all: no form Graken's NASM code reader takes reaches
+// gg_globals yet (it reads `[rel L]` of a table of the file alone), so no
+// proof can be about such a function; without --all the lowering fails at
+// a global's first use as it did before B3 (flow.goose's global_why), and
+// the files as shipped are what they were.
+
+// The size of a type's C representation in goose-goose's C (emitter.goose's
+// c_type and emit_type), in bytes, and its alignment; -1 where this does not
+// know it. Goose's structs and arrays are `#pragma pack(1)` structs, of
+// alignment 1; the runtime's gg_slice, gg_header and gg_reference two
+// 8-byte words.
+recursive fn c_layout_size(ty: TypeId, depth: i64) -> i64 {
+    if depth > 16 { return -1; }
+    let t = ctx.types[ty];
+    if t.kind == T_BOOL { return 1; }
+    if t.kind == T_INTEGER || t.kind == T_FLOAT { return if t.bytes == 1 || t.bytes == 2 || t.bytes == 4 || t.bytes == 8 { t.bytes } else { -1 }; }
+    if t.kind == T_SLICE { return 16; }
+    if t.kind == T_FUNCTION { return 8; }
+    if t.kind == T_ARRAY && stacked(ty) { return 16; }
+    if t.kind == T_REFERENCE { return if stacked(the_type(t.element)) { 16 } else { 8 }; }
+    if t.kind == T_STRUCT {
+        if t.first.past == 0 { return 1; }
+        var n = 0;
+        var f = t.first.past;
+        while f > 0 {
+            let ft = ctx.fielddefs[f - 1].ty;
+            let s = if is_tuple(ty) && stacked(ft) { 16 } else { c_layout_size(ft, depth + 1) };
+            if s < 0 { return -1; }
+            n += s;
+            f = ctx.fielddefs[f - 1].next.past;
+        }
+        return n;
+    }
+    if t.kind == T_ARRAY && (t.flags == 0 || limited(ty)) && t.element.past > 0 {
+        let e = c_layout_size(the_type(t.element), depth + 1);
+        if e < 0 || t.count < 0 { return -1; }
+        let elements = e * (if t.count > 0 { t.count } else { 1 });
+        if t.flags == 0 { return elements; }
+        let len = if t.count <= 255 { 1 } else if t.count <= 65535 { 2 } else if t.count <= 4294967295 { 4 } else { 8 };
+        return len + elements;
+    }
+    return -1;
+}
+fn c_layout_align(ty: TypeId) -> i64 {
+    let t = ctx.types[ty];
+    if t.kind == T_BOOL { return 1; }
+    if t.kind == T_INTEGER || t.kind == T_FLOAT { return t.bytes; }
+    if t.kind == T_SLICE || t.kind == T_FUNCTION || t.kind == T_REFERENCE { return 8; }
+    if t.kind == T_ARRAY && stacked(ty) { return 8; }
+    if t.kind == T_STRUCT || (t.kind == T_ARRAY && (t.flags == 0 || limited(ty))) { return 1; }
+    return -1;
+}
+// Each symbol's byte offset in gg_globals, -1 for one that is not a global
+// variable or comes at or after a global whose layout is not known;
+// computed once.
+fn global_layout() {
+    if ctx.global_offsets.len == ctx.symbols.len { return; }
+    ctx.global_offsets.resize(0);
+    var off = 1;
+    for g in ctx.symbols {
+        if g.kind != 2 || g.scope != 0 || off < 0 { ctx.global_offsets.push(-1); continue; }
+        if g.ty.past == 0 { off = -1; ctx.global_offsets.push(-1); continue; }
+        let ty = the_type(g.ty);
+        let size = c_layout_size(ty, 0); let align = c_layout_align(ty);
+        if size < 0 || align < 1 { off = -1; ctx.global_offsets.push(-1); continue; }
+        off = (off + align - 1) / align * align;
+        ctx.global_offsets.push(off);
+        off += size;
+    }
+}
+fn global_offset(s: SymbolId) -> i64 {
+    global_layout();
+    let k = s as i64;
+    if k < 0 || k >= ctx.global_offsets.len { return -1; }
+    return ctx.global_offsets[k];
+}
+// Whether symbol s is a global variable the lowering reads and writes in
+// gg_globals as a place: of a type a load or store reads (an integer or a
+// boolean), or one memory.goose lays out (a struct of such fields, a fixed
+// array of such elements, as goose's C lays them out); not a `let` whose
+// value the checker knows (B2.4: that constant); at an offset known and
+// within a 32-bit displacement.
+fn global_variable(s: SymbolId) -> bool {
+    let g = ctx.symbols[s];
+    if g.kind != 2 || g.scope != 0 || g.ty.past == 0 { return false; }
+    let ty = the_type(g.ty);
+    if g.known && (ctx.types[ty].kind == T_INTEGER || ctx.types[ty].kind == T_BOOL) { return false; }
+    let k = ctx.types[ty].kind;
+    if mem_bits(ty) == 0 && !((k == T_STRUCT || k == T_ARRAY) && mem_laid_out(ty, 0)) { return false; }
+    return global_in_reach(s);
+}
+fn global_in_reach(s: SymbolId) -> bool {
+    let off = global_offset(s);
+    return off >= 0 && off + c_layout_size(symbol_type(s), 0) < 2147483648;
+}
+// Whether s is a global slice of elements a load reads: its gg_slice, data
+// and length, read from gg_globals (mem_slice_value); never a place.
+fn global_slice(s: SymbolId) -> bool {
+    let g = ctx.symbols[s];
+    if g.kind != 2 || g.scope != 0 || g.ty.past == 0 { return false; }
+    let ty = the_type(g.ty);
+    return ctx.types[ty].kind == T_SLICE && mem_bits(the_type(ctx.types[ty].element)) > 0 && global_in_reach(s);
+}
+// A 64-bit load of gg_globals at `off`: a global slice's data or length.
+fn mem_global_word(off: i64, signed: bool) -> ValueId {
+    let v = ir_value(IrValue { op: IR_MLOAD, bits: 64, signed: signed, a: some_value(mem_global(0)), constant: off as! u64, index: 1, epoch: now.mem_epoch });
+    ctx.ir_values[v].seq = mem_next_seq();
+    now.flow_memory = true;
+    return v;
+}
+// gg_globals plus `off` bytes; and a global's place, gg_globals at 0 and
+// its offset. Either makes the function one that names gg_globals: its file
+// declares it extern, and the C gives it external linkage (HELPER_GLOBALS).
+fn mem_global(off: i64) -> ValueId {
+    now.flow_globals = true;
+    now.flow_helpers |= 1 << HELPER_GLOBALS;
+    return ir_value(IrValue { op: IR_GLOBAL, bits: 64, signed: false, constant: off as! u64 });
+}
+fn mem_global_place(s: SymbolId) -> FlowPlace {
+    return FlowPlace { ok: true, base: some_value(mem_global(0)), disp: global_offset(s), ty: some_type(symbol_type(s)) };
+}
 // A local array kept in variables met a use that needs its memory (an
 // index not constant here, its address): it goes to the frame, and the
 // function is lowered again.
@@ -251,6 +393,8 @@ recursive fn mem_place(n: NodeId) -> FlowPlace {
                 flow_sroa_fail(view.root);
                 return FlowPlace {};
             }
+            // A global variable (B3, --all): where gg_globals has it.
+            if now.flow_all && view.variable < 0 && global_variable(the_symbol(x.symbol)) { return mem_global_place(the_symbol(x.symbol)); }
         }
         let v = mem_pointer_of(n);
         if v < 0 { return FlowPlace {}; }
@@ -321,6 +465,12 @@ recursive fn mem_slice_value(n: NodeId) -> FlowSlice {
     if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_slice_value(the_node(x.a)); }
     if x.tag == N_NAME && x.symbol.past > 0 {
         let view = flow_view_of(the_symbol(x.symbol));
+        // A global slice (B3, --all): its gg_slice's data and length.
+        if now.flow_all && view.variable < 0 && global_slice(the_symbol(x.symbol)) {
+            let off = global_offset(the_symbol(x.symbol));
+            let data = mem_global_word(off, false);
+            return FlowSlice { ok: true, data: some_value(data), len: some_value(mem_global_word(off + 8, true)) };
+        }
         if view.variable < 0 || view.kind != MEM_SLICE { return FlowSlice {}; }
         return FlowSlice { ok: true, data: some_value(flow_read(view.variable)), len: some_value(flow_read(view.len_var)) };
     }
@@ -372,7 +522,9 @@ recursive fn mem_slice_value(n: NodeId) -> FlowSlice {
 // A place's address as a value: base + index * scale + disp.
 fn mem_address(p: FlowPlace) -> ValueId {
     var v = the_value(p.base);
-    if p.disp != 0 { v = ir_value(IrValue { op: IR_ADD, bits: 64, signed: false, a: some_value(v), b: some_value(flow_constant(64, false, p.disp as! u64)) }); }
+    // A global's (B3): gg_globals at its offset, one lea.
+    if ctx.ir_values[v].op == IR_GLOBAL && p.disp != 0 { v = mem_global((ctx.ir_values[v].constant as! i64) + p.disp); }
+    else if p.disp != 0 { v = ir_value(IrValue { op: IR_ADD, bits: 64, signed: false, a: some_value(v), b: some_value(flow_constant(64, false, p.disp as! u64)) }); }
     if p.index.past > 0 {
         let scaled = ir_value(IrValue { op: IR_MUL, bits: 64, signed: false, a: some_value(ir_convert_to(the_value(p.index), 64, false)), b: some_value(flow_constant(64, false, p.scale as! u64)) });
         v = ir_value(IrValue { op: IR_ADD, bits: 64, signed: false, a: some_value(v), b: some_value(scaled) });
@@ -425,7 +577,7 @@ recursive fn mem_struct_fields(n: NodeId, ty: TypeId) -> bool {
         }
         return e == 0 && f == 0;
     }
-    if x.tag == N_NAME && x.symbol.past > 0 {
+    if x.tag == N_NAME && x.symbol.past > 0 && !(now.flow_all && flow_variable_of(the_symbol(x.symbol)) < 0 && global_variable(the_symbol(x.symbol))) {
         let s = the_symbol(x.symbol);
         var off = 0;
         var f = ctx.types[ty].first.past;
@@ -438,7 +590,8 @@ recursive fn mem_struct_fields(n: NodeId, ty: TypeId) -> bool {
         }
         return true;
     }
-    if x.tag == N_INDEX || x.tag == N_MEMBER {
+    // An element, a field or (B3) a global, loaded field by field.
+    if x.tag == N_INDEX || x.tag == N_MEMBER || x.tag == N_NAME {
         let p = mem_place(n);
         if !p.ok || now.flow_failed { return false; }
         var off = 0;
@@ -787,7 +940,19 @@ fn mem_assign(n: NodeId) -> bool {
         flow_write(ev, the_value(value));
         return true;
     }
-    if t.tag == N_NAME && t.symbol.past > 0 && op == "=" && x.b.past > 0 {
+    // A global variable (B3): a whole struct, array or slice stored where
+    // gg_globals has it, a scalar at its place (below).
+    var scalar_global = false;
+    if now.flow_all && t.tag == N_NAME && t.symbol.past > 0 && flow_variable_of(the_symbol(t.symbol)) < 0 && ctx.symbols[the_symbol(t.symbol)].scope == 0 {
+        let s = the_symbol(t.symbol);
+        let ty = symbol_type(s);
+        if global_variable(s) && mem_bits(ty) > 0 { scalar_global = true; }
+        else if op == "=" && x.b.past > 0 && (global_variable(s) || global_slice(s)) {
+            if !mem_assign_global(the_node(x.b), s) { flow_fail(); }
+            return true;
+        }
+    }
+    if t.tag == N_NAME && t.symbol.past > 0 && op == "=" && x.b.past > 0 && !scalar_global {
         let s = the_symbol(t.symbol);
         let view = flow_view_of(s);
         let ty = symbol_type(s);
@@ -828,8 +993,22 @@ fn mem_assign(n: NodeId) -> bool {
         }
         return false;
     }
-    if t.tag != N_INDEX && t.tag != N_MEMBER { return false; }
+    if t.tag != N_INDEX && t.tag != N_MEMBER && !scalar_global { return false; }
     if t.ty.past == 0 || mem_bits(the_type(t.ty)) == 0 { flow_fail(); return true; }
+    // A global's scalar, or a field of a global struct (B3), given a value
+    // that calls: the value first, then the place, which checks nothing
+    // and keeps nothing across the call (the C's target first is the same).
+    if op == "=" && x.b.past > 0 && flow_has_call(x.b) && mem_global_rooted(target) {
+        let ty = the_type(t.ty);
+        let r = flow_expression(the_node(x.b));
+        if r.past == 0 || now.flow_failed || !flow_open() { flow_fail(); return true; }
+        if flow_boolean(ty) != ctx.ir_values[the_value(r)].boolean { flow_fail(); return true; }
+        let value = if flow_boolean(ty) { the_value(r) } else { ir_convert(the_value(r), ty) };
+        let p = mem_place(target);
+        if !p.ok || now.flow_failed || !flow_open() { flow_fail(); return true; }
+        mem_store(p, value);
+        return true;
+    }
     // A call on the right would end the block the place's values are in.
     if x.b.past > 0 && flow_has_call(x.b) { flow_fail(); return true; }
     let p = mem_place(target);
@@ -867,6 +1046,65 @@ fn mem_assign(n: NodeId) -> bool {
     }
     mem_store(p, the_value(value));
     return true;
+}
+// Whether node n names a global variable (B3), or a field of one: a place of
+// gg_globals at a constant offset, no index in it.
+recursive fn mem_global_rooted(n: NodeId) -> bool {
+    if !now.flow_all { return false; }
+    let x = ctx.nodes[n];
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_global_rooted(the_node(x.a)); }
+    if x.tag == N_NAME { return x.symbol.past > 0 && flow_variable_of(the_symbol(x.symbol)) < 0 && global_variable(the_symbol(x.symbol)); }
+    if x.tag == N_MEMBER && x.a.past > 0 && x.field.past > 0 { return mem_global_rooted(the_node(x.a)); }
+    return false;
+}
+// A 64-bit store of value v in gg_globals at `off` (a global slice's data or
+// length).
+fn mem_global_store_word(off: i64, v: ValueId) {
+    let s = ir_value(IrValue { op: IR_MSTORE, bits: 64, signed: false, a: some_value(mem_global(0)), c: some_value(v), constant: off as! u64, index: 1, epoch: now.mem_epoch });
+    mem_effect(s);
+    now.mem_epoch++;
+}
+// Global s (B3) assigned the value of node rhs as a whole: a flat struct's
+// fields, a fixed array's elements (64 at most, as the C copies them; more
+// stays in C), each stored where gg_globals has it once every one is
+// computed; a slice's data and length. False where it is none of these.
+fn mem_assign_global(rhs: NodeId, s: SymbolId) -> bool {
+    let ty = symbol_type(s);
+    let t = ctx.types[ty];
+    let off = global_offset(s);
+    if t.kind == T_SLICE {
+        if flow_has_call(some_node(rhs)) { return false; }
+        let v = mem_slice_value(rhs);
+        if !v.ok || now.flow_failed || !flow_open() { return false; }
+        mem_global_store_word(off, the_value(v.data));
+        mem_global_store_word(off + 8, the_value(v.len));
+        return true;
+    }
+    if t.kind == T_STRUCT {
+        if !mem_flat(ty) || (flow_has_call(some_node(rhs)) && !mem_is_call(rhs)) { return false; }
+        let mark = ctx.flow_struct_values.len;
+        if !mem_struct_fields(rhs, ty) || now.flow_failed || !flow_open() { ctx.flow_struct_values.resize(mark); return false; }
+        var o = 0; var k = mark;
+        var f = t.first.past;
+        while f > 0 {
+            let ft = ctx.fielddefs[f - 1].ty;
+            mem_store(FlowPlace { ok: true, base: some_value(mem_global(0)), disp: off + o, ty: some_type(ft) }, ctx.flow_struct_values[k]);
+            o += ctx.types[ft].bytes; k++;
+            f = ctx.fielddefs[f - 1].next.past;
+        }
+        ctx.flow_struct_values.resize(mark);
+        return true;
+    }
+    if mem_local_array(ty) && t.count <= 64 {
+        let mark = ctx.flow_struct_values.len;
+        if !mem_array_values(rhs, ty) || now.flow_failed || !flow_open() { ctx.flow_struct_values.resize(mark); return false; }
+        let elem = the_type(t.element);
+        let size = ctx.types[elem].bytes;
+        for k in t.count { mem_store(FlowPlace { ok: true, base: some_value(mem_global(0)), disp: off + k * size, ty: some_type(elem) }, ctx.flow_struct_values[mark + k]); }
+        ctx.flow_struct_values.resize(mark);
+        return true;
+    }
+    return false;
 }
 // The value assignment n gives a variable v of type `ty` (a struct field's
 // variable), as flow_assigned_value computes it for a local.

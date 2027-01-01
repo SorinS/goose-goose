@@ -58,6 +58,12 @@ const HELPER_DIVISION_BY_ZERO = 2;
 // B2.3: gg_fail with gg_index's message and with gg_sub's.
 const HELPER_INDEX = 3;
 const HELPER_SLICE = 4;
+// B3: no helper, but the C's gg_globals itself, a data symbol the file
+// declares extern and the C defines with external linkage.
+const HELPER_GLOBALS = 5;
+// Why a function that reads or writes a global variable stays in C without
+// --all (memory.goose's global variables).
+fn global_why() -> const u8[:] { return "a global variable: no form Graken's reader takes reaches the C's gg_globals ([rel gg_globals+n]); --all takes it"; }
 fn helper_name(k: i64) -> const u8[:] {
     if k == HELPER_DIV { return "gg_asm_div"; }
     if k == HELPER_MOD { return "gg_asm_mod"; }
@@ -815,7 +821,12 @@ recursive fn flow_expression(n: NodeId) -> MaybeValue {
             return some_value(flow_constant(flow_bits(ty), flow_signed(ty), gs.bits));
         }
         let v = flow_variable_of(the_symbol(x.symbol));
-        if v < 0 && gs.scope == 0 { flow_fail_why("a global variable (its storage is the C's gg_globals, which no form Graken's reader takes reaches)"); return MaybeValue {}; }
+        // A global variable (B3, --all): loaded where gg_globals has it.
+        if v < 0 && gs.scope == 0 {
+            if !now.flow_all { flow_fail_why(global_why()); return MaybeValue {}; }
+            if !global_variable(the_symbol(x.symbol)) || mem_bits(ty) == 0 || symbol_type(the_symbol(x.symbol)) != ty { flow_fail_why("a global variable of a type or at an offset the lowering does not take"); return MaybeValue {}; }
+            return some_value(mem_load(mem_global_place(the_symbol(x.symbol))));
+        }
         if v < 0 || symbol_type(the_symbol(x.symbol)) != ty { return MaybeValue {}; }
         let view = flow_view_of(the_symbol(x.symbol));
         if view.view_bits > 0 {
@@ -1674,7 +1685,7 @@ recursive fn flow_statement_at(n: NodeId) {
         if mem_assign(n) { return; }
         if x.a.past == 0 || ctx.nodes[the_node(x.a)].tag != N_NAME || ctx.nodes[the_node(x.a)].symbol.past == 0 { flow_fail(); return; }
         let v = flow_variable_of(the_symbol(ctx.nodes[the_node(x.a)].symbol));
-        if v < 0 && ctx.symbols[the_symbol(ctx.nodes[the_node(x.a)].symbol)].scope == 0 { flow_fail_why("a global variable (its storage is the C's gg_globals, which no form Graken's reader takes reaches)"); return; }
+        if v < 0 && ctx.symbols[the_symbol(ctx.nodes[the_node(x.a)].symbol)].scope == 0 { flow_fail_why(if now.flow_all { "an assignment to a global variable the lowering does not take" } else { global_why() }); return; }
         if v < 0 { flow_fail(); return; }
         let op = ctx.tokens[x.token].text;
         if op == "=" && x.b.past > 0 {
@@ -2350,7 +2361,7 @@ fn flow_function(id: SpecId) -> bool {
     ctx.flow_callees.resize(0); ctx.flow_carries.resize(0); ctx.flow_call_args.resize(0); ctx.flow_call_slots.resize(0); ctx.flow_islands.resize(0);
     now.flow_base_var = -1; now.flow_calls = 0; now.flow_divides = false; now.flow_helpers = 0; now.flow_max_args = 0;
     now.flow_fields = ctx.flow_fields.len; ctx.flow_struct_values.resize(0);
-    now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false; now.flow_rodata = false; now.flow_unrolled = false; now.flow_narrow_inline = false;
+    now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false; now.flow_rodata = false; now.flow_unrolled = false; now.flow_narrow_inline = false; now.flow_globals = false;
     now.flow_result_struct = MaybeType {}; now.flow_result_hidden = -1;
     now.flow_spec = some_spec(id); ctx.flow_inlines.resize(0); now.flow_area = 0; now.flow_depth = 0; now.flow_new = false;
     now.flow_result_bits = flow_bits(result); now.flow_result_signed = flow_signed(result); now.flow_result_boolean = flow_boolean(result);

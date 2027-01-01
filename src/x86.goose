@@ -1223,6 +1223,12 @@ fn arithmetic_immediate(x: IrValue, width: i64) -> const u8[:] {
 // (or none), and a displacement, of 64-bit registers. An index without a
 // base is scaled by 4 or 8, never 2 or 1, which nasm writes as a base.
 fn address(base: i64, index: i64, scale: i64, disp: i64) -> const u8[:] {
+    // B3: gg_globals, RIP-relative, which takes no index.
+    if base == GLOBALS_BASE {
+        if index >= 0 || disp < 0 { now.asm_failed = true; }
+        if disp > 0 { return save_text(str("[rel gg_globals+", disp, "]")); }
+        return "[rel gg_globals]";
+    }
     var text = save_text("[");
     if base >= 0 { text = save_text(str(text, x86_register(base, 64))); }
     if index >= 0 {
@@ -1871,6 +1877,7 @@ fn assemble_program(directory: const u8[:]) {
             now.flow_why = "";
             let taken = flow_assemble(id, save_text(str(directory, separator, function_symbol(id), ".asm")));
             if !taken && now.flow_trace { write_stderr(str("why: ", ctx.tokens[ctx.symbols[spec.symbol].token].text, " (specialization ", id, "): ", if now.flow_why.len > 0 { now.flow_why } else { "?" }, "\n")); }
+            if now.asm_x & 8192 != 0 { write_stderr(str("values: ", ctx.tokens[ctx.symbols[spec.symbol].token].text, " (specialization ", id, "): ", ctx.ir_values.len - first, " of ", ctx.ir_values.len, "\n")); }
             continue;
         }
         // The orders of operands, the operand that takes its value's
@@ -2543,18 +2550,20 @@ fn frame_offset(c: u64) -> i64 { return 8 * now.flow_out + 8 * now.flow_slots + 
 fn place_base(x: IrValue) -> i64 {
     let b = ctx.ir_values[the_value(x.a)];
     if b.op == IR_FRAME && b.fused { return RSP; }
+    if b.op == IR_GLOBAL && b.fused { return GLOBALS_BASE; }
     return b.home;
 }
 fn place_disp(x: IrValue) -> i64 {
     let b = ctx.ir_values[the_value(x.a)];
     if b.op == IR_FRAME && b.fused { return (x.constant as! i64) + frame_offset(b.constant); }
+    if b.op == IR_GLOBAL && b.fused { return (x.constant as! i64) + (b.constant as! i64); }
     return x.constant as! i64;
 }
 // The address of load or store j at instruction i, its registers kept busy.
 fn place_address_at(j: ValueId, i: i64) -> const u8[:] {
     let x = ctx.ir_values[j];
     let rb = place_base(x);
-    if rb != RSP { now.asm_scratch |= 1 << rb; }
+    if rb >= 0 && rb != RSP { now.asm_scratch |= 1 << rb; }
     var ri = -1;
     if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
     return address(rb, ri, x.index, place_disp(x));
@@ -2577,7 +2586,7 @@ fn load_destination(i: i64, rb: i64, ri: i64) -> i64 {
 fn place_address(i: i64) -> const u8[:] {
     let x = ctx.ir_values[i];
     let rb = place_base(x);
-    if rb != RSP { now.asm_scratch |= 1 << rb; }
+    if rb >= 0 && rb != RSP { now.asm_scratch |= 1 << rb; }
     var ri = -1;
     if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
     return address(rb, ri, x.index, place_disp(x));
@@ -2662,6 +2671,20 @@ fn select_frame(i: i64) {
     lea(d, 64, RSP, -1, 1, frame_offset(x.constant));
     define(i, d);
 }
+// B3: gg_globals' address plus its constant, where something but a load or
+// store of no index reads it (a callee's reference, a slice's data, an
+// element's base): lea of it, RIP-relative.
+fn select_global(i: i64) {
+    let x = ctx.ir_values[i];
+    var d = -1;
+    let hint = x.hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
+    if d < 0 { d = free_register(i); }
+    lea(d, 64, GLOBALS_BASE, -1, 1, x.constant as! i64);
+    define(i, d);
+}
+// B3: the marker place_base gives a place of gg_globals addressed from rip.
+const GLOBALS_BASE = -2;
 // A bounds check: cmp of the 64-bit index with the length, and a jump to the
 // panic path where the index is not below it (jae), or for a slice's bound
 // above it (ja), as the processor predicts never taken.
@@ -2729,6 +2752,23 @@ fn fuse_slot_rmw(first: i64, last: i64) {
 }
 // Whether value f is read, from first to last, only as the base of loads and
 // stores.
+// B3: whether value f (an IR_GLOBAL) is read only as the base of loads and
+// stores of no index, fused into another instruction or not: RIP-relative
+// addressing takes no index register.
+fn global_base_only(f: i64, first: i64, last: i64) -> bool {
+    var j = first;
+    while j <= last {
+        let y = ctx.ir_values[j];
+        if y.read || y.fused {
+            let fa = y.a.past > 0 && the_value(y.a) == f;
+            let fb = y.b.past > 0 && the_value(y.b) == f;
+            let fc = y.c.past > 0 && the_value(y.c) == f;
+            if fb || fc || (fa && ((y.op != IR_MLOAD && y.op != IR_MSTORE) || y.b.past > 0)) { return false; }
+        }
+        j++;
+    }
+    return true;
+}
 fn frame_base_only(f: i64, first: i64, last: i64) -> bool {
     var j = first;
     while j <= last {
@@ -3063,6 +3103,9 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     i = first;
     while i <= last {
         if ctx.ir_values[i].op == IR_FRAME && ctx.ir_values[i].read { ctx.ir_values[i].fused = frame_base_only(i, first, last); }
+        // B3: and gg_globals' address, read only as such a base where no
+        // index goes with it, is no register either: `[rel gg_globals+n]`.
+        if ctx.ir_values[i].op == IR_GLOBAL && ctx.ir_values[i].read { ctx.ir_values[i].fused = global_base_only(i, first, last); }
         i++;
     }
     // A comparison every reader of which is a branch or a select (as its
@@ -3225,6 +3268,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         else if x.op == IR_MSTORE { select_mstore(i); }
         else if x.op == IR_CHECK { select_check(i); }
         else if x.op == IR_FRAME { select_frame(i); }
+        else if x.op == IR_GLOBAL { select_global(i); }
         else { now.asm_failed = true; }
         i++;
     }
@@ -3674,7 +3718,7 @@ fn flow_loops_why() -> const u8[:] {
             let x = ctx.ir_values[i];
             // (A variable's loads from its slot, IR_LOAD, are the slots'
             // traffic, which the first test measures.)
-            if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_FRAME || x.op == IR_UDIV || x.op == IR_UMOD { return "eligibility: a loop over memory or dividing"; }
+            if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_FRAME || x.op == IR_GLOBAL || x.op == IR_UDIV || x.op == IR_UMOD { return "eligibility: a loop over memory or dividing"; }
             if x.op == IR_KEEP && loop_recurrence(x) { recurrence = true; }
             i++;
         }
@@ -4140,6 +4184,8 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     }
     for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] { if kinds & (1 << k) != 0 { called.push(-1 - k); } }
     for c in called { format(ctx.asm_text, "extern ", callee_symbol(c), "\n"); }
+    // B3: the C's gg_globals, the data symbol of the global variables.
+    if now.flow_globals { format(ctx.asm_text, "extern gg_globals\n"); }
     format(ctx.asm_text, name, ":\n");
     uop_cache_reset();
     now.asm_pos_written = -1; now.asm_pos = src_pos(ctx.symbols[spec.symbol].token);
