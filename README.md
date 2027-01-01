@@ -1868,14 +1868,15 @@ expression (1, shamir_vectors).
      closed forms of known trips and loops of few trips unrolled whole,
      keep_params against GCC, and the scheduler outside loop blocks.
 3. **B3:** goose-goose compiles its own tests, then itself, through the
-   assembly backend. With `--all` B2.6 takes 1,535 functions of the
-   tests, main in 14 programs among them; what stays in C is main in 35
-   (global variables in 22, constructs the lowering does not take in 8,
-   prints of strings or memory in 4, a local's type in one), 28 other
-   functions of global variables (most of them the tests' next_random),
-   three of a local's type it does not take, and a nested function;
-   tests/b4/chacha_state's chacha_block (eight quarter rounds over memory
-   in one block), which did not fit the registers, does since B2.6.
+   assembly backend. With `--all` B3 takes 1,601 functions of the
+   tests, main in all 49 programs among them; what stays in C is
+   tests/b3/calls' float_len (a local `u8[>..]` from `str` of an f64).
+   goose-goose's own sources compile with `-s --all`: 342 functions in
+   assembly, 2,362 in C (a construct the lowering does not take, a
+   result's type, a nested function that captures, a local's or a
+   parameter's type). Without `--all` a global variable stays in C, as
+   Graken's reader does not take `[rel gg_globals+n]`, and the
+   eligibility rules still keep loops and the rest.
 4. **B4:** a real register allocator and IR optimizations, and AArch64.
 
 ## License
