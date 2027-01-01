@@ -15,7 +15,7 @@
 // asm: t2_i32 t3_i32 t4_i32 t5_i32 t6_i32 t7_i32 t8_i32 two_i32 low_i32
 // asm: t1_u64 t2_u64 t3_u64 t4_u64 t5_u64 t6_u64 t7_u64 t8_u64 two_u64
 // asm: low_u64 low32_u64 t1_i64 t2_i64 t3_i64 t4_i64 t5_i64 t6_i64 t7_i64
-// asm: t8_i64 two_i64 low_i64 low32_i64 mix
+// asm: t8_i64 two_i64 low_i64 low32_i64 mix main next_random
 
 fn t1_u8(a: u8) -> u8 { return (a & 90) | (192 ^ (a | 15)); }
 fn t2_u8(a: u8) -> u8 { return (a & 90) ^ (~a | 192); }

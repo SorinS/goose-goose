@@ -13,7 +13,8 @@
 // asm: sum_shr_u8 sum_shr_i8 sum_shr_u16 sum_shr_i16 var_shr_u8 var_shr_i8 var_shr_u16 var_shr_i16
 // asm: mul_u8_u64 mul_i8_i64 neg_i8_i32 not_u8_u32 shl_u16_u64 add_i16_i64 sub_u16_i32 neg_i16_u32
 // asm: once_u8 once_i16 mask_i8_i32 masked_u16_u64 shifted_u8_u32 shifted_i16_i64
-// asm: view_u32 view_i64 low_u8 low_i16 sext_u32 zext_i32 chain_u8 chain_i16 ret_u8 ret_i16 back_u8 mix
+// asm: view_u32 view_i64 low_u8 low_i16 sext_u32 zext_i32 chain_u8
+// asm: chain_i16 ret_u8 ret_i16 back_u8 mix main next_random
 
 // A sum's bits above its width are garbage; the shift reads them.
 fn sum_shr_u8(a: u8, b: u8) -> u8 { return (a + b) >> 3; }

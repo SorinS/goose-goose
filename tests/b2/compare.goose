@@ -29,7 +29,7 @@
 // asm: k2_i64 bk2_i64 k3_i64 bk3_i64 k0_u64 bk0_u64 k1_u64 bk1_u64
 // asm: k2_u64 bk2_u64 k3_u64 bk3_u64 sum_lt_i8 prod_ge_i8 neg_eq_i8 sum_lt_u8
 // asm: prod_ge_u8 neg_eq_u8 sum_lt_i16 prod_ge_i16 neg_eq_i16 sum_lt_u16 prod_ge_u16 neg_eq_u16
-// asm: mix b
+// asm: mix b main next_random
 
 fn lt_i8(a: i8, b: i8) -> bool { return a < b; }
 fn le_i8(a: i8, b: i8) -> bool { return a <= b; }

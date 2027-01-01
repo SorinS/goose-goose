@@ -4,7 +4,7 @@
 // search, a copy, a dot product, a reversal in place, a running maximum, a
 // fill, and a byte histogram (stores at indices the data gives).
 // asm: sum32 find_byte copy_into dot16 reverse8 max_i32 fill64 histogram
-// asm: count_zero mix
+// asm: count_zero mix main
 
 fn sum32(s: const u32[:]) -> u32 { var t: u32 = 0; for i in 0..s.len { t += s[i]; } return t; }
 fn find_byte(s: const u8[:], c: u8) -> i64 { for i in 0..s.len { if s[i] == c { return i; } } return -1; }

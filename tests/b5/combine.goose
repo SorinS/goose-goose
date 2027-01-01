@@ -9,7 +9,7 @@
 // prints a checksum; difftest's (d) calls each with random buffers and
 // indices.
 // asm: le16 le32 le64 le16_slice le32_add halves be16 signed_pair gap
-// asm: overwrite overwrite_read forward_past twice_bump mix
+// asm: overwrite overwrite_read forward_past twice_bump mix main
 
 fn le16(b: u8[8]&) -> u16 { return (b[0] as u16) | ((b[1] as u16) << 8); }
 fn le32(b: u8[8]&) -> u32 { return (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24); }

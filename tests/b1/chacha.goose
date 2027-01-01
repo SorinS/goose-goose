@@ -5,7 +5,8 @@
 // calls the steps; main checks it and the round against the RFC's vectors.
 // Since B2.3 the quarter round over the state in memory compiles too, with
 // --all (its calls of the steps keep it in C otherwise).
-// asm: qr_step qr_b12 qr_d8 qr_b7 add32 qr_a qr_b qr_c qr_d rotl32 quarter_round
+// asm: qr_step qr_b12 qr_d8 qr_b7 add32 qr_a qr_b qr_c qr_d rotl32
+// asm: quarter_round main next_random
 
 fn qr_step(a: u32, b: u32, d: u32) -> u32 { let s = a + b; let t = d ^ s; return (t << 16) | (t >> 16); }
 fn qr_b12(b: u32, c: u32, d: u32) -> u32 { let t = b ^ (c + d); return (t << 12) | (t >> 20); }

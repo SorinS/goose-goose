@@ -32,7 +32,7 @@
 // asm: k58_u64 k59_u64 k60_u64 k61_u64 k62_u64 k63_u64 k64_u64 x1_u64 p1_u64
 // asm: m1_u64 x32_u64 p32_u64 m32_u64 x63_u64 p63_u64 m63_u64 rol_u64_u8
 // asm: ror_u64_u8 rol_u64_i32 ror_u64_i32 rol_u64_u64 ror_u64_u64 neg_u64
-// asm: twice_u64 xv_u64 sk_i64 sv_i64 mix
+// asm: twice_u64 xv_u64 sk_i64 sv_i64 mix main next_random
 
 fn k0_u8(a: u8) -> u8 { return (a << 0) | (a >> 8); }
 fn k1_u8(a: u8) -> u8 { return (a << 1) | (a >> 7); }

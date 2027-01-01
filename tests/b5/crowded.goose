@@ -11,7 +11,7 @@
 // without --all (a loop: roomy timed 7% and 12% slower than clang's and
 // GCC's code, crowd 16% and blake_rounds 4% to 6% slower than clang's;
 // flat, stack slots). main prints a checksum.
-// asm: rotr g blake_rounds roomy crowd spin crowd_call flat mix
+// asm: rotr g blake_rounds roomy crowd spin crowd_call flat mix main
 
 fn rotr(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32 - n)); }
 fn g(v: u32[16]&, a: i64, b: i64, c: i64, d: i64, x: u32, y: u32) {

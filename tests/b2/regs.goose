@@ -7,7 +7,7 @@
 // a variable whose value moves between registers. main runs each over
 // edges and random arguments and prints a checksum.
 // asm: many_live swap2 rotate3 fib_pair shift_loop rcx_loop five_args
-// asm: pressure_if spill_free mix
+// asm: pressure_if spill_free mix main next_random
 
 fn many_live(a: u64, b: u64, n: u32) -> u64 {
     var x0 = a; var x1 = b; var x2 = a ^ b; var x3 = a + 1; var x4 = b + 2; var x5 = a * 3;

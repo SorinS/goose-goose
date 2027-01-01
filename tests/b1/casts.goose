@@ -11,7 +11,8 @@
 // asm: c_u32_i64 c_u32_u64 c_i64_i8 c_i64_u8 c_i64_i16 c_i64_u16 c_i64_i32 c_i64_u32
 // asm: c_i64_u64 c_u64_i8 c_u64_u8 c_u64_i16 c_u64_u16 c_u64_i32 c_u64_u32 c_u64_i64
 // asm: imp_u8_u64 imp_i8_i64 imp_u16_i32 imp_u32_i64 imp_i32_i64 mixed_u8_u32 mixed_i8_i64 mixed_u16_i64
-// asm: narrow_mix lit_u16 lit_i8 lit_u64 lit_i32 wrap_u8_i64 wrap_i32_u8 chain
+// asm: narrow_mix lit_u16 lit_i8 lit_u64 lit_i32 wrap_u8_i64 wrap_i32_u8
+// asm: chain main next_random
 
 fn c_i8_u8(a: i8) -> u8 { let w = a as! u8; return w; }
 fn c_i8_i16(a: i8) -> i16 { let w = a as! i16; return w; }

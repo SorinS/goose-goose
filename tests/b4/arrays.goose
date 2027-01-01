@@ -9,7 +9,7 @@
 // asm: get8 get_i8 get16 get_i16 get32 get_i32 get64 get_i64 get_bool
 // asm: put8 put_i16 put32 put64 put_bool bump32 bump_i8 add_into xor_pair
 // asm: first_last swap sum4 low_index mixed_sum length inner_get inner_put
-// asm: wide_i32 put_const far_pair store_load set_other indirect mix
+// asm: wide_i32 put_const far_pair store_load set_other indirect mix main
 
 struct Box { tag: u8, words: u32[4], n: i16 }
 

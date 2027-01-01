@@ -11,7 +11,8 @@
 // and prints a checksum of each group.
 // asm: sum_u8 sum_i16 sum_u32 sum_i64 keep_u32 keep_i64 addc_u32 addc_i64 subc_i8 subc_u16
 // asm: disp_lo disp_hi disp_past32 disp_neg32 mul3_u8 mul5_i16 mul9_u32 mul3_i64 mul5_keep mul9_keep
-// asm: dbl_u32 quad_i64 oct_u16 dbl_keep idx1_u32 idx2_i64 idx3_u8 idx2_i16 idxc_u32 idxc1_i64 idx_twice widen_u8 widen_i16 mix
+// asm: dbl_u32 quad_i64 oct_u16 dbl_keep idx1_u32 idx2_i64 idx3_u8 idx2_i16
+// asm: idxc_u32 idxc1_i64 idx_twice widen_u8 widen_i16 mix main next_random
 
 // Sums into rax, and into another register while both are read later.
 fn sum_u8(a: u8, b: u8) -> u8 { return a + b; }

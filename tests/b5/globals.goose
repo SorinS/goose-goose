@@ -1,13 +1,12 @@
 // B2.4 corpus: globals. A global `let` whose value the checker knows is that
 // constant in the assembly (the C's gg_globals holds it from the program's
 // start, and nothing changes it): integers of every width and signedness,
-// negative ones, a boolean, a 64-bit constant. A global `var` stays in C
-// (bump, total): its storage is the C's gg_globals, which no form Graken's
-// reader takes reaches ([rel L] only for a table of the file); so does a
-// `let` the checker does not compute (SUM, 40 + 2 through a typed global,
-// which folds no further: derived). main prints a
-// checksum.
-// asm: scaled neg_add flagged masked wide_mul mix
+// negative ones, a boolean, a 64-bit constant. A global `var` (bump, total)
+// and a `let` the checker does not compute (SUM, 40 + 2 through a typed
+// global, which folds no further: derived) are the C's gg_globals, which
+// --all takes as [rel gg_globals+n]; without --all they stay in C, since
+// no form Graken's reader takes reaches that. main prints a checksum.
+// asm: scaled neg_add flagged masked wide_mul mix bump derived main total
 
 let SCALE: u32 = 0x9e3779b9;
 let SHIFT: u32 = 13;

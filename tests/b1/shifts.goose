@@ -11,7 +11,7 @@
 // asm: shl_u32 shr_u32 shlc_u32 shrc_u32 shln_u32 rot_u32
 // asm: shl_i64 shr_i64 shlc_i64 shrc_i64 shln_i64 rot_i64
 // asm: shl_u64 shr_u64 shlc_u64 shrc_u64 shln_u64 rot_u64
-// asm: self_u32 self_i8 twice_u16 count4_u64
+// asm: self_u32 self_i8 twice_u16 count4_u64 main next_random
 
 fn shl_i8(a: i8, n: i64) -> i8 { return a << n; }
 fn shr_i8(a: i8, n: i64) -> i8 { return a >> n; }

@@ -11,7 +11,7 @@
 // asm: for_u64 for_i64 for_n for_const for_empty for_neg for_down skip_odd
 // asm: nested_mul nested_break mid_exit early_return find_bit bound_once
 // asm: live_through count_down do_while block_loop continue_while
-// asm: triangle two_loops loop_select mix
+// asm: triangle two_loops loop_select mix main next_random
 
 fn while_sum(n: u32) -> u32 { var i: u32 = 0; var s: u32 = 0; while i < (n & 31) { s = s + i * i; i += 1; } return s; }
 fn loop_break(a: u32) -> u32 { var x = a; var k: u32 = 0; loop { if x < 10 { break; } x = x >> 1; k += 1; } return k * 100 + x; }

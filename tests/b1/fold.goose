@@ -15,7 +15,7 @@
 // asm: idn_u8 idn_i16 idn_u32 idn_i64 zero_i8 zero_u16 zero_i32 zero_u64
 // asm: mulp_i8 mulp_u16 mulp_i32 mulp_u64
 // asm: xor_u8 xor_i16 add_i8 add_u16 add_i32 add_u64 neg_i64 and_u8 or_i8 and_i32 or_u64
-// asm: conv_u8 conv_i8 conv_mix conv_back mix
+// asm: conv_u8 conv_i8 conv_mix conv_back mix main next_random
 
 // Constants alone.
 fn k_shl_u8() -> u8 { let x: u8 = 0x81; return x << 9; }

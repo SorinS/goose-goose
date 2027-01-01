@@ -9,7 +9,7 @@
 // asm: and_u32 or_u32 xor_u32 not_u32 mask_u32
 // asm: and_i64 or_i64 xor_i64 not_i64 mask_i64 wide_i64
 // asm: and_u64 or_u64 xor_u64 not_u64 mask_u64 wide_u64 andnot_u64
-// asm: wnot_i8 wnot_u8 wnot_i16 wnot_u16 wnot_mix
+// asm: wnot_i8 wnot_u8 wnot_i16 wnot_u16 wnot_mix main next_random
 
 fn and_i8(a: i8, b: i8) -> i8 { return a & b; }
 fn or_i8(a: i8, b: i8) -> i8 { return a | b; }
