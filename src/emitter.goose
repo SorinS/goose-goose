@@ -1176,13 +1176,22 @@ fn emit_island(k: i64) {
     let declaration_start = ctx.c_declarations.len;
     let signature_start = ctx.c_output.len;
     emit(str("void ", island_symbol(k), "("));
-    for j in 0..isl.count { emit(str(c_type(symbol_type(ctx.island_reads[isl.first + j])), " a", j, ", ")); }
+    for j in 0..isl.count {
+        let ty = symbol_type(ctx.island_reads[isl.first + j]);
+        if flow_bits(ty) > 0 || mem_kind(ty) == MEM_SLICE { emit(str(c_type(ty), " a", j, ", ")); }
+        else { emit(str("void *a", j, ", ")); }
+    }
     emit("int64_t base) {\n");
     ctx.c_final.append(ctx.c_output[signature_start..]);
     format(ctx.c_final, "  struct gg_frame_", isl.spec, " frame;\n");
     let body_start = ctx.c_output.len;
     emit("  frame.base = base;\n");
-    for j in 0..isl.count { emit(str("  ", c_symbol(ctx.island_reads[isl.first + j]), " = a", j, ";\n")); }
+    for j in 0..isl.count {
+        let s = ctx.island_reads[isl.first + j];
+        let ty = symbol_type(s);
+        if flow_bits(ty) > 0 || mem_kind(ty) == MEM_SLICE { emit(str("  ", c_symbol(s), " = a", j, ";\n")); }
+        else { emit(str("  memcpy(&", c_symbol(s), ", a", j, ", sizeof ", c_symbol(s), ");\n")); }
+    }
     c_statement(isl.node);
     if now.c_slots > 0 {
         let t = raw_temporary("int64_t"); emit(str("  for (", t, " = 0; ", t, " < ", now.c_slots, "; ", t, "++) gg_stacks[base + ", t, "].top = 0;\n"));

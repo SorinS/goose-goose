@@ -430,6 +430,12 @@ struct Progress {
     model_on: bool = false,
     model_end: i64 = 0,
     model_flags: i64 = -1,
+    // B3: a dry-run schedule reuses one block's scheduled values (lower.goose's
+    // ir_value): the block, where they start, and the next slot to write.
+    sched_on: bool = false,
+    sched_block: i64 = -1,
+    sched_base: i64 = -1,
+    sched_at: i64 = 0,
     // F5: `--native FILE`, where the native parts the program needs are
     // written; the C file's path, which c_headers are written relative to;
     // and whether the program's C crosses goose's extern boundary.

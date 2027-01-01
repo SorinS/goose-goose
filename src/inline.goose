@@ -233,10 +233,11 @@ fn inline_shape(id: SpecId) -> bool {
     }
     for s in ctx.symbols {
         if s.scope == 0 || ctx.scopes[s.scope].function != some_spec(id) { continue; }
+        if s.kind == 3 { continue; }
         if s.ty.past == 0 { return false; }
         let st = the_type(s.ty);
         if s.kind == 4 && (ctx.types[st].kind == T_STRUCT || ctx.types[st].kind == T_ARRAY) { continue; }
-        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE && !mem_local_array(st)) { return false; }
+        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE && !mem_local_array(st) && !mem_laid_struct(st)) { return false; }
     }
     ctx.spec_shape[id] = 1;
     return true;
@@ -329,6 +330,12 @@ recursive fn flow_address_of(n: NodeId, inline: bool) -> FlowCarry {
         if view.kind == MEM_ELEMS {
             if inline { return FlowCarry { variable: -3, value: flow_name_index(the_symbol(x.symbol)) }; }
             flow_sroa_fail(view.root); return FlowCarry { variable: -4 };
+        }
+        // B3: a flat struct local kept as a variable for each field has no
+        // address; it goes to the frame, as a local array in variables does.
+        if mem_field_variable(the_symbol(x.symbol), 0) >= 0 {
+            flow_sroa_fail(some_symbol(the_symbol(x.symbol)));
+            return FlowCarry { variable: -4 };
         }
         // A global variable (B3, --all): gg_globals at its offset.
         if now.flow_all && view.variable < 0 && global_variable(the_symbol(x.symbol)) { return FlowCarry { variable: -2, value: mem_global(global_offset(the_symbol(x.symbol))) }; }

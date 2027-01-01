@@ -176,16 +176,17 @@ struct IrBlock {
 }
 // A set of the function's variables, variable now.flow_vars + k at bit k %
 // 64 of word k / 64: since B2.4 an inlined callee's parameters and locals
-// are variables of its caller too, more than the 64 of a word.
-const FLOW_VARIABLES = 512;
-struct VarSet { w: u64[8] = [0; 8] }
+// are variables of its caller too, more than the 64 of a word. B3: a main
+// of the tests inlines mix at every call, past 512.
+const FLOW_VARIABLES = 2048;
+struct VarSet { w: u64[32] = [0; 32] }
 fn vs_has(s: VarSet, v: i64) -> bool { let k = v - now.flow_vars; return (s.w[k >> 6] >> (k & 63)) & 1 != 0; }
 fn vs_with(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; t.w[k >> 6] |= (1 as u64) << (k & 63); return t; }
 fn vs_without(s: VarSet, v: i64) -> VarSet { var t = s; let k = v - now.flow_vars; if k >= 0 && k < FLOW_VARIABLES { t.w[k >> 6] &= ~((1 as u64) << (k & 63)); } return t; }
-fn vs_union(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] |= b.w[k]; } return t; }
-fn vs_minus(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 8 { t.w[k] &= ~b.w[k]; } return t; }
-fn vs_meets(a: VarSet, b: VarSet) -> bool { for k in 8 { if a.w[k] & b.w[k] != 0 { return true; } } return false; }
-fn vs_equal(a: VarSet, b: VarSet) -> bool { for k in 8 { if a.w[k] != b.w[k] { return false; } } return true; }
+fn vs_union(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 32 { t.w[k] |= b.w[k]; } return t; }
+fn vs_minus(a: VarSet, b: VarSet) -> VarSet { var t = a; for k in 32 { t.w[k] &= ~b.w[k]; } return t; }
+fn vs_meets(a: VarSet, b: VarSet) -> bool { for k in 32 { if a.w[k] & b.w[k] != 0 { return true; } } return false; }
+fn vs_equal(a: VarSet, b: VarSet) -> bool { for k in 32 { if a.w[k] != b.w[k] { return false; } } return true; }
 // Whether variable v is live into or out of block b.
 fn live_into(b: i64, v: i64) -> bool { let k = v - now.flow_vars; return (ctx.ir_blocks[b].live_in.w[k >> 6] >> (k & 63)) & 1 != 0; }
 fn live_out_of(b: i64, v: i64) -> bool { let k = v - now.flow_vars; return (ctx.ir_blocks[b].live_out.w[k >> 6] >> (k & 63)) & 1 != 0; }
@@ -323,12 +324,12 @@ fn flow_enter(b: i64) {
 // ---- Variables --------------------------------------------------------------
 
 fn flow_new_variable(symbol: MaybeSymbol, ty: TypeId) -> i64 {
-    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); }
+    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); return now.flow_vars; }
     ctx.ir_vars.push(IrVariable { symbol: symbol, bits: flow_bits(ty), signed: flow_signed(ty), boolean: flow_boolean(ty) });
     return ctx.ir_vars.len - 1;
 }
 fn flow_hidden(bits: i64, signed: bool) -> i64 {
-    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); }
+    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); return now.flow_vars; }
     ctx.ir_vars.push(IrVariable { bits: bits, signed: signed, assigned: true });
     return ctx.ir_vars.len - 1;
 }
@@ -571,7 +572,10 @@ recursive fn flow_call(n: NodeId, statement: bool) -> MaybeValue {
     let id = the_spec(x.callee);
     let spec = ctx.specializations[id];
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
-    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.body.past == 0 { flow_fail(); return MaybeValue {}; }
+    if decl.flags & 6 != 0 || spec.body.past == 0 { flow_fail(); return MaybeValue {}; }
+    // B3: a nested function that reads nothing of its parent; one that
+    // captures stays in C.
+    if symbol_function(spec.symbol).past > 0 && nested_captures(id) { flow_fail(); return MaybeValue {}; }
     // B2.4: a callee the C inlines, lowered in place (inline.goose); one the
     // values around this call took for straight but that is not inlined
     // here after all (too deep) is no call this lowering can make.
@@ -656,6 +660,13 @@ fn flow_call_arguments(n: NodeId, id: SpecId, hidden: bool) -> i64 {
             if gpr + words <= 6 { gpr += words; } else { stack += words; }
         }
         p = ctx.edges[p - 1].next.past;
+    }
+    // B3: a nested callee's parent pointer, as the C passes it after the
+    // declared arguments; 0 where it captures nothing.
+    if symbol_function(spec.symbol).past > 0 {
+        ctx.flow_call_args.push(flow_constant(64, false, 0));
+        if gpr < 6 { ctx.flow_call_slots.push(gpr); gpr++; }
+        else { ctx.flow_call_slots.push(6 + stack); stack++; now.flow_stack_args = true; }
     }
     ctx.flow_carries.resize(mark);
     return if gpr < 6 { gpr } else { 6 + stack };
@@ -940,8 +951,8 @@ fn flow_trips(lo: u64, hi: u64, signed: bool) -> i64 {
 
 // The locals an island's statement reads, pushed on ctx.island_reads once
 // each in order: integer and boolean variables of the function being
-// lowered; false where it reads another of its locals (an array, a slice,
-// a struct), assigns anything, or holds a function.
+// lowered, and (B3) a local array, a slice or a struct; false where it
+// reads another of its locals, assigns anything, or holds a function.
 recursive fn island_reads_of(part: MaybeNode, mark: i64) -> bool {
     if part.past == 0 { return true; }
     let x = ctx.nodes[the_node(part)];
@@ -950,8 +961,10 @@ recursive fn island_reads_of(part: MaybeNode, mark: i64) -> bool {
         let s = the_symbol(x.symbol);
         let sym = ctx.symbols[s];
         if sym.scope != 0 && ctx.scopes[sym.scope].function == now.flow_spec {
-            let v = flow_variable_of(s);
-            if v < 0 || flow_bits(symbol_type(s)) == 0 { return false; }
+            let ty = symbol_type(s);
+            if flow_bits(ty) > 0 {
+                if flow_variable_of(s) < 0 { return false; }
+            } else if mem_kind(ty) != MEM_SLICE && !mem_local_array(ty) && !mem_laid_struct(ty) { return false; }
             var seen = false;
             for k in mark..ctx.island_reads.len { if ctx.island_reads[k] == s { seen = true; } }
             if !seen { ctx.island_reads.push(s); }
@@ -976,13 +989,31 @@ fn flow_island(n: NodeId) {
     else { ctx.island_reads.resize(mark); }
     let isl = ctx.islands[k];
     let args = ctx.flow_call_args.len; let slots = ctx.flow_call_slots.len;
+    var slot = 0;
     for j in 0..isl.count {
-        let v = flow_variable_of(ctx.island_reads[isl.first + j]);
-        ctx.flow_call_args.push(flow_read(v));
-        ctx.flow_call_slots.push(j);
+        let s = ctx.island_reads[isl.first + j];
+        let ty = symbol_type(s);
+        if flow_bits(ty) > 0 {
+            ctx.flow_call_args.push(flow_read(flow_variable_of(s)));
+            ctx.flow_call_slots.push(slot); slot++;
+        } else if mem_kind(ty) == MEM_SLICE {
+            let view = flow_view_of(s);
+            if view.kind != MEM_SLICE || view.variable < 0 { flow_fail(); return; }
+            ctx.flow_call_args.push(flow_read(view.variable));
+            ctx.flow_call_slots.push(slot); slot++;
+            ctx.flow_call_args.push(flow_read(view.len_var));
+            ctx.flow_call_slots.push(slot); slot++;
+        } else {
+            let view = flow_view_of(s);
+            if view.kind == MEM_ELEMS { flow_sroa_fail(view.root); return; }
+            if mem_field_variable(s, 0) >= 0 { flow_sroa_fail(some_symbol(s)); return; }
+            if view.kind != MEM_LOCAL { flow_fail(); return; }
+            ctx.flow_call_args.push(mem_frame(view.frame));
+            ctx.flow_call_slots.push(slot); slot++;
+        }
     }
     ctx.flow_islands.push(k);
-    flow_emit_call(ISLAND_CALLEE - k, args, 0, false, false, isl.count);
+    flow_emit_call(ISLAND_CALLEE - k, args, 0, false, false, slot);
     ctx.flow_call_args.resize(args); ctx.flow_call_slots.resize(slots);
 }
 
@@ -1806,6 +1837,8 @@ recursive fn flow_statement_at(n: NodeId) {
         return;
     }
     if x.tag == N_FOR { flow_for(n); return; }
+    // B3: a nested function's declaration is no statement of this body.
+    if x.tag == N_FUNCTION { return; }
     flow_fail();
 }
 // Whether a part names a symbol.
@@ -2332,6 +2365,25 @@ recursive fn flow_has_loop(part: MaybeNode) -> bool {
     return false;
 }
 
+// Whether nested function id reads a local or a parameter of its parent.
+recursive fn nested_reads_outer(part: MaybeNode, outer: SpecId) -> bool {
+    if part.past == 0 { return false; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_NAME && x.symbol.past > 0 {
+        let s = ctx.symbols[the_symbol(x.symbol)];
+        if s.scope != 0 && ctx.scopes[s.scope].function == some_spec(outer) { return true; }
+    }
+    if nested_reads_outer(x.a, outer) || nested_reads_outer(x.b, outer) || nested_reads_outer(x.c, outer) { return true; }
+    var e = x.first.past;
+    while e > 0 { if nested_reads_outer(some_node(ctx.edges[e - 1].value), outer) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+fn nested_captures(id: SpecId) -> bool {
+    let spec = ctx.specializations[id];
+    let parent = symbol_function(spec.symbol);
+    if parent.past == 0 { return false; }
+    return nested_reads_outer(spec.body, the_spec(parent));
+}
 // The blocks of a function the lowering takes, from now.flow_blocks on, the
 // first its entry; false where it does not take it. Its variables are from
 // now.flow_vars on, the parameters first.
@@ -2339,7 +2391,10 @@ fn flow_function(id: SpecId) -> bool {
     let spec = ctx.specializations[id];
     now.ir_pos = src_pos(ctx.symbols[spec.symbol].token);
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
-    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.result.past == 0 || spec.body.past == 0 { flow_why("foreign, nested or no body"); return false; }
+    if decl.flags & 6 != 0 || spec.result.past == 0 || spec.body.past == 0 { flow_why("foreign, nested or no body"); return false; }
+    // B3: a nested function that reads nothing of its parent; one that
+    // captures stays in C.
+    if symbol_function(spec.symbol).past > 0 && nested_captures(id) { flow_why("foreign, nested or no body"); return false; }
     let result = the_type(spec.result);
     // An integer or a boolean, or (B2.3) a struct of them, or none.
     let struct_result = mem_kind(result) == MEM_STRUCT;
@@ -2350,10 +2405,11 @@ fn flow_function(id: SpecId) -> bool {
     // literal's temporary is nothing the lowering keeps.
     for s in ctx.symbols {
         if s.scope == 0 || ctx.scopes[s.scope].function != some_spec(id) { continue; }
+        if s.kind == 3 { continue; }
         if s.ty.past == 0 { flow_why("a local of no type"); return false; }
         let st = the_type(s.ty);
         if s.kind == 4 && (ctx.types[st].kind == T_STRUCT || ctx.types[st].kind == T_ARRAY) { continue; }
-        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE && !mem_local_array(st)) { flow_why("a local's type"); return false; }
+        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE && !mem_local_array(st) && !mem_laid_struct(st)) { flow_why("a local's type"); return false; }
     }
     now.flow_blocks = ctx.ir_blocks.len as BlockEnd; now.flow_vars = ctx.ir_vars.len as VarEnd; now.flow_names = ctx.flow_names.len;
     now.flow_controls = ctx.flow_controls.len; now.flow_failed = false; now.flow_block = -1; now.flow_assigned = ctx.flow_assigned.len;
@@ -2425,6 +2481,16 @@ fn flow_function(id: SpecId) -> bool {
         index++; e = ctx.edges[e - 1].next.past;
     }
     now.flow_params = index;
+    // B3: a nested function's parent pointer, as the C takes it after the
+    // declared parameters; unread where it captures nothing.
+    if symbol_function(spec.symbol).past > 0 {
+        var slot = 0;
+        if gpr < 6 { slot = gpr; gpr++; } else { slot = 6 + stack; stack++; now.flow_stack_args = true; }
+        let v = flow_hidden(64, false);
+        ctx.ir_vars[v].parameter = slot;
+        if slot >= 6 { ctx.ir_vars[v].stack_param = slot - 6; }
+        ctx.ir_vars[v].assigned = false;
+    }
     now.flow_base_slot = if gpr < 6 { gpr } else { 6 + stack };
     let body = ctx.nodes[the_node(spec.body)];
     if body.tag != N_BLOCK { return false; }

@@ -1598,7 +1598,8 @@ fn block_leaf(index: i64) -> ValueId {
     // read: placed's loads of slots), not a register's value.
     let load = entry_mem(index);
     var i = now.opt_first;
-    while i < ctx.ir_values.len {
+    let end = if now.sched_on { now.sched_at } else { ctx.ir_values.len };
+    while i < end {
         let x = ctx.ir_values[i];
         if (x.op == IR_GET || x.op == IR_LOAD) && x.index == index && (x.op == IR_LOAD) == load { return i as ValueId; }
         i++;
@@ -1787,7 +1788,16 @@ fn list_schedule(first: i64, last: i64) {
     }
 }
 fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId {
-    now.opt_first = ctx.ir_values.len;
+    // B3: dry runs of one block reuse the previous strategy's slots.
+    if now.asm_dry && now.sched_block == now.cur_block && now.sched_base >= 0 {
+        now.opt_first = now.sched_base;
+    } else {
+        now.sched_base = ctx.ir_values.len;
+        now.sched_block = now.cur_block;
+        now.opt_first = now.sched_base;
+    }
+    now.sched_at = now.opt_first;
+    now.sched_on = now.asm_dry;
     copied_leaves(first, last);
     var kept: bool[>..<] = [];
     for j0 in first..last { kept.push(false); }
@@ -1920,5 +1930,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
         if (x.op == IR_KEEP && !memory) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index, pos: x.pos }); }
         i++;
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index, pos: t.pos });
+    let done = ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index, pos: t.pos });
+    now.sched_on = false;
+    return done;
 }

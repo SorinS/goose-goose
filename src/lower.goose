@@ -79,15 +79,21 @@ struct IrValue {
 // A parameter's or local's value in the function being lowered.
 struct IrName { symbol: SymbolId, value: ValueId }
 
-// The width in bits of a plain integer type of 1, 2, 4 or 8 bytes, and 0
-// for any other type, an index or bound type among them.
+// The width in bits of an integer type of 1, 2, 4 or 8 bytes, and 0 for any
+// other type. B3: an index or bound type is the unsigned integer of its
+// width (shapes' Slot).
 fn ir_bits(ty: TypeId) -> i64 {
     let t = ctx.types[ty];
-    if t.kind != T_INTEGER || t.owner.past > 0 || t.flags & (INT_INDEX | INT_BOUND) != 0 { return 0; }
+    if t.kind != T_INTEGER { return 0; }
+    if t.owner.past > 0 && t.flags & (INT_INDEX | INT_BOUND) == 0 { return 0; }
     if t.bytes == 1 || t.bytes == 2 || t.bytes == 4 || t.bytes == 8 { return t.bytes * 8; }
     return 0;
 }
-fn ir_signed(ty: TypeId) -> bool { return ctx.types[ty].flags & INT_UNSIGNED == 0; }
+fn ir_signed(ty: TypeId) -> bool {
+    let t = ctx.types[ty];
+    if t.flags & (INT_INDEX | INT_BOUND) != 0 { return false; }
+    return t.flags & INT_UNSIGNED == 0;
+}
 // A value of `bits` bits as a 64-bit register holds it: its low bits, sign-
 // or zero-extended. C's conversion to the type does the same.
 fn wrapped(value: u64, bits: i64, signed: bool) -> u64 {
@@ -100,6 +106,16 @@ fn wrapped(value: u64, bits: i64, signed: bool) -> u64 {
 fn ir_value(v: IrValue) -> ValueId {
     var w = v;
     if w.pos == 0 { w.pos = now.ir_pos; }
+    // B3: a dry-run schedule of a block reuses the values the previous
+    // strategy of that block wrote, so a main of many blocks (each call
+    // ends one) does not fill the 2 GB of data stacks with 144 copies.
+    if now.sched_on {
+        if now.sched_at < ctx.ir_values.len { ctx.ir_values[now.sched_at] = w; }
+        else { ctx.ir_values.push(w); }
+        let id = now.sched_at as ValueId;
+        now.sched_at++;
+        return id;
+    }
     ctx.ir_values.push(w);
     return (ctx.ir_values.len - 1) as ValueId;
 }

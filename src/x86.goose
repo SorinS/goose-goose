@@ -1877,7 +1877,6 @@ fn assemble_program(directory: const u8[:]) {
             now.flow_why = "";
             let taken = flow_assemble(id, save_text(str(directory, separator, function_symbol(id), ".asm")));
             if !taken && now.flow_trace { write_stderr(str("why: ", ctx.tokens[ctx.symbols[spec.symbol].token].text, " (specialization ", id, "): ", if now.flow_why.len > 0 { now.flow_why } else { "?" }, "\n")); }
-            if now.asm_x & 8192 != 0 { write_stderr(str("values: ", ctx.tokens[ctx.symbols[spec.symbol].token].text, " (specialization ", id, "): ", ctx.ir_values.len - first, " of ", ctx.ir_values.len, "\n")); }
             continue;
         }
         // The orders of operands, the operand that takes its value's
@@ -3585,9 +3584,12 @@ fn flow_choose(entry: i64) -> bool {
             let share = passes == 2 && pass == 0;
             let strategy = s0 + (if share { SHARE_LOADS } else { 0 });
             now.opt_share_loads = share;
+            // Dry before the schedule: scheduled_block reuses this block's
+            // slots only then, so a main of many blocks does not keep a copy
+            // of each of the ~144 strategies (kernels' main, 2 GB of stacks).
+            now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
             let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(s0, 144), strategy_reverse(s0, 144));
             now.opt_share_loads = false;
-            now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
             strategy_flags(s0, 144);
             uop_restore(state);
             if listed { model_reset(); now.model_on = true; }
@@ -3855,7 +3857,9 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     now.flow_no_residency = false;
     var taken = false;
     var tries = 0;
-    while tries < 8 {
+    // One retry for each local array a use sends to the frame, and for the
+    // loops' 64-bit constants: a main of the tests has eight such arrays.
+    while tries < 64 {
         now.flow_sroa_retry = false; now.flow_why = "";
         taken = flow_assemble_tries(id, path);
         if taken || !now.flow_sroa_retry { break; }
@@ -3960,6 +3964,7 @@ fn asm_unwind(m: AsmMark) {
     if ni >= 0 && ni <= ctx.asm_islands.len { ctx.asm_islands.resize(ni); }
 }
 fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
+    now.sched_on = false; now.sched_block = -1; now.sched_base = -1; now.sched_at = 0;
     let lowered = flow_function(id);
     now.ir_pos = 0;
     if !lowered { return false; }
