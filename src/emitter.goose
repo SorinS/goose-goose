@@ -1240,6 +1240,26 @@ fn generate_c() {
     if now.asm_helpers & (1 << HELPER_ABORT) != 0 { ctx.c_final.append("void gg_asm_abort(void *data, int64_t len) { gg_write(stderr, gg_view(data, len)); gg_fail(\"abort\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_ASSERT) != 0 { ctx.c_final.append("void gg_asm_assert(uint8_t ok) { if (!ok) gg_fail(\"assertion failed\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_WRITE) != 0 { ctx.c_final.append("void gg_asm_write_stdout(void *data, int64_t len) { gg_write(stdout, gg_view(data, len)); }\n"); }
+    // B3, --all: floats as bits in general registers, so the assembly needs no xmm.
+    if now.asm_helpers & (1 << HELPER_FLOAT) != 0 { ctx.c_final.append("void gg_asm_float(void *header, gg_stack *stack, uint64_t bits) { double n; memcpy(&n, &bits, 8); gg_float(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_FLOAT32) != 0 { ctx.c_final.append("void gg_asm_float32(void *header, gg_stack *stack, uint32_t bits) { float n; memcpy(&n, &bits, 4); gg_float32(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_TEXT) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_text(void *data, int64_t len) { char b[128]; double n; uint64_t bits; if (len < 0 || len >= 128) gg_fail(\"float literal\"); if (len > 0) memcpy(b, data, (size_t)len); b[len] = 0; n = strtod(b, NULL); memcpy(&bits, &n, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_I_TO_F64) != 0 { ctx.c_final.append("uint64_t gg_asm_i_to_f64(int64_t n) { double d = (double)n; uint64_t bits; memcpy(&bits, &d, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_U_TO_F64) != 0 { ctx.c_final.append("uint64_t gg_asm_u_to_f64(uint64_t n) { double d = (double)n; uint64_t bits; memcpy(&bits, &d, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_ADD) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_add(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x + y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_SUB) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_sub(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x - y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_MUL) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_mul(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x * y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_DIV) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_div(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x / y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_NEG) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_neg(uint64_t a) { double x, z; uint64_t bits; memcpy(&x, &a, 8); z = -x; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_I_TO_F32) != 0 { ctx.c_final.append("uint32_t gg_asm_i_to_f32(int64_t n) { float d = (float)n; uint32_t bits; memcpy(&bits, &d, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_U_TO_F32) != 0 { ctx.c_final.append("uint32_t gg_asm_u_to_f32(uint64_t n) { float d = (float)n; uint32_t bits; memcpy(&bits, &d, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_ADD) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_add(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x + y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_SUB) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_sub(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x - y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_MUL) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_mul(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x * y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_DIV) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_div(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x / y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_NEG) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_neg(uint32_t a) { float x, z; uint32_t bits; memcpy(&x, &a, 4); z = -x; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_TO_F64) != 0 { ctx.c_final.append("uint64_t gg_asm_f32_to_f64(uint32_t bits) { float f; double d; uint64_t out; memcpy(&f, &bits, 4); d = (double)f; memcpy(&out, &d, 8); return out; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_TO_F32) != 0 { ctx.c_final.append("uint32_t gg_asm_f64_to_f32(uint64_t bits) { double d; float f; uint32_t out; memcpy(&d, &bits, 8); f = (float)d; memcpy(&out, &f, 4); return out; }\n"); }
     if now.asm_helpers & (1 << HELPER_LITS) != 0 {
         ctx.c_final.append("const unsigned char gg_asm_lits[");
         format(ctx.c_final, if ctx.asm_lit_bytes.len > 0 { ctx.asm_lit_bytes.len } else { 1 }, "] = {");

@@ -364,11 +364,12 @@ fn mem_constant64(c: u64) -> ValueId { return flow_constant(64, true, c); }
 // where index >= length (or index > length, `above`), unsigned.
 fn mem_check(index: ValueId, length: ValueId, above: bool) {
     let x = ctx.ir_values[index]; let y = ctx.ir_values[length];
-    // Both constants: decided now; one that fails stays in C.
+    // Both constants: decided now. One that fails stays in C, unless --all
+    // asks for the check the C makes, which panics.
     if x.op == IR_CONST && y.op == IR_CONST {
         let fails = if above { x.constant > y.constant } else { x.constant >= y.constant };
-        if fails { flow_fail(); }
-        return;
+        if fails && !now.flow_all { flow_fail(); return; }
+        if !fails { return; }
     }
     let helper = if above { HELPER_SLICE } else { HELPER_INDEX };
     let c = ir_value(IrValue { op: IR_CHECK, bits: 64, signed: false, a: some_value(index), b: some_value(length), constant: bit_of(above), index: helper });
@@ -933,8 +934,12 @@ fn mem_element_variable(n: NodeId) -> i64 {
     if i.past == 0 || now.flow_failed || !flow_open() { flow_fail(); return -2; }
     let c = ctx.ir_values[the_value(i)];
     if c.op != IR_CONST { flow_sroa_fail(view.root); return -2; }
-    // A constant index out of bounds panics in the C: that stays in C.
-    if c.constant >= view.count as! u64 { flow_fail(); return -2; }
+    // A constant index out of bounds panics in the C: that stays in C,
+    // unless --all sends the array to the frame, where the check panics.
+    if c.constant >= view.count as! u64 {
+        if now.flow_all { flow_sroa_fail(view.root); return -2; }
+        flow_fail(); return -2;
+    }
     return view.variable + (c.constant as! i64);
 }
 // The elements of an array value of type `ty`, each converted to the element
@@ -2538,33 +2543,38 @@ recursive fn mem_format(n: NodeId) -> bool {
     return mem_render_into_held(n, the_value(held.header), mem_stack_word(held), true);
 }
 recursive fn mem_render_into_held(n: NodeId, header: ValueId, stack: ValueId, skip_first: bool) -> bool {
+    // The header and the stack pointer live across each argument's calls.
+    let hv = flow_hidden(64, false); let sv = flow_hidden(64, false);
+    flow_write(hv, header); flow_write(sv, stack);
     var e = ctx.nodes[n].first.past;
     if skip_first && e > 0 { e = ctx.edges[e - 1].next.past; }
     while e > 0 {
         let arg = ctx.edges[e - 1].value;
-        if !mem_render_one_held(arg, header, stack) { return false; }
+        if !mem_render_one_held(arg, hv, sv) { return false; }
         e = ctx.edges[e - 1].next.past;
     }
     return true;
 }
 recursive fn mem_render_one(n: NodeId, frame: i64, slot: i64) -> bool {
-    return mem_render_one_held(n, mem_frame(frame), mem_stack_ptr(slot));
+    let hv = flow_hidden(64, false); let sv = flow_hidden(64, false);
+    flow_write(hv, mem_frame(frame)); flow_write(sv, mem_stack_ptr(slot));
+    return mem_render_one_held(n, hv, sv);
 }
-recursive fn mem_render_one_held(n: NodeId, header: ValueId, stack: ValueId) -> bool {
+recursive fn mem_render_one_held(n: NodeId, hv: i64, sv: i64) -> bool {
     let t = decay(value_of(n)).ty;
     let k = ctx.types[t].kind;
     if k == T_SLICE || stacked(t) || ctx.nodes[n].tag == N_STRING || (k == T_ARRAY && ctx.types[t].flags == 0 && element_type(t) == some_type(byte_type())) {
         let s = mem_slice_of(n);
         if !s.ok { return false; }
-        mem_append_call(header, stack, the_value(s.data), the_value(s.len), 1);
+        mem_append_call(flow_read(hv), flow_read(sv), the_value(s.data), the_value(s.len), 1);
         return !now.flow_failed;
     }
     if k == T_INTEGER {
         let v = flow_expression(n);
         if v.past == 0 { return false; }
         let mark = ctx.flow_call_args.len; let slots = ctx.flow_call_slots.len;
-        ctx.flow_call_args.push(header); ctx.flow_call_slots.push(0);
-        ctx.flow_call_args.push(stack); ctx.flow_call_slots.push(1);
+        ctx.flow_call_args.push(flow_read(hv)); ctx.flow_call_slots.push(0);
+        ctx.flow_call_args.push(flow_read(sv)); ctx.flow_call_slots.push(1);
         let wide = ir_convert_to(the_value(v), 64, flow_signed(t));
         ctx.flow_call_args.push(wide); ctx.flow_call_slots.push(2);
         let helper = if ctx.types[t].flags & INT_UNSIGNED != 0 || is_index(t) { HELPER_UNSIGNED } else { HELPER_INTEGER };
@@ -2577,15 +2587,117 @@ recursive fn mem_render_one_held(n: NodeId, header: ValueId, stack: ValueId) -> 
         let v = flow_expression(n);
         if v.past == 0 { return false; }
         let mark = ctx.flow_call_args.len; let slots = ctx.flow_call_slots.len;
-        ctx.flow_call_args.push(header); ctx.flow_call_slots.push(0);
-        ctx.flow_call_args.push(stack); ctx.flow_call_slots.push(1);
+        ctx.flow_call_args.push(flow_read(hv)); ctx.flow_call_slots.push(0);
+        ctx.flow_call_args.push(flow_read(sv)); ctx.flow_call_slots.push(1);
         ctx.flow_call_args.push(ir_convert_to(the_value(v), 32, false)); ctx.flow_call_slots.push(2);
         now.flow_helpers |= 1 << HELPER_BOOL;
         flow_emit_call(-1 - HELPER_BOOL, mark, 0, false, false, -1);
         ctx.flow_call_args.resize(mark); ctx.flow_call_slots.resize(slots);
         return !now.flow_failed;
     }
+    // B3, --all: an f32 or an f64, as bits, rendered as the C's gg_float.
+    if now.flow_all && k == T_FLOAT {
+        let v = mem_float_bits(n);
+        if v.past == 0 || now.flow_failed || !flow_open() { return false; }
+        let mark = ctx.flow_call_args.len; let slots = ctx.flow_call_slots.len;
+        ctx.flow_call_args.push(flow_read(hv)); ctx.flow_call_slots.push(0);
+        ctx.flow_call_args.push(flow_read(sv)); ctx.flow_call_slots.push(1);
+        ctx.flow_call_args.push(the_value(v)); ctx.flow_call_slots.push(2);
+        let helper = if ctx.types[t].bytes == 4 { HELPER_FLOAT32 } else { HELPER_FLOAT };
+        now.flow_helpers |= 1 << helper;
+        flow_emit_call(-1 - helper, mark, 0, false, false, -1);
+        ctx.flow_call_args.resize(mark); ctx.flow_call_slots.resize(slots);
+        return !now.flow_failed;
+    }
     return false;
+}
+// A helper of one bits argument, the result bits of `bits` bits.
+fn mem_bits_call1(helper: i64, a: ValueId, bits: i64) -> MaybeValue {
+    let mark = ctx.flow_call_args.len; let slots = ctx.flow_call_slots.len;
+    ctx.flow_call_args.push(a); ctx.flow_call_slots.push(0);
+    now.flow_helpers |= 1 << helper;
+    let r = flow_emit_call(-1 - helper, mark, bits, false, false, -1);
+    ctx.flow_call_args.resize(mark); ctx.flow_call_slots.resize(slots);
+    return r;
+}
+// A helper of two bits arguments.
+fn mem_bits_call2(helper: i64, a: ValueId, b: ValueId, bits: i64) -> MaybeValue {
+    let mark = ctx.flow_call_args.len; let slots = ctx.flow_call_slots.len;
+    ctx.flow_call_args.push(a); ctx.flow_call_slots.push(0);
+    ctx.flow_call_args.push(b); ctx.flow_call_slots.push(1);
+    now.flow_helpers |= 1 << helper;
+    let r = flow_emit_call(-1 - helper, mark, bits, false, false, -1);
+    ctx.flow_call_args.resize(mark); ctx.flow_call_slots.resize(slots);
+    return r;
+}
+// B3, --all: a float expression as its IEEE bits, 32 or 64, in a general
+// register. Literals, integer conversions, unary `-`, and `+ - * /`.
+recursive fn mem_float_bits(n: NodeId) -> MaybeValue {
+    if !now.flow_all || !flow_open() || now.flow_failed { return MaybeValue {}; }
+    let x = ctx.nodes[n];
+    if x.ty.past == 0 { return MaybeValue {}; }
+    let ty = the_type(x.ty);
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_float_bits(the_node(x.a)); }
+    if ctx.types[ty].kind != T_FLOAT {
+        if ctx.types[ty].kind != T_INTEGER { return MaybeValue {}; }
+        let v = flow_expression(n);
+        if v.past == 0 { return MaybeValue {}; }
+        let unsigned = ctx.types[ty].flags & INT_UNSIGNED != 0 || is_index(ty);
+        let wide = ir_convert_to(the_value(v), 64, !unsigned);
+        return mem_bits_call1(if unsigned { HELPER_U_TO_F64 } else { HELPER_I_TO_F64 }, wide, 64);
+    }
+    let single = ctx.types[ty].bytes == 4;
+    let bits = if single { 32 } else { 64 };
+    if x.tag == N_FLOAT {
+        let s = ctx.tokens[x.token].text;
+        let off = mem_intern_lit(s);
+        let r = mem_bits_call2(HELPER_F64_TEXT, mem_lit(off), mem_constant64(s.len as! u64), 64);
+        if r.past == 0 { return MaybeValue {}; }
+        if single { return mem_bits_call1(HELPER_F64_TO_F32, the_value(r), 32); }
+        return r;
+    }
+    if x.tag == N_CAST && x.a.past > 0 {
+        let a = the_node(x.a);
+        if ctx.nodes[a].ty.past == 0 { return MaybeValue {}; }
+        let at = decay(value_of(a)).ty;
+        if ctx.types[at].kind == T_INTEGER {
+            let v = flow_expression(a);
+            if v.past == 0 { return MaybeValue {}; }
+            let unsigned = ctx.types[at].flags & INT_UNSIGNED != 0 || is_index(at);
+            let wide = ir_convert_to(the_value(v), 64, !unsigned);
+            if single { return mem_bits_call1(if unsigned { HELPER_U_TO_F32 } else { HELPER_I_TO_F32 }, wide, 32); }
+            return mem_bits_call1(if unsigned { HELPER_U_TO_F64 } else { HELPER_I_TO_F64 }, wide, 64);
+        }
+        if ctx.types[at].kind == T_FLOAT {
+            let v = mem_float_bits(a);
+            if v.past == 0 { return MaybeValue {}; }
+            if ctx.types[at].bytes == ctx.types[ty].bytes { return v; }
+            if single { return mem_bits_call1(HELPER_F64_TO_F32, the_value(v), 32); }
+            return mem_bits_call1(HELPER_F32_TO_F64, the_value(v), 64);
+        }
+        return MaybeValue {};
+    }
+    if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "-" {
+        let v = mem_float_bits(the_node(x.a));
+        if v.past == 0 { return MaybeValue {}; }
+        return mem_bits_call1(if single { HELPER_F32_NEG } else { HELPER_F64_NEG }, the_value(v), bits);
+    }
+    if x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 {
+        let op = ctx.tokens[x.token].text;
+        var helper = 0;
+        if op == "+" { helper = if single { HELPER_F32_ADD } else { HELPER_F64_ADD }; }
+        if op == "-" { helper = if single { HELPER_F32_SUB } else { HELPER_F64_SUB }; }
+        if op == "*" { helper = if single { HELPER_F32_MUL } else { HELPER_F64_MUL }; }
+        if op == "/" { helper = if single { HELPER_F32_DIV } else { HELPER_F64_DIV }; }
+        if helper == 0 { return MaybeValue {}; }
+        let a0 = mem_float_bits(the_node(x.a));
+        if a0.past == 0 { return MaybeValue {}; }
+        let carry = flow_carry(the_value(a0));
+        let b = mem_float_bits(the_node(x.b));
+        if b.past == 0 || now.flow_failed || !flow_open() { return MaybeValue {}; }
+        return mem_bits_call2(helper, flow_uncarry(carry), the_value(b), bits);
+    }
+    return MaybeValue {};
 }
 // Closes the data stacks this function opened, before it returns.
 fn mem_close_stacks() {

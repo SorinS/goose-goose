@@ -266,6 +266,8 @@ recursive fn straight_expression(part: MaybeNode) -> bool {
     if x.tag == N_CALL {
         if x.builtin != 0 || x.callee.past == 0 || !inline_straight(the_spec(x.callee)) { return false; }
     }
+    // B3, --all: a float value is made by the runtime's helpers, which end the block.
+    if now.flow_all && x.ty.past > 0 && ctx.types[the_type(x.ty)].kind == T_FLOAT { return false; }
     if x.tag == N_BINARY && x.a.past > 0 && x.b.past > 0 {
         let op = ctx.tokens[x.token].text;
         if (op == "&&" || op == "||") && flow_effects(x.b) { return false; }

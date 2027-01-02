@@ -57,7 +57,7 @@ whether it is right, and the same speed gate decides whether it ships.
 | Repository | What it is | State |
 |---|---|---|
 | goose (upstream) | Goose's compiler: Goose to C, `goose check`, `goose run` (in-process), `goose build` | v2026.7; `-g` debug info and `goose run -g` backtraces merged |
-| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; the front end (F1 to F5) reads goose-crypto, its C at the extern boundary goose's (F5) and its BigInt goose's frame object; B3: with `--all` the tests compile through the assembly backend (1,601 functions, main in all 49 programs; float_len stays in C) and so do goose-goose's own sources (342 functions in assembly) |
+| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; the front end (F1 to F5) reads goose-crypto, its C at the extern boundary goose's (F5) and its BigInt goose's frame object; B3: with `--all` the tests compile through the assembly backend (1,602 functions, main in all 49 programs) and so do goose-goose's own sources (3,432 functions in assembly; the seven `extern fn` with no Goose body stay in C) |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
 | goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM code reader; the byte decoder; the byte check; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
@@ -674,10 +674,11 @@ proved through hiss.
   list scheduler with a model of the core for loop blocks (roomy as fast
   as GCC's code).
 - **B3:** goose-goose compiles its own tests, then itself, through the
-  assembly backend. With `--all` the 49 test programs write 1,601
-  assembly files, main in every one; tests/b3/calls' float_len stays in
-  C. goose-goose's sources compile with `-s --all` (342 functions in
-  assembly). Without `--all` globals stay in C.
+  assembly backend. With `--all` the 49 test programs write 1,602
+  assembly files, main in every one. goose-goose's sources compile with
+  `-s --all` (3,432 functions in assembly; 174 specializations of the
+  seven `extern fn` with no Goose body stay in C). Without `--all`
+  globals stay in C.
 - **B4:** a real register allocator and scheduler; AArch64.
 - **A5 (done):** the byte check on whole linked binaries, with relocations.
 - **Alongside:**

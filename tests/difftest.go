@@ -412,7 +412,7 @@ var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 // What an assembly function may call (B2.2): another goose function, or
 // one of the runtime's helpers the C defines with external linkage. The
 // panic of a zero divisor does not return, and may end the file.
-var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_island_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds|gg_asm_equal|gg_asm_append|gg_asm_push|gg_asm_resize|gg_asm_clear|gg_asm_pop|gg_asm_open|gg_asm_integer|gg_asm_unsigned|gg_asm_bool|gg_asm_close|gg_asm_stack|gg_asm_exit|gg_asm_abort|gg_asm_assert|gg_asm_write_stdout|gg_globals|gg_asm_lits)$`)
+var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_island_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds|gg_asm_equal|gg_asm_append|gg_asm_push|gg_asm_resize|gg_asm_clear|gg_asm_pop|gg_asm_open|gg_asm_integer|gg_asm_unsigned|gg_asm_bool|gg_asm_close|gg_asm_stack|gg_asm_exit|gg_asm_abort|gg_asm_assert|gg_asm_write_stdout|gg_asm_float|gg_asm_float32|gg_asm_f64_text|gg_asm_i_to_f64|gg_asm_u_to_f64|gg_asm_f64_add|gg_asm_f64_sub|gg_asm_f64_mul|gg_asm_f64_div|gg_asm_f64_neg|gg_asm_i_to_f32|gg_asm_u_to_f32|gg_asm_f32_add|gg_asm_f32_sub|gg_asm_f32_mul|gg_asm_f32_div|gg_asm_f32_neg|gg_asm_f32_to_f64|gg_asm_f64_to_f32|gg_globals|gg_asm_lits)$`)
 
 // B3: the data an assembly function may name, which it reads and writes and
 // never calls: the C's gg_globals, as `[rel gg_globals]` or `[rel
@@ -1164,7 +1164,23 @@ func externs(hFile string) ([]signature, error) {
 		sig := signature{id: m[3], sym: m[2], result: m[1]}
 		for _, p := range strings.Split(m[4], ", ") {
 			words := strings.Fields(p)
-			sig.params = append(sig.params, strings.Join(words[:len(words)-1], " "))
+			if len(words) == 0 {
+				continue
+			}
+			// `struct gg_frame_N *parent`: the `*` belongs to the type, not the name.
+			last := words[len(words)-1]
+			typ := ""
+			if len(words) > 1 {
+				typ = strings.Join(words[:len(words)-1], " ")
+			}
+			for strings.HasPrefix(last, "*") {
+				typ += "*"
+				last = last[1:]
+			}
+			if typ == "" {
+				typ = last
+			}
+			sig.params = append(sig.params, typ)
 		}
 		out = append(out, sig)
 	}
@@ -1173,7 +1189,8 @@ func externs(hFile string) ([]signature, error) {
 
 // The functions (d) calls on random arguments: not main (B2.5), whose run
 // is the program's, nor a function that runs a statement in C (an island,
-// a print), whose output the program's run compares.
+// a print), whose output the program's run compares, nor a nested function
+// (B3), whose C takes the parent's frame.
 func callable(sigs []signature, sDir string) []signature {
 	var out []signature
 	for _, sig := range sigs {
@@ -1184,6 +1201,15 @@ func callable(sigs []signature, sDir string) []signature {
 		}
 		text := string(data)
 		if strings.HasPrefix(text, "; goose-goose: main(") || strings.Contains(text, "\nextern gg_island_") {
+			continue
+		}
+		nested := false
+		for _, p := range sig.params {
+			if strings.Contains(p, "gg_frame_") {
+				nested = true
+			}
+		}
+		if nested {
 			continue
 		}
 		out = append(out, sig)

@@ -87,6 +87,28 @@ const HELPER_ABORT = 20;
 const HELPER_ASSERT = 21;
 // B3, --all: print(...), rendered into a temporary array then written.
 const HELPER_WRITE = 22;
+// B3, --all: a float as bits in a general register: strtod of a literal,
+// integer conversions, arithmetic, and gg_float / gg_float32 into a
+// resizable array (`str` of an f32 or an f64).
+const HELPER_FLOAT = 23;
+const HELPER_FLOAT32 = 24;
+const HELPER_F64_TEXT = 25;
+const HELPER_I_TO_F64 = 26;
+const HELPER_U_TO_F64 = 27;
+const HELPER_F64_ADD = 28;
+const HELPER_F64_SUB = 29;
+const HELPER_F64_MUL = 30;
+const HELPER_F64_DIV = 31;
+const HELPER_F64_NEG = 32;
+const HELPER_I_TO_F32 = 33;
+const HELPER_U_TO_F32 = 34;
+const HELPER_F32_ADD = 35;
+const HELPER_F32_SUB = 36;
+const HELPER_F32_MUL = 37;
+const HELPER_F32_DIV = 38;
+const HELPER_F32_NEG = 39;
+const HELPER_F32_TO_F64 = 40;
+const HELPER_F64_TO_F32 = 41;
 // Why a function that reads or writes a global variable stays in C without
 // --all (memory.goose's global variables).
 fn global_why() -> const u8[:] { return "a global variable: no form Graken's reader takes reaches the C's gg_globals ([rel gg_globals+n]); --all takes it"; }
@@ -111,6 +133,25 @@ fn helper_name(k: i64) -> const u8[:] {
     if k == HELPER_ABORT { return "gg_asm_abort"; }
     if k == HELPER_ASSERT { return "gg_asm_assert"; }
     if k == HELPER_WRITE { return "gg_asm_write_stdout"; }
+    if k == HELPER_FLOAT { return "gg_asm_float"; }
+    if k == HELPER_FLOAT32 { return "gg_asm_float32"; }
+    if k == HELPER_F64_TEXT { return "gg_asm_f64_text"; }
+    if k == HELPER_I_TO_F64 { return "gg_asm_i_to_f64"; }
+    if k == HELPER_U_TO_F64 { return "gg_asm_u_to_f64"; }
+    if k == HELPER_F64_ADD { return "gg_asm_f64_add"; }
+    if k == HELPER_F64_SUB { return "gg_asm_f64_sub"; }
+    if k == HELPER_F64_MUL { return "gg_asm_f64_mul"; }
+    if k == HELPER_F64_DIV { return "gg_asm_f64_div"; }
+    if k == HELPER_F64_NEG { return "gg_asm_f64_neg"; }
+    if k == HELPER_I_TO_F32 { return "gg_asm_i_to_f32"; }
+    if k == HELPER_U_TO_F32 { return "gg_asm_u_to_f32"; }
+    if k == HELPER_F32_ADD { return "gg_asm_f32_add"; }
+    if k == HELPER_F32_SUB { return "gg_asm_f32_sub"; }
+    if k == HELPER_F32_MUL { return "gg_asm_f32_mul"; }
+    if k == HELPER_F32_DIV { return "gg_asm_f32_div"; }
+    if k == HELPER_F32_NEG { return "gg_asm_f32_neg"; }
+    if k == HELPER_F32_TO_F64 { return "gg_asm_f32_to_f64"; }
+    if k == HELPER_F64_TO_F32 { return "gg_asm_f64_to_f32"; }
     return "gg_asm_division_by_zero";
 }
 // B3, --all: a reference to a resizable array, two words (header and stack).
@@ -546,6 +587,8 @@ recursive fn flow_has_call(part: MaybeNode) -> bool {
     let x = ctx.nodes[the_node(part)];
     if x.tag == N_FUNCTION { return false; }
     if x.tag == N_CALL && (x.builtin == 0 || (now.flow_all && (x.builtin == 20 || x.builtin == 21 || x.builtin == 22 || x.builtin == 23 || x.builtin == 24 || x.builtin == 25 || (x.builtin >= 10 && x.builtin <= 14)))) && !(x.builtin == 0 && x.callee.past > 0 && inline_straight(the_spec(x.callee))) { return true; }
+    // B3, --all: a float value is made by the runtime's helpers, which end the block.
+    if now.flow_all && x.ty.past > 0 && ctx.types[the_type(x.ty)].kind == T_FLOAT { return true; }
     // B3, --all: an `if` value that is no select ends the block.
     if now.flow_all && x.tag == N_IF && !flow_selectable(the_node(part)) { return true; }
     if x.tag == N_BINARY && x.ty.past > 0 && flow_signed_division(the_node(part)) { return true; }
