@@ -753,6 +753,12 @@ recursive fn flow_call(n: NodeId, statement: bool) -> MaybeValue {
             if !mem_call_stacked(n, mem_frame(frame), mem_stack_ptr(slot)) { flow_fail(); }
             return MaybeValue {};
         }
+        // B3, --all: a discarded slice result, as a statement.
+        if now.flow_all && statement && mem_kind(r) == MEM_SLICE {
+            let s = mem_call_slice(n);
+            if !s.ok { flow_fail(); }
+            return MaybeValue {};
+        }
         if flow_bits(r) == 0 || ctx.types[r].size_class != 0 { flow_fail(); return MaybeValue {}; }
         bits = flow_bits(r); signed = flow_signed(r); boolean = flow_boolean(r);
     }

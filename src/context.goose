@@ -5,6 +5,7 @@ root struct Compiler {
     sources: Source[>..] = [],
     text_storage: u8[>..] = [],
     // B3: interned own_text strings, so assembly retries do not fill text_storage.
+    // The index doubles when it is half full (model.goose's own_text).
     text_index: i64[>..] = [],
     text_starts: i64[>..] = [],
     text_lens: i64[>..] = [],

@@ -455,7 +455,6 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
     let void = ctx.types[rt].kind == T_VOID;
     let slice = now.flow_all && mem_kind(rt) == MEM_SLICE;
     if void && !statement { flow_fail(); return MaybeValue {}; }
-    if slice && statement { flow_fail(); return MaybeValue {}; }
     let straight = inline_straight(id);
     now.flow_new = true;
     // A parameter or result of 8 or 16 bits (the eligibility rule's).
@@ -581,7 +580,7 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
     now.flow_result_slice = frame.slice; now.flow_result_stacked = frame.stacked; now.flow_result_header = frame.result_header; now.flow_result_stack = frame.result_stack;
     // A straight callee stayed in the block (flow_has_call counted on it).
     if straight && now.flow_block != before { flow_fail(); }
-    if now.flow_failed || !flow_open() || void { return MaybeValue {}; }
+    if now.flow_failed || !flow_open() || void || (slice && statement) { return MaybeValue {}; }
     if slice { now.flow_inline_len = result_len; }
     return some_value(flow_read(result));
 }

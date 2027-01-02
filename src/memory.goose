@@ -438,6 +438,17 @@ fn mem_pointer_of(n: NodeId) -> i64 {
 recursive fn mem_place(n: NodeId) -> FlowPlace {
     let x = ctx.nodes[n];
     if x.tag == N_UNARY && x.a.past > 0 && ctx.tokens[x.token].text == "(" { return mem_place(the_node(x.a)); }
+    // B3, --all: a struct literal, written to the frame, so a field of it
+    // can be read (`Value { ty: t }.ty`).
+    if now.flow_all && x.tag == N_CONSTRUCT && x.ty.past > 0 && mem_laid_struct(the_type(x.ty)) {
+        let ty = the_type(x.ty);
+        var bytes = ctx.types[ty].bytes;
+        if bytes <= 0 { bytes = c_layout_size(ty, 0); }
+        if bytes <= 0 { return FlowPlace {}; }
+        let tmp = flow_frame_area(bytes);
+        if !mem_store_init(n, ty, tmp, 0) || now.flow_failed || !flow_open() { return FlowPlace {}; }
+        return FlowPlace { ok: true, base: some_value(mem_frame(tmp)), ty: some_type(ty) };
+    }
     // B3, --all: a call of a struct result, written to the frame.
     if now.flow_all && x.tag == N_CALL && x.ty.past > 0 && ctx.types[the_type(x.ty)].kind == T_STRUCT && mem_laid_struct(the_type(x.ty)) {
         let ty = the_type(x.ty);
@@ -746,7 +757,18 @@ recursive fn mem_struct_fields(n: NodeId, ty: TypeId) -> bool {
         return true;
     }
     if x.tag == N_CALL {
-        if now.flow_all && !mem_flat(ty) { return false; }
+        if now.flow_all && !mem_flat(ty) {
+            if !mem_call_struct(n, ty) || now.flow_failed || !flow_open() || now.mem_struct_area < 0 { return false; }
+            var off = 0;
+            var f = ctx.types[ty].first.past;
+            while f > 0 {
+                let ft = ctx.fielddefs[f - 1].ty;
+                ctx.flow_struct_values.push(mem_load(FlowPlace { ok: true, base: some_value(mem_frame(now.mem_struct_area)), disp: off, ty: some_type(ft) }));
+                off += ctx.types[ft].bytes;
+                f = ctx.fielddefs[f - 1].next.past;
+            }
+            return true;
+        }
         return mem_call_struct(n, ty);
     }
     if x.tag == N_CONSTRUCT {
@@ -1114,8 +1136,31 @@ recursive fn mem_expression(n: NodeId) -> MaybeValue {
         if ev >= 0 { return some_value(flow_read(ev)); }
         if ev == -2 { return MaybeValue {}; }
         let p = mem_place(n);
-        if !p.ok || now.flow_failed || !flow_open() { return MaybeValue {}; }
-        return some_value(mem_load(p));
+        if p.ok && !now.flow_failed && flow_open() { return some_value(mem_load(p)); }
+        // B3, --all: a scalar field of a struct value that has no place,
+        // such as `decay(Value { ty: t }).ty`.
+        if now.flow_all && x.tag == N_MEMBER && x.a.past > 0 && x.field.past > 0 && !now.flow_failed && flow_open() {
+            let owner = decay(value_of(the_node(x.a))).ty;
+            if ctx.types[owner].kind == T_STRUCT {
+                let mark = ctx.flow_struct_values.len;
+                if mem_struct_fields(the_node(x.a), owner) && !now.flow_failed && flow_open() {
+                    var off = 0; var k = mark;
+                    var f = ctx.types[owner].first.past;
+                    let want = mem_field_offset(owner, the_field(x.field));
+                    while f > 0 && k < ctx.flow_struct_values.len {
+                        if off == want {
+                            let v = ctx.flow_struct_values[k];
+                            ctx.flow_struct_values.resize(mark);
+                            return some_value(v);
+                        }
+                        off += ctx.types[ctx.fielddefs[f - 1].ty].bytes; k++;
+                        f = ctx.fielddefs[f - 1].next.past;
+                    }
+                }
+                ctx.flow_struct_values.resize(mark);
+            }
+        }
+        return MaybeValue {};
     }
     return MaybeValue {};
 }
@@ -1495,7 +1540,7 @@ recursive fn mem_store_init(n: NodeId, ty: TypeId, frame: i64, disp: i64) -> boo
         mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), disp: disp, ty: some_type(ty) }, w);
         return true;
     }
-    if flow_has_call(some_node(n)) && !mem_is_call(n) && !(now.flow_all && (x.tag == N_IF || x.tag == N_CONSTRUCT || x.tag == N_INIT)) { return false; }
+    if flow_has_call(some_node(n)) && !mem_is_call(n) && !(now.flow_all && (x.tag == N_IF || x.tag == N_CONSTRUCT || x.tag == N_INIT || x.tag == N_INDEX || x.tag == N_MEMBER)) { return false; }
     if now.flow_all && ctx.types[ty].kind == T_SLICE {
         let s = mem_slice_of(n);
         if !s.ok || now.flow_failed || !flow_open() { return false; }
@@ -1661,7 +1706,7 @@ recursive fn mem_bind(n: NodeId, s: SymbolId) -> bool {
     if kind != MEM_SLICE && kind != MEM_STRUCT { return false; }
     if x.b.past == 0 || child_count(the_node(x.b)) != 1 { flow_fail(); return true; }
     let init = the_node(first_child(the_node(x.b)));
-    if flow_has_call(some_node(init)) && !(kind == MEM_STRUCT && mem_is_call(init)) && !(now.flow_all && kind == MEM_SLICE) && !(now.flow_all && kind == MEM_STRUCT && ctx.nodes[init].tag == N_IF) { flow_fail(); return true; }
+    if flow_has_call(some_node(init)) && !(kind == MEM_STRUCT && mem_is_call(init)) && !(now.flow_all && kind == MEM_SLICE) && !(now.flow_all && kind == MEM_STRUCT) { flow_fail(); return true; }
     if kind == MEM_SLICE {
         let v = mem_slice_value(init);
         if !v.ok || now.flow_failed { flow_fail(); return true; }
@@ -1896,8 +1941,11 @@ recursive fn mem_stacked_stack_owner(n: NodeId) -> i64 {
 }
 // A resizable array viewed as a slice: its header's base and length.
 recursive fn mem_stacked_slice(n: NodeId) -> FlowSlice {
+    if ctx.nodes[n].tag == N_UNARY && ctx.nodes[n].a.past > 0 && ctx.tokens[ctx.nodes[n].token].text == "(" { return mem_stacked_slice(the_node(ctx.nodes[n].a)); }
     if ctx.nodes[n].tag == N_CALL && ctx.nodes[n].builtin == 21 { return mem_str_slice(n); }
     if now.flow_all && ctx.nodes[n].tag == N_CALL && ctx.nodes[n].builtin == 0 { return mem_stacked_temp(n); }
+    // B3, --all: an `if` of resizable arrays, built into a temporary.
+    if now.flow_all && ctx.nodes[n].tag == N_IF { return mem_stacked_temp(n); }
     let p = mem_place(n);
     if !p.ok || now.flow_failed || !flow_open() || p.index.past > 0 { return FlowSlice {}; }
     if !stacked(the_type(p.ty)) { return FlowSlice {}; }
@@ -2212,6 +2260,9 @@ recursive fn mem_append_into(n: NodeId, frame: i64, slot: i64, elem: TypeId) -> 
     var size = ctx.types[elem].bytes;
     if size <= 0 { size = c_layout_size(elem, 0); }
     if size <= 0 { return false; }
+    if ctx.nodes[n].tag == N_UNARY && ctx.nodes[n].a.past > 0 && ctx.tokens[ctx.nodes[n].token].text == "(" { return mem_append_into(the_node(ctx.nodes[n].a), frame, slot, elem); }
+    // B3, --all: an `if` of resizable arrays, each arm appended here.
+    if now.flow_all && ctx.nodes[n].tag == N_IF { return mem_stacked_if_into(n, frame, slot, elem); }
     let t = decay(value_of(n)).ty;
     // An array literal, empty or not: its elements in the frame, then appended.
     if ctx.nodes[n].tag == N_ARRAY {
@@ -2242,6 +2293,34 @@ recursive fn mem_append_into(n: NodeId, frame: i64, slot: i64, elem: TypeId) -> 
         mem_append_call(mem_frame(frame), mem_stack_ptr(slot), mem_frame(frame_slot), mem_constant64(1), size);
         return !now.flow_failed;
     }
+    return false;
+}
+// B3, --all: an `if` of stacked values, each arm appended into the same array.
+recursive fn mem_stacked_if_into(n: NodeId, frame: i64, slot: i64, elem: TypeId) -> bool {
+    let x = ctx.nodes[n];
+    if x.tag != N_IF || x.a.past == 0 || x.b.past == 0 || x.c.past == 0 { return false; }
+    let c = flow_expression(the_node(x.a));
+    if c.past == 0 || !ctx.ir_values[the_value(c)].boolean || !flow_open() { return false; }
+    let then_block = flow_new_block(); let else_block = flow_new_block(); let join = flow_new_block();
+    flow_end(IR_BRANCH, c, then_block, else_block);
+    flow_start(then_block);
+    if !mem_stacked_arm_into(the_node(x.b), frame, slot, elem) { return false; }
+    if flow_open() { flow_jump(join); }
+    flow_start(else_block);
+    if !mem_stacked_arm_into(the_node(x.c), frame, slot, elem) { return false; }
+    if flow_open() { flow_jump(join); }
+    flow_start(join);
+    return !now.flow_failed;
+}
+recursive fn mem_stacked_arm_into(n: NodeId, frame: i64, slot: i64, elem: TypeId) -> bool {
+    let arm = flow_arm(some_node(n));
+    if arm.past > 0 { return mem_append_into(the_node(arm), frame, slot, elem); }
+    if ctx.nodes[n].tag == N_BLOCK {
+        if !flow_arm_run(some_node(n)) { return false; }
+        if ctx.nodes[n].a.past == 0 { return false; }
+        return mem_stacked_arm_into(the_node(ctx.nodes[n].a), frame, slot, elem);
+    }
+    if ctx.nodes[n].tag == N_IF { return mem_stacked_if_into(n, frame, slot, elem); }
     return false;
 }
 // `.push` `.append` `.resize` `.clear` `.pop` of a resizable array.
