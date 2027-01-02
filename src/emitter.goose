@@ -1225,6 +1225,28 @@ fn generate_c() {
     if now.asm_helpers & (1 << HELPER_DIVISION_BY_ZERO) != 0 { ctx.c_final.append("void gg_asm_division_by_zero(void) { gg_fail(\"division by zero\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_INDEX) != 0 { ctx.c_final.append("void gg_asm_index_out_of_bounds(void) { gg_fail(\"array index out of bounds\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_SLICE) != 0 { ctx.c_final.append("void gg_asm_slice_out_of_bounds(void) { gg_fail(\"slice out of bounds\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_EQUAL) != 0 { ctx.c_final.append("int gg_asm_equal(void *ad, int64_t al, void *bd, int64_t bl, int64_t element) { return gg_equal(gg_view(ad, al), gg_view(bd, bl), (size_t)element); }\n"); }
+    if now.asm_helpers & (1 << HELPER_STACK) != 0 { ctx.c_final.append("gg_stack *gg_asm_stack(int64_t id) { return gg_get_stack(id); }\n"); }
+    if now.asm_helpers & (1 << HELPER_APPEND) != 0 { ctx.c_final.append("void gg_asm_append(void *header, gg_stack *stack, const void *p, int64_t n, int64_t element) { gg_append(gg_ref((gg_header *)header, stack), p, n, (size_t)element); }\n"); }
+    if now.asm_helpers & (1 << HELPER_PUSH) != 0 { ctx.c_final.append("void gg_asm_push(void *header, gg_stack *stack, const void *p, int64_t element) { gg_append(gg_ref((gg_header *)header, stack), p, 1, (size_t)element); }\n"); }
+    if now.asm_helpers & (1 << HELPER_RESIZE) != 0 { ctx.c_final.append("void gg_asm_resize(void *header, gg_stack *stack, int64_t n, int64_t element, const void *fill) { gg_resize(gg_ref((gg_header *)header, stack), n, (size_t)element, fill); }\n"); }
+    if now.asm_helpers & (1 << HELPER_CLEAR) != 0 { ctx.c_final.append("void gg_asm_clear(void *header, gg_stack *stack, int64_t element) { gg_resize(gg_ref((gg_header *)header, stack), 0, (size_t)element, NULL); }\n"); }
+    if now.asm_helpers & (1 << HELPER_OPEN) != 0 { ctx.c_final.append("void gg_asm_open(void *header, gg_stack *s) { s->top = 0; ((gg_header *)header)->base = s->base; ((gg_header *)header)->len = 0; }\n"); }
+    if now.asm_helpers & (1 << HELPER_INTEGER) != 0 { ctx.c_final.append("void gg_asm_integer(void *header, gg_stack *stack, int64_t n) { gg_integer(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_UNSIGNED) != 0 { ctx.c_final.append("void gg_asm_unsigned(void *header, gg_stack *stack, uint64_t n) { gg_unsigned(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_BOOL) != 0 { ctx.c_final.append("void gg_asm_bool(void *header, gg_stack *stack, uint8_t n) { gg_bool(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_CLOSE) != 0 { ctx.c_final.append("void gg_asm_close(int64_t base, int64_t n) { int64_t k; for (k = 0; k < n; k++) gg_stacks[base + k].top = 0; }\n"); }
+    if now.asm_helpers & (1 << HELPER_EXIT) != 0 { ctx.c_final.append("void gg_asm_exit(int64_t n) { exit((int)n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_ABORT) != 0 { ctx.c_final.append("void gg_asm_abort(void *data, int64_t len) { gg_write(stderr, gg_view(data, len)); gg_fail(\"abort\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_ASSERT) != 0 { ctx.c_final.append("void gg_asm_assert(uint8_t ok) { if (!ok) gg_fail(\"assertion failed\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_WRITE) != 0 { ctx.c_final.append("void gg_asm_write_stdout(void *data, int64_t len) { gg_write(stdout, gg_view(data, len)); }\n"); }
+    if now.asm_helpers & (1 << HELPER_LITS) != 0 {
+        ctx.c_final.append("const unsigned char gg_asm_lits[");
+        format(ctx.c_final, if ctx.asm_lit_bytes.len > 0 { ctx.asm_lit_bytes.len } else { 1 }, "] = {");
+        if ctx.asm_lit_bytes.len == 0 { ctx.c_final.push('0'); }
+        for c, i in ctx.asm_lit_bytes { if i > 0 { ctx.c_final.push(','); } format(ctx.c_final, c); }
+        ctx.c_final.append("};\n");
+    }
     // The files embed_file reads, each once.
     for e, k in ctx.embeds {
         format(ctx.c_final, "static const unsigned char gg_embed_", k, "[", if e.data.len > 0 { e.data.len } else { 1 }, "] = {");

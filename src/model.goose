@@ -223,8 +223,33 @@ fn child(parent: NodeId, value: NodeId) {
     ctx.nodes[parent].last = added;
 }
 fn own_text(s: const u8[:]) -> const u8[:] {
+    // Interned: assembly retries save the same instruction text many times.
+    // Helpers are inlined here: a slice result that calls another function
+    // is a construct the lowering does not take.
+    if ctx.text_index.len == 0 { for z in 262144 { ctx.text_index.push(0); } }
+    var h = 1469598103934665603 as u64;
+    for c in s { h = (h ^ c) * 1099511628211; }
+    let mask = ctx.text_index.len - 1;
+    var i = (h & (mask as u64)) as i64;
+    var n = 0;
+    // A full table would otherwise scan every slot on each miss.
+    while n < 32 {
+        let slot = ctx.text_index[i];
+        if slot == 0 { break; }
+        let k = slot - 1;
+        var same = false;
+        if k >= 0 && k < ctx.text_starts.len && ctx.text_lens[k] == s.len {
+            let start = ctx.text_starts[k];
+            same = start >= 0 && start + s.len <= ctx.text_storage.len;
+            if same { for b in s.len { if ctx.text_storage[start + b] != s[b] { same = false; } } }
+            if same { return ctx.text_storage[start..start + s.len]; }
+        }
+        i = (i + 1) & mask; n++;
+    }
     let begin = ctx.text_storage.len;
     ctx.text_storage.append(s);
+    ctx.text_starts.push(begin); ctx.text_lens.push(s.len);
+    if n < 32 && ctx.text_index[i] == 0 { ctx.text_index[i] = ctx.text_starts.len; }
     return ctx.text_storage[begin..];
 }
 fn diagnostic(file: SourceId, line: i64, column: i64, message: const u8[:]) {

@@ -41,7 +41,7 @@ fn numbered(v: IrValue) -> ValueId {
     if v.op == IR_UDIV || v.op == IR_UMOD { cost = 20; }
     if v.op == IR_MLOAD { cost = 5; }
     if v.op == IR_MSTORE || v.op == IR_CHECK { cost = 0; }
-    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD || v.op == IR_FRAME || v.op == IR_GLOBAL { cost = 0; }
+    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD || v.op == IR_FRAME || v.op == IR_GLOBAL || v.op == IR_LIT { cost = 0; }
     if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
     var w = v;
     w.depth = depth + cost;
@@ -989,6 +989,7 @@ recursive fn rebuilt(v: ValueId) -> ValueId {
     // gg_globals' at an offset.
     else if x.op == IR_FRAME { n = numbered(IrValue { op: IR_FRAME, bits: 64, signed: false, constant: x.constant }); }
     else if x.op == IR_GLOBAL { n = numbered(IrValue { op: IR_GLOBAL, bits: 64, signed: false, constant: x.constant }); }
+    else if x.op == IR_LIT { n = numbered(IrValue { op: IR_LIT, bits: 64, signed: false, constant: x.constant }); }
     else if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK { n = rebuilt_memory(v); }
     else if x.op == IR_SELECT {
         let c = rebuilt(the_value(x.c)); let a = rebuilt(the_value(x.a));

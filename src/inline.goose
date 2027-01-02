@@ -37,6 +37,11 @@ struct FlowInline {
     void: bool = false,
     result_struct: MaybeType = MaybeType {},
     hidden: i64 = -1,
+    slice: bool = false,
+    stacked: bool = false,
+    result_header: i64 = -1,
+    result_stack: i64 = -1,
+    result_len: i64 = -1,
 }
 
 // ---- What the C compilers inline ------------------------------------------
@@ -118,7 +123,8 @@ recursive fn estimate(id: SpecId) -> i64 {
 recursive fn c_inlines(id: SpecId) -> bool {
     let spec = ctx.specializations[id];
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
-    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.body.past == 0 { return false; }
+    if decl.flags & 6 != 0 || spec.body.past == 0 { return false; }
+    if symbol_function(spec.symbol).past > 0 && !now.flow_all { return false; }
     if recursive_spec(id) && tre_body(spec.body, id) <= 0 { return false; }
     if call_sites(id) <= 1 { return true; }
     return estimate(id) <= C_INLINE_LIMIT;
@@ -218,9 +224,13 @@ fn inline_shape(id: SpecId) -> bool {
     ctx.spec_shape[id] = 0;
     let spec = ctx.specializations[id];
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
-    if decl.flags & 6 != 0 || symbol_function(spec.symbol).past > 0 || spec.body.past == 0 || spec.result.past == 0 { return false; }
+    if decl.flags & 6 != 0 || spec.body.past == 0 || spec.result.past == 0 { return false; }
+    if symbol_function(spec.symbol).past > 0 && !now.flow_all { return false; }
     let result = the_type(spec.result);
-    if (flow_bits(result) == 0 && ctx.types[result].kind != T_VOID) || ctx.types[result].size_class != 0 { return false; }
+    // B3, --all: a slice result, so a capturing nested function that
+    // returns one can be inlined into its parent.
+    let slice_result = now.flow_all && mem_kind(result) == MEM_SLICE;
+    if (flow_bits(result) == 0 && ctx.types[result].kind != T_VOID && !slice_result) || ctx.types[result].size_class != 0 { return false; }
     let body = ctx.nodes[the_node(spec.body)];
     if body.tag != N_BLOCK || (body.a.past > 0 && ctx.nodes[the_node(body.a)].tag == N_RETURN) { return false; }
     var e = ctx.nodes[spec.parameters].first.past;
@@ -237,7 +247,7 @@ fn inline_shape(id: SpecId) -> bool {
         if s.ty.past == 0 { return false; }
         let st = the_type(s.ty);
         if s.kind == 4 && (ctx.types[st].kind == T_STRUCT || ctx.types[st].kind == T_ARRAY) { continue; }
-        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE && !mem_local_array(st) && !mem_laid_struct(st)) { return false; }
+        if s.kind != 2 || (flow_bits(st) == 0 && mem_kind(st) == MEM_NONE && !mem_local_array(st) && !mem_laid_struct(st) && !(now.flow_all && mem_local_stacked(st))) { return false; }
     }
     ctx.spec_shape[id] = 1;
     return true;
@@ -260,6 +270,7 @@ recursive fn straight_expression(part: MaybeNode) -> bool {
         let op = ctx.tokens[x.token].text;
         if (op == "&&" || op == "||") && flow_effects(x.b) { return false; }
         if x.ty.past > 0 && flow_signed_division(n) { return false; }
+        if flow_slice_compare(n) { return false; }
     }
     if !straight_expression(x.a) || !straight_expression(x.b) || !straight_expression(x.c) { return false; }
     var e = x.first.past;
@@ -309,6 +320,11 @@ recursive fn inline_straight(id: SpecId) -> bool {
 fn flow_inlinable(id: SpecId) -> bool {
     if ctx.flow_inlines.len >= INLINE_DEPTH || some_spec(id).past == now.flow_spec.past { return false; }
     for f in ctx.flow_inlines { if f.spec == id { return false; } }
+    // B3, --all: a capturing nested function cannot be called, so it is
+    // inlined even where the C compilers would leave the call.
+    if now.flow_all && symbol_function(ctx.specializations[id].symbol).past > 0 && nested_captures(id) {
+        return !recursive_spec(id) && inline_shape(id);
+    }
     return !recursive_spec(id) && c_inlines(id) && inline_shape(id);
 }
 
@@ -380,6 +396,13 @@ recursive fn flow_push_argument(n: NodeId, expected: TypeId, later: bool, inline
         return true;
     }
     if kind == MEM_REF {
+        if now.flow_all && mem_fat_ref(expected) {
+            let held = mem_stacked_of(n);
+            if !held.ok || now.flow_failed || !flow_open() { return false; }
+            flow_push_value(the_value(held.header), later);
+            flow_push_value(mem_stack_word(held), later);
+            return true;
+        }
         let a = flow_address_of(n, inline);
         if a.variable == -4 || now.flow_failed || !flow_open() { return false; }
         if a.variable == -3 { ctx.flow_carries.push(a); return true; }
@@ -394,6 +417,16 @@ recursive fn flow_push_argument(n: NodeId, expected: TypeId, later: bool, inline
         return true;
     }
     if kind == MEM_STRUCT {
+        if now.flow_all && !mem_flat(expected) {
+            let words = mem_eightbytes(expected);
+            let tmp = flow_frame_area(words * 8);
+            if !mem_store_init(n, expected, tmp, 0) || now.flow_failed || !flow_open() { return false; }
+            for w in words {
+                let v = mem_load64(FlowPlace { ok: true, base: some_value(mem_frame(tmp)), disp: w * 8, ty: some_type(integer_type(8, false)) }, false);
+                flow_push_value(v, later);
+            }
+            return true;
+        }
         let mark = ctx.flow_struct_values.len;
         if !mem_struct_fields(n, expected) || now.flow_failed || !flow_open() { return false; }
         // The fields kept apart, then pushed in order.
@@ -420,7 +453,9 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
     let spec = ctx.specializations[id];
     let rt = the_type(spec.result);
     let void = ctx.types[rt].kind == T_VOID;
+    let slice = now.flow_all && mem_kind(rt) == MEM_SLICE;
     if void && !statement { flow_fail(); return MaybeValue {}; }
+    if slice && statement { flow_fail(); return MaybeValue {}; }
     let straight = inline_straight(id);
     now.flow_new = true;
     // A parameter or result of 8 or 16 bits (the eligibility rule's).
@@ -473,6 +508,11 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
                 var alias = ctx.flow_names[c.value];
                 alias.symbol = psym;
                 ctx.flow_names.push(alias);
+            } else if now.flow_all && mem_fat_ref(ty) {
+                let h = flow_hidden(64, false); let s = flow_hidden(64, false);
+                flow_write(h, flow_pulled(c));
+                flow_write(s, flow_pulled(ctx.flow_carries[k])); k++;
+                ctx.flow_names.push(FlowName { symbol: psym, variable: h, len_var: s, kind: MEM_REF });
             } else {
                 let h = flow_hidden(64, false);
                 flow_write(h, flow_pulled(c));
@@ -482,6 +522,14 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
             let d = flow_hidden(64, false); let l = flow_hidden(64, true);
             flow_write(d, flow_pulled(ctx.flow_carries[k])); flow_write(l, flow_pulled(ctx.flow_carries[k + 1])); k += 2;
             ctx.flow_names.push(FlowName { symbol: psym, variable: d, len_var: l, kind: MEM_SLICE });
+        } else if now.flow_all && kind == MEM_STRUCT && !mem_flat(ty) {
+            let words = mem_eightbytes(ty);
+            let tmp = flow_frame_area(words * 8);
+            for w in words {
+                mem_store(FlowPlace { ok: true, base: some_value(mem_frame(tmp)), disp: w * 8, ty: some_type(integer_type(8, false)) }, flow_pulled(ctx.flow_carries[k]));
+                k++;
+            }
+            ctx.flow_names.push(FlowName { symbol: psym, variable: -1, kind: MEM_LOCAL, frame: tmp });
         } else {
             mem_struct_variables(psym, ty);
             var off = 0;
@@ -497,14 +545,22 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
     ctx.flow_carries.resize(mark);
     if now.flow_failed || !flow_open() { return MaybeValue {}; }
     var result = -1;
-    if !void {
+    var result_len = -1;
+    if slice {
+        result = flow_hidden(64, false);
+        result_len = flow_hidden(64, true);
+    } else if !void {
         result = flow_hidden(flow_bits(rt), flow_signed(rt));
         ctx.ir_vars[result].boolean = flow_boolean(rt);
     }
     let depth = ctx.flow_inlines.len;
-    ctx.flow_inlines.push(FlowInline { spec: id, result: result, join: flow_new_block(), bits: now.flow_result_bits, signed: now.flow_result_signed, boolean: now.flow_result_boolean, void: now.flow_result_void, result_struct: now.flow_result_struct, hidden: now.flow_result_hidden });
+    ctx.flow_inlines.push(FlowInline { spec: id, result: result, join: flow_new_block(), bits: now.flow_result_bits, signed: now.flow_result_signed, boolean: now.flow_result_boolean, void: now.flow_result_void, result_struct: now.flow_result_struct, hidden: now.flow_result_hidden, slice: now.flow_result_slice, stacked: now.flow_result_stacked, result_header: now.flow_result_header, result_stack: now.flow_result_stack, result_len: result_len });
     now.flow_result_bits = flow_bits(rt); now.flow_result_signed = flow_signed(rt); now.flow_result_boolean = flow_boolean(rt);
     now.flow_result_void = void; now.flow_result_struct = MaybeType {}; now.flow_result_hidden = -1;
+    // The callee's result, not the caller's: a slice caller would otherwise
+    // lower a scalar callee's `return` as a slice, and a slice callee's
+    // `return` is the callee's own.
+    now.flow_result_slice = slice; now.flow_result_stacked = false; now.flow_result_header = -1; now.flow_result_stack = -1;
     let body = ctx.nodes[the_node(spec.body)];
     flow_into(the_node(spec.body), if body.a.past > 0 && !void { FLOW_RETURN } else { FLOW_DISCARD });
     let top = ctx.flow_inlines.len - 1;
@@ -522,9 +578,11 @@ recursive fn flow_inline(n: NodeId, id: SpecId, statement: bool) -> MaybeValue {
     ctx.flow_inlines.resize(depth);
     now.flow_result_bits = frame.bits; now.flow_result_signed = frame.signed; now.flow_result_boolean = frame.boolean;
     now.flow_result_void = frame.void; now.flow_result_struct = frame.result_struct; now.flow_result_hidden = frame.hidden;
+    now.flow_result_slice = frame.slice; now.flow_result_stacked = frame.stacked; now.flow_result_header = frame.result_header; now.flow_result_stack = frame.result_stack;
     // A straight callee stayed in the block (flow_has_call counted on it).
     if straight && now.flow_block != before { flow_fail(); }
     if now.flow_failed || !flow_open() || void { return MaybeValue {}; }
+    if slice { now.flow_inline_len = result_len; }
     return some_value(flow_read(result));
 }
 // A return in an inlined body: its value into the result's variable, and
