@@ -412,24 +412,24 @@ var mnemonicPattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
 // What an assembly function may call (B2.2): another goose function, or
 // one of the runtime's helpers the C defines with external linkage. The
 // panic of a zero divisor does not return, and may end the file.
-var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_island_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds|gg_globals)$`)
+var externNamePattern = regexp.MustCompile(`^(gg_[A-Za-z0-9_]*_[0-9]+|gg_island_[0-9]+|gg_asm_div|gg_asm_mod|gg_asm_division_by_zero|gg_asm_index_out_of_bounds|gg_asm_slice_out_of_bounds|gg_asm_equal|gg_asm_append|gg_asm_push|gg_asm_resize|gg_asm_clear|gg_asm_pop|gg_asm_open|gg_asm_integer|gg_asm_unsigned|gg_asm_bool|gg_asm_close|gg_asm_stack|gg_asm_exit|gg_asm_abort|gg_asm_assert|gg_asm_write_stdout|gg_globals|gg_asm_lits)$`)
 
 // B3: the data an assembly function may name, which it reads and writes and
 // never calls: the C's gg_globals, as `[rel gg_globals]` or `[rel
 // gg_globals+n]` (n below 2^31).
-var dataExterns = map[string]bool{"gg_globals": true}
-var globalsAddressPattern = regexp.MustCompile(`^\[rel gg_globals(?:\+([1-9][0-9]{0,9}))?\]$`)
+var dataExterns = map[string]bool{"gg_globals": true, "gg_asm_lits": true}
+var globalsAddressPattern = regexp.MustCompile(`^\[rel (gg_globals|gg_asm_lits)(?:\+([1-9][0-9]{0,9}))?\]$`)
 
 func globalsAddress(o string, externs map[string]bool) (bool, error) {
 	m := globalsAddressPattern.FindStringSubmatch(o)
 	if m == nil {
 		return false, nil
 	}
-	if !externs["gg_globals"] {
-		return true, fmt.Errorf("%s: gg_globals, which no extern line declares", o)
+	if !externs[m[1]] {
+		return true, fmt.Errorf("%s: %s, which no extern line declares", o, m[1])
 	}
-	if m[1] != "" {
-		if n, err := strconv.ParseUint(m[1], 10, 64); err != nil || n >= 1<<31 {
+	if m[2] != "" {
+		if n, err := strconv.ParseUint(m[2], 10, 64); err != nil || n >= 1<<31 {
 			return true, fmt.Errorf("%s: the displacement is out of range", o)
 		}
 	}
