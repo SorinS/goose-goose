@@ -8,7 +8,7 @@
 // asm: add_i32 sub_i32 mul_i32 neg_i32 lin_i32 rsub_i32
 // asm: add_u32 sub_u32 mul_u32 lin_u32 rsub_u32
 // asm: add_i64 sub_i64 mul_i64 neg_i64 lin_i64 rsub_i64 big_i64
-// asm: add_u64 sub_u64 mul_u64 lin_u64 rsub_u64 big_u64
+// asm: add_u64 sub_u64 mul_u64 lin_u64 rsub_u64 big_u64 main next_random
 
 fn add_i8(a: i8, b: i8) -> i8 { return a + b; }
 fn sub_i8(a: i8, b: i8) -> i8 { return a - b; }

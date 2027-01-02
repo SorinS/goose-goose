@@ -23,7 +23,7 @@
 // asm: m19_i64 m21_i64 m24_i64 m25_i64 m27_i64 m31_i64 m33_i64 m37_i64
 // asm: m41_i64 m45_i64 m63_i64 m65_i64 m73_i64 m81_i64 m100_i64 m127_i64
 // asm: m255_i64 m257_i64 mn3_i64 mn5_i64 mn7_i64 mn9_i64 mn15_i64 mn100_i64
-// asm: keep_i64 sum_i64 mix
+// asm: keep_i64 sum_i64 mix main next_random
 
 fn m2_u8(a: u8) -> u8 { return a * 2; }
 fn m3_u8(a: u8) -> u8 { return a * 3; }

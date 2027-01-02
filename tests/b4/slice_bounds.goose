@@ -1,7 +1,7 @@
 // B2.3 corpus: a slice's bounds out of range in assembly panic as
 // goose-goose's C does (gg_sub): "goose runtime error: slice out of
 // bounds" on stderr, exit status 1, after what was printed before it.
-// asm: middle mix
+// asm: middle mix main
 // exit: 1
 
 fn middle(s: const u8[:], lo: i64, hi: i64) -> i64 { let t = s[lo..hi]; return t.len; }

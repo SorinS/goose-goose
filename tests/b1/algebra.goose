@@ -18,7 +18,8 @@
 // asm: coef_u32 coef_i64 coef_neg sub_two nest_add nest_xor nest_and nest_or
 // asm: fac_vars fac_plus fac_minus fac_none sign_u8 sign_i16 sign_u32 sign_keep
 // asm: conv_reuse conv_two shl_shr_u8 shl_shr_i16 low_byte low_edge low_past
-// asm: low_add kept_u32 kept_u8 shl_add wide_i8 wide_i16 once_i8 neg_fac sum7 shared mix
+// asm: low_add kept_u32 kept_u8 shl_add wide_i8 wide_i16 once_i8 neg_fac
+// asm: sum7 shared mix main next_random
 
 // Coefficients: 2654435761 is -1640531535 at 32 bits, which imul takes
 // either way; -1 and -4 are cheaper subtracted.

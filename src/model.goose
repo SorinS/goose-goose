@@ -223,8 +223,62 @@ fn child(parent: NodeId, value: NodeId) {
     ctx.nodes[parent].last = added;
 }
 fn own_text(s: const u8[:]) -> const u8[:] {
+    // Interned: assembly retries save the same instruction text many times.
+    // Helpers are inlined here: a slice result that calls another function
+    // is a construct the lowering does not take.
+    // The table doubles at half load: --all of the compiler interned more
+    // than 262144 strings, and a full table with a 32-slot probe then
+    // appended every retry until text_storage passed the 8 GB stack.
+    if ctx.text_index.len == 0 { for z in 262144 { ctx.text_index.push(0); } }
+    if ctx.text_starts.len * 2 >= ctx.text_index.len {
+        // Grow by appending: a shrink of text_index is rejected while slices
+        // into the compiler's tables are still live.
+        let old = ctx.text_index.len;
+        for z in old { ctx.text_index.push(0); }
+        let mask0 = ctx.text_index.len - 1;
+        for k in old {
+            let slot0 = ctx.text_index[k];
+            if slot0 == 0 { continue; }
+            ctx.text_index[k] = 0;
+            let e = slot0 - 1;
+            var h0 = 1469598103934665603 as u64;
+            if e >= 0 && e < ctx.text_starts.len {
+                let start0 = ctx.text_starts[e];
+                let len0 = ctx.text_lens[e];
+                if start0 >= 0 && start0 + len0 <= ctx.text_storage.len {
+                    for b in len0 { h0 = (h0 ^ ctx.text_storage[start0 + b]) * 1099511628211; }
+                }
+            }
+            var i0 = (h0 & (mask0 as u64)) as i64;
+            var n0 = 0;
+            while n0 < ctx.text_index.len && ctx.text_index[i0] != 0 {
+                i0 = (i0 + 1) & mask0; n0++;
+            }
+            if ctx.text_index[i0] == 0 { ctx.text_index[i0] = slot0; }
+        }
+    }
+    var h = 1469598103934665603 as u64;
+    for c in s { h = (h ^ c) * 1099511628211; }
+    let mask = ctx.text_index.len - 1;
+    var i = (h & (mask as u64)) as i64;
+    var n = 0;
+    while n < ctx.text_index.len {
+        let slot = ctx.text_index[i];
+        if slot == 0 { break; }
+        let k = slot - 1;
+        var same = false;
+        if k >= 0 && k < ctx.text_starts.len && ctx.text_lens[k] == s.len {
+            let start = ctx.text_starts[k];
+            same = start >= 0 && start + s.len <= ctx.text_storage.len;
+            if same { for b in s.len { if ctx.text_storage[start + b] != s[b] { same = false; } } }
+            if same { return ctx.text_storage[start..start + s.len]; }
+        }
+        i = (i + 1) & mask; n++;
+    }
     let begin = ctx.text_storage.len;
     ctx.text_storage.append(s);
+    ctx.text_starts.push(begin); ctx.text_lens.push(s.len);
+    if ctx.text_index[i] == 0 { ctx.text_index[i] = ctx.text_starts.len; }
     return ctx.text_storage[begin..];
 }
 fn diagnostic(file: SourceId, line: i64, column: i64, message: const u8[:]) {

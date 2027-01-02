@@ -7,7 +7,8 @@
 // runs each over every 8-bit argument, or over random arguments, and
 // prints a checksum.
 // asm: busy chain_u32 big_mul rsub_u64 both_die every arg_out arg_narrow arg_wide
-// asm: rcx_count rcx_value live_chain neg_last not_first const_out mix
+// asm: rcx_count rcx_value live_chain neg_last not_first const_out mix main
+// asm: next_random
 
 // rax wanted for the result while t, read by the result, is computed.
 fn busy(a: u32, b: u32) -> u32 { let t = a * 3; let u = t + b; return (u ^ t) + t; }

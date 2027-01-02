@@ -4,7 +4,7 @@
 // goose-goose's C does; div_first the other way round, with "division by
 // zero". main runs both in bounds, then ends in div_first's panic (exit 1);
 // difftest's (d) calls each with indices and divisors in and out of range.
-// asm: at divi index_first div_first mix
+// asm: at divi index_first div_first mix main
 // exit: 1
 
 fn at(s: u8[:], i: i64) -> u32 { return s[i] as u32; }

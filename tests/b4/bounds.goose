@@ -3,7 +3,7 @@
 // status 1, after what was printed before it. The check comes before the
 // store it guards, and a store before it stays (nothing reads it after the
 // panic, as nothing would after the C's).
-// asm: store_at load_at mix
+// asm: store_at load_at mix main
 // exit: 1
 
 fn store_at(a: u32[8]&, i: i64, v: u32) { a[0] = v; a[i] = v + 1; }

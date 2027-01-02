@@ -997,8 +997,52 @@ fn c_point_results(results: CValue, receivers: MaybeNode) {
         f = ctx.fielddefs[id].next.past;
     }
 }
+// B3: gg_globals' bytes for difftest's random calls, as runs of a count and a
+// kind: i of an integer (any bits), b of a boolean (0 or 1), - of anything
+// else (pointers, the dummy, padding), which difftest leaves as they are;
+// up to the first global of a layout the backend does not know.
+fn c_global_kinds() {
+    emit("/* gg_globals bytes:");
+    var at = 0;
+    for g, i in ctx.symbols {
+        if g.kind != 2 || g.scope != 0 { continue; }
+        let off = global_offset(i as SymbolId);
+        if off < 0 { break; }
+        if off > at { emit(str(" ", off - at, "-")); }
+        // A `let` whose value the checker knows is that constant in the
+        // assembly (B2.4): its bytes stay as the C initializes them.
+        let k = ctx.types[the_type(g.ty)].kind;
+        if g.known && (k == T_INTEGER || k == T_BOOL) { emit(str(" ", c_layout_size(the_type(g.ty), 0), "-")); }
+        else { c_type_kinds(the_type(g.ty), 0); }
+        at = off + c_layout_size(the_type(g.ty), 0);
+    }
+    emit(" */\n");
+}
+recursive fn c_type_kinds(ty: TypeId, depth: i64) {
+    let t = ctx.types[ty];
+    if t.kind == T_BOOL { emit(" 1b"); return; }
+    if t.kind == T_INTEGER && ir_bits(ty) > 0 { emit(str(" ", t.bytes, "i")); return; }
+    if depth < 8 && t.kind == T_STRUCT && t.size_class == 0 && t.first.past > 0 && !is_tuple(ty) && c_layout_size(ty, 0) > 0 {
+        var f = t.first.past;
+        while f > 0 { c_type_kinds(ctx.fielddefs[f - 1].ty, depth + 1); f = ctx.fielddefs[f - 1].next.past; }
+        return;
+    }
+    if depth < 8 && t.kind == T_ARRAY && t.flags == 0 && t.count > 0 && t.element.past > 0 {
+        let e = the_type(t.element);
+        if ctx.types[e].kind == T_INTEGER && ir_bits(e) > 0 { emit(str(" ", t.count * ctx.types[e].bytes, "i")); return; }
+        if ctx.types[e].kind == T_BOOL { emit(str(" ", t.count, "b")); return; }
+        if t.count <= 64 { for k in t.count { c_type_kinds(e, depth + 1); } return; }
+    }
+    emit(str(" ", c_layout_size(ty, 0), "-"));
+}
 fn c_frames() {
-    emit("static struct {\n  unsigned char dummy;\n");
+    // B3: where a function in assembly reads or writes a global variable,
+    // gg_globals has external linkage, its type a name for offsetof, and a
+    // comment gives its bytes' kinds (difftest's random globals); each
+    // offset the assembly takes is asserted below.
+    let shared_globals = now.asm_helpers & (1 << HELPER_GLOBALS) != 0;
+    if shared_globals { c_global_kinds(); emit("struct gg_globals {\n  unsigned char dummy;\n"); }
+    else { emit("static struct {\n  unsigned char dummy;\n"); }
     for s, i in ctx.symbols { if s.kind == 2 && s.scope == 0 { emit(str("  ", c_type(the_type(s.ty)), " ", c_name(i as SymbolId), ";\n")); } }
     // A global `let` of a value the checker knows holds it from the start
     // (the program's start assigns it again): the assembly reads it as that
@@ -1015,6 +1059,12 @@ fn c_frames() {
     }
     if !first { emit(" }"); }
     emit(";\n");
+    if shared_globals {
+        for g, i in ctx.symbols {
+            let off = global_offset(i as SymbolId);
+            if off >= 0 { emit(str("_Static_assert(offsetof(struct gg_globals, ", c_name(i as SymbolId), ") == ", off, ", \"gg_globals: the offset of ", c_name(i as SymbolId), " the assembly takes\");\n")); }
+        }
+    }
     for spec, i in ctx.specializations {
         let id = i as SpecId;
         if ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)].flags & 2 != 0 || shared(id) != id { continue; }
@@ -1126,13 +1176,22 @@ fn emit_island(k: i64) {
     let declaration_start = ctx.c_declarations.len;
     let signature_start = ctx.c_output.len;
     emit(str("void ", island_symbol(k), "("));
-    for j in 0..isl.count { emit(str(c_type(symbol_type(ctx.island_reads[isl.first + j])), " a", j, ", ")); }
+    for j in 0..isl.count {
+        let ty = symbol_type(ctx.island_reads[isl.first + j]);
+        if flow_bits(ty) > 0 || mem_kind(ty) == MEM_SLICE { emit(str(c_type(ty), " a", j, ", ")); }
+        else { emit(str("void *a", j, ", ")); }
+    }
     emit("int64_t base) {\n");
     ctx.c_final.append(ctx.c_output[signature_start..]);
     format(ctx.c_final, "  struct gg_frame_", isl.spec, " frame;\n");
     let body_start = ctx.c_output.len;
     emit("  frame.base = base;\n");
-    for j in 0..isl.count { emit(str("  ", c_symbol(ctx.island_reads[isl.first + j]), " = a", j, ";\n")); }
+    for j in 0..isl.count {
+        let s = ctx.island_reads[isl.first + j];
+        let ty = symbol_type(s);
+        if flow_bits(ty) > 0 || mem_kind(ty) == MEM_SLICE { emit(str("  ", c_symbol(s), " = a", j, ";\n")); }
+        else { emit(str("  memcpy(&", c_symbol(s), ", a", j, ", sizeof ", c_symbol(s), ");\n")); }
+    }
     c_statement(isl.node);
     if now.c_slots > 0 {
         let t = raw_temporary("int64_t"); emit(str("  for (", t, " = 0; ", t, " < ", now.c_slots, "; ", t, "++) gg_stacks[base + ", t, "].top = 0;\n"));
@@ -1166,6 +1225,48 @@ fn generate_c() {
     if now.asm_helpers & (1 << HELPER_DIVISION_BY_ZERO) != 0 { ctx.c_final.append("void gg_asm_division_by_zero(void) { gg_fail(\"division by zero\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_INDEX) != 0 { ctx.c_final.append("void gg_asm_index_out_of_bounds(void) { gg_fail(\"array index out of bounds\"); }\n"); }
     if now.asm_helpers & (1 << HELPER_SLICE) != 0 { ctx.c_final.append("void gg_asm_slice_out_of_bounds(void) { gg_fail(\"slice out of bounds\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_EQUAL) != 0 { ctx.c_final.append("int gg_asm_equal(void *ad, int64_t al, void *bd, int64_t bl, int64_t element) { return gg_equal(gg_view(ad, al), gg_view(bd, bl), (size_t)element); }\n"); }
+    if now.asm_helpers & (1 << HELPER_STACK) != 0 { ctx.c_final.append("gg_stack *gg_asm_stack(int64_t id) { return gg_get_stack(id); }\n"); }
+    if now.asm_helpers & (1 << HELPER_APPEND) != 0 { ctx.c_final.append("void gg_asm_append(void *header, gg_stack *stack, const void *p, int64_t n, int64_t element) { gg_append(gg_ref((gg_header *)header, stack), p, n, (size_t)element); }\n"); }
+    if now.asm_helpers & (1 << HELPER_PUSH) != 0 { ctx.c_final.append("void gg_asm_push(void *header, gg_stack *stack, const void *p, int64_t element) { gg_append(gg_ref((gg_header *)header, stack), p, 1, (size_t)element); }\n"); }
+    if now.asm_helpers & (1 << HELPER_RESIZE) != 0 { ctx.c_final.append("void gg_asm_resize(void *header, gg_stack *stack, int64_t n, int64_t element, const void *fill) { gg_resize(gg_ref((gg_header *)header, stack), n, (size_t)element, fill); }\n"); }
+    if now.asm_helpers & (1 << HELPER_CLEAR) != 0 { ctx.c_final.append("void gg_asm_clear(void *header, gg_stack *stack, int64_t element) { gg_resize(gg_ref((gg_header *)header, stack), 0, (size_t)element, NULL); }\n"); }
+    if now.asm_helpers & (1 << HELPER_OPEN) != 0 { ctx.c_final.append("void gg_asm_open(void *header, gg_stack *s) { s->top = 0; ((gg_header *)header)->base = s->base; ((gg_header *)header)->len = 0; }\n"); }
+    if now.asm_helpers & (1 << HELPER_INTEGER) != 0 { ctx.c_final.append("void gg_asm_integer(void *header, gg_stack *stack, int64_t n) { gg_integer(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_UNSIGNED) != 0 { ctx.c_final.append("void gg_asm_unsigned(void *header, gg_stack *stack, uint64_t n) { gg_unsigned(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_BOOL) != 0 { ctx.c_final.append("void gg_asm_bool(void *header, gg_stack *stack, uint8_t n) { gg_bool(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_CLOSE) != 0 { ctx.c_final.append("void gg_asm_close(int64_t base, int64_t n) { int64_t k; for (k = 0; k < n; k++) gg_stacks[base + k].top = 0; }\n"); }
+    if now.asm_helpers & (1 << HELPER_EXIT) != 0 { ctx.c_final.append("void gg_asm_exit(int64_t n) { exit((int)n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_ABORT) != 0 { ctx.c_final.append("void gg_asm_abort(void *data, int64_t len) { gg_write(stderr, gg_view(data, len)); gg_fail(\"abort\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_ASSERT) != 0 { ctx.c_final.append("void gg_asm_assert(uint8_t ok) { if (!ok) gg_fail(\"assertion failed\"); }\n"); }
+    if now.asm_helpers & (1 << HELPER_WRITE) != 0 { ctx.c_final.append("void gg_asm_write_stdout(void *data, int64_t len) { gg_write(stdout, gg_view(data, len)); }\n"); }
+    // B3, --all: floats as bits in general registers, so the assembly needs no xmm.
+    if now.asm_helpers & (1 << HELPER_FLOAT) != 0 { ctx.c_final.append("void gg_asm_float(void *header, gg_stack *stack, uint64_t bits) { double n; memcpy(&n, &bits, 8); gg_float(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_FLOAT32) != 0 { ctx.c_final.append("void gg_asm_float32(void *header, gg_stack *stack, uint32_t bits) { float n; memcpy(&n, &bits, 4); gg_float32(gg_ref((gg_header *)header, stack), n); }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_TEXT) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_text(void *data, int64_t len) { char b[128]; double n; uint64_t bits; if (len < 0 || len >= 128) gg_fail(\"float literal\"); if (len > 0) memcpy(b, data, (size_t)len); b[len] = 0; n = strtod(b, NULL); memcpy(&bits, &n, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_I_TO_F64) != 0 { ctx.c_final.append("uint64_t gg_asm_i_to_f64(int64_t n) { double d = (double)n; uint64_t bits; memcpy(&bits, &d, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_U_TO_F64) != 0 { ctx.c_final.append("uint64_t gg_asm_u_to_f64(uint64_t n) { double d = (double)n; uint64_t bits; memcpy(&bits, &d, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_ADD) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_add(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x + y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_SUB) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_sub(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x - y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_MUL) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_mul(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x * y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_DIV) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_div(uint64_t a, uint64_t b) { double x, y, z; uint64_t bits; memcpy(&x, &a, 8); memcpy(&y, &b, 8); z = x / y; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_NEG) != 0 { ctx.c_final.append("uint64_t gg_asm_f64_neg(uint64_t a) { double x, z; uint64_t bits; memcpy(&x, &a, 8); z = -x; memcpy(&bits, &z, 8); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_I_TO_F32) != 0 { ctx.c_final.append("uint32_t gg_asm_i_to_f32(int64_t n) { float d = (float)n; uint32_t bits; memcpy(&bits, &d, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_U_TO_F32) != 0 { ctx.c_final.append("uint32_t gg_asm_u_to_f32(uint64_t n) { float d = (float)n; uint32_t bits; memcpy(&bits, &d, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_ADD) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_add(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x + y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_SUB) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_sub(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x - y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_MUL) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_mul(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x * y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_DIV) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_div(uint32_t a, uint32_t b) { float x, y, z; uint32_t bits; memcpy(&x, &a, 4); memcpy(&y, &b, 4); z = x / y; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_NEG) != 0 { ctx.c_final.append("uint32_t gg_asm_f32_neg(uint32_t a) { float x, z; uint32_t bits; memcpy(&x, &a, 4); z = -x; memcpy(&bits, &z, 4); return bits; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F32_TO_F64) != 0 { ctx.c_final.append("uint64_t gg_asm_f32_to_f64(uint32_t bits) { float f; double d; uint64_t out; memcpy(&f, &bits, 4); d = (double)f; memcpy(&out, &d, 8); return out; }\n"); }
+    if now.asm_helpers & (1 << HELPER_F64_TO_F32) != 0 { ctx.c_final.append("uint32_t gg_asm_f64_to_f32(uint64_t bits) { double d; float f; uint32_t out; memcpy(&d, &bits, 8); f = (float)d; memcpy(&out, &f, 4); return out; }\n"); }
+    if now.asm_helpers & (1 << HELPER_LITS) != 0 {
+        ctx.c_final.append("const unsigned char gg_asm_lits[");
+        format(ctx.c_final, if ctx.asm_lit_bytes.len > 0 { ctx.asm_lit_bytes.len } else { 1 }, "] = {");
+        if ctx.asm_lit_bytes.len == 0 { ctx.c_final.push('0'); }
+        for c, i in ctx.asm_lit_bytes { if i > 0 { ctx.c_final.push(','); } format(ctx.c_final, c); }
+        ctx.c_final.append("};\n");
+    }
     // The files embed_file reads, each once.
     for e, k in ctx.embeds {
         format(ctx.c_final, "static const unsigned char gg_embed_", k, "[", if e.data.len > 0 { e.data.len } else { 1 }, "] = {");

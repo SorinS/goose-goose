@@ -7,7 +7,7 @@
 // runs each over every 8-bit value and count, or over random arguments,
 // and prints a checksum.
 // asm: mask_down mask_up neg_after neg_masked neg_wide arrives turns types same_rotate
-// asm: rcx_masked rcx_negated rcx_shifted rcx_plus mix
+// asm: rcx_masked rcx_negated rcx_shifted rcx_plus mix main next_random
 
 // The same count for an 8-bit, a 16-bit and a 32-bit shift, in both orders.
 fn mask_down(a: u32, n: u8) -> u32 { let x = a << n; let y = (a as! u16) >> n; let z = (a as! u8) >> n; return x ^ y ^ z; }

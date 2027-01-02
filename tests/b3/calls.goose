@@ -2,15 +2,16 @@
 // every width (the first six in registers, the stack base among them, the
 // rest on the stack), 8- and 16-bit arguments and results extended as C
 // callers and callees take them, booleans, results of every width; calls
-// into functions that stay in C (one formats a float, whose vararg
-// snprintf saves xmm registers with movaps: it crashes unless the stack is
-// 16-byte aligned at the call), values kept across calls in the registers
+// into a function that formats a float (gg_float's snprintf saves xmm
+// registers with movaps: it crashes unless the stack is 16-byte aligned
+// at the call), values kept across calls in the registers
 // the callee saves, calls as statements, and arguments that are calls.
 // main runs each over edges and random arguments and prints a checksum.
 // asm: one two three four five six seven eight nine ten
 // asm: call_one call_six call_seven call_ten nested_args statement_call
 // asm: keeps_across mixed_widths call_c aligned_odd aligned_even aligned_args
-// asm: narrow_results small smaller flag pick_flag bool_args chain mix table
+// asm: narrow_results small smaller flag pick_flag bool_args chain mix
+// asm: table main next_random float_len
 
 fn one(a: u8) -> u32 { return (a as u32) * 3 + 1; }
 fn two(a: i8, b: u16) -> i32 { return (a as i32) * 5 - (b as i32); }
@@ -52,7 +53,7 @@ fn mixed_widths(a: i8, b: u16) -> i64 { return four(two(a, b), (b as u64) << 33,
 // table and call_c in C without --all (the C reads it from .rodata).
 fn table(i: u32) -> u32 { let t: u32[8] = [3, 1, 4, 1, 5, 9, 2, 6]; return t[(i & 7) as i64]; }
 fn call_c(x: u32) -> u32 { return table(x) + table(x >> 3) * 10; }
-// A C callee that formats a float: snprintf saves xmm registers with movaps.
+// A callee that formats a float: gg_float's snprintf saves xmm registers with movaps.
 // (Its text is not the result: goose prints floats its own way.)
 fn float_len(x: u32) -> u64 { let s = str((x as f64) * 0.5); return (x as u64) + ((s.len as u64) & 0); }
 // From a frame of an odd and of an even number of pushed registers, and

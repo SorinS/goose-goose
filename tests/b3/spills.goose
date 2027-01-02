@@ -8,7 +8,8 @@
 // stack base (six values for five registers the callee saves: a register
 // argument stored to its slot on entry). main runs each over edges and
 // random arguments and prints a checksum.
-// asm: sixteen twelve across_call stack_params leaf mix keep_params
+// asm: sixteen twelve across_call stack_params leaf mix keep_params main
+// asm: next_random
 
 fn sixteen(a: u64, b: u64, n: u32) -> u64 {
     var x0 = a; var x1 = b; var x2 = a ^ b; var x3 = a + 1; var x4 = b + 2; var x5 = a * 3;

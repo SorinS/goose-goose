@@ -57,11 +57,11 @@ whether it is right, and the same speed gate decides whether it ships.
 | Repository | What it is | State |
 |---|---|---|
 | goose (upstream) | Goose's compiler: Goose to C, `goose check`, `goose run` (in-process), `goose build` | v2026.7; `-g` debug info and `goose run -g` backtraces merged |
-| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; the front end (F1 to F5) reads goose-crypto, its C at the extern boundary goose's (F5) and its BigInt goose's frame object; B3 next |
+| goose-goose | The compiler this pipeline grows from: goose's self-hosting fixture with an x86-64 NASM backend | B1 to B2.6 done: loops and `main` move where the gate shows them at least as fast; chacha20, fnv and mix run as fast with assembly as in C, or faster; B2.6 spills inside blocks, keeps loops' 64-bit constants in registers, unrolls short loops and schedules loop blocks; the front end (F1 to F5) reads goose-crypto, its C at the extern boundary goose's (F5) and its BigInt goose's frame object; B3: with `--all` the tests compile through the assembly backend (1,602 functions, main in all 49 programs) and so do goose-goose's own sources (3,432 functions in assembly; the seven `extern fn` with no Goose body stay in C) |
 | hiss | Goose to Lean: the specifications | Upstream 0.7.x, with our fixes going in PR by PR |
 | goose-lean (`asm/`) | The proofs of emitted functions, the statement audit, the link test | 5 functions proved |
 | goose-graken | The semantics and logic: Kraken's x86-64 model; DeepMind's AArch64 model; X86WP; AsmRead; the NASM code reader; the byte decoder; the byte check; `bv_kernel` | x86 in use; the AArch64 model lifted and checked on an Apple M1 and on Graviton4, SVE2 included |
-| goose-asm | A NASM-compatible assembler in Goose: flat binaries, ELF64, Mach-O, win64 and win32 COFF; DWARF line tables (`-g -F dwarf`) and unwind information (`--cfi`); `goose-asm-arm64` for AArch64 (ELF64 and Mach-O) | 0.5.0, goose-goose's default assembler on every platform |
+| goose-asm | A NASM-compatible assembler in Goose: flat binaries, ELF64, Mach-O, win64 and win32 COFF; DWARF line tables (`-g -F dwarf`) and unwind information (`--cfi`); `goose-asm-arm64` for AArch64 (ELF64 and Mach-O) | 1.0.0, goose-goose's default assembler on every platform |
 | goose-debugger, goose-profiler | lldb integration with a DAP adapter written in Goose, and goose-pprof, a sampling CPU profiler | 0.6.0 |
 
 ## Step by step
@@ -257,7 +257,7 @@ goose-asm -f elf64 --before "section .note.GNU-stack noalloc noexec nowrite prog
   tables, which follow goose-goose's `%line` lines into the Goose source;
   `--cfi` writes `.eh_frame` (and `.debug_frame` with `-g`) for functions
   of goose-goose's shape, and in a Mach-O object `__TEXT,__eh_frame`.
-  goose-goose's Makefile builds goose-asm v0.5.0 and assembles with both.
+  goose-goose's Makefile builds goose-asm v1.0.0 and assembles with both.
 - **The default everywhere:** `ASM` is goose-asm on every platform: ELF
   on Linux, and Mach-O on an Intel Mac (`-f macho64 --gprefix _`, the
   tests' `-asm macho`), which the C links for x86-64. Apple silicon runs
@@ -425,7 +425,7 @@ the assembler.
 |---|---|---|
 | Linux x86-64 | goose-goose's C + NASM, goose-asm → ELF64, linked by cc/ld/gold/lld | The tested path, with clang 17 and GCC 14.1; nothing needs nasm |
 | macOS, Apple silicon | goose-goose's C: difftest and goosetests take the C path alone (`-asm none`), and bench has nothing to time | No x86-64 code runs there; native assembly comes with the AArch64 backend, as arm64 Mach-O from `goose-asm-arm64 -f macho --gprefix _` |
-| macOS, Intel | goose-goose's C + NASM, goose-asm → Mach-O for x86-64 (`-f macho64 --gprefix _`), linked by cc/ld | goose-asm 0.5.0's objects are nasm's byte for byte, and nothing needs nasm; not yet run on an Intel Mac |
+| macOS, Intel | goose-goose's C + NASM, goose-asm → Mach-O for x86-64 (`-f macho64 --gprefix _`), linked by cc/ld | goose-asm 1.0.0's objects are nasm's byte for byte, and nothing needs nasm; not yet run on an Intel Mac |
 | Windows x64 | goose-goose's C; goose-asm writes win64 COFF, linked by lld-link | Not yet run on Windows |
 | Bare metal | goose-asm `-f bin` | Builds the BareMetal kernel and the Pure64 bootloader byte-identically to nasm |
 | Linux arm64 | goose-goose's C, which bootstraps there with clang and GCC | The AArch64 backend is later; DeepMind's model, checked on Graviton4, is its semantics |
@@ -676,7 +676,11 @@ proved through hiss.
   list scheduler with a model of the core for loop blocks (roomy as fast
   as GCC's code).
 - **B3:** goose-goose compiles its own tests, then itself, through the
-  assembly backend.
+  assembly backend. With `--all` the 49 test programs write 1,602
+  assembly files, main in every one. goose-goose's sources compile with
+  `-s --all` (3,432 functions in assembly; 174 specializations of the
+  seven `extern fn` with no Goose body stay in C). Without `--all`
+  globals stay in C.
 - **B4:** a real register allocator and scheduler; AArch64.
 - **A5 (done):** the byte check on whole linked binaries, with relocations.
 - **Alongside:**

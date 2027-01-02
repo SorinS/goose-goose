@@ -9,7 +9,7 @@
 // asm: not_b and_b or_b xor_b eq_b ne_b implies all3 any3 majority
 // asm: cond_and cond_or cond_not cond_mixed val_and val_or val_not
 // asm: in_range out_range between_i8 local_flag flag_loop picks both_or
-// asm: de_morgan short_u64 bools_to_int count_true mix b
+// asm: de_morgan short_u64 bools_to_int count_true mix b main next_random
 
 fn not_b(a: bool) -> bool { return !a; }
 fn and_b(a: bool, b: bool) -> bool { return a && b; }

@@ -5,7 +5,8 @@
 // the registers the callee saves), and one of many parameters, some on the
 // stack. main runs each over edges and random arguments and prints a
 // checksum.
-// asm: fib ack is_even is_odd gcd digits power deep wide mix
+// asm: fib ack is_even is_odd gcd digits power deep wide mix main
+// asm: next_random
 
 recursive fn fib(k: u32) -> u64 { let n = k & 15; if n < 2 { return n as u64; } return fib(n - 1) + fib(n - 2); }
 recursive fn ack(m: u32, n: u32) -> u32 {

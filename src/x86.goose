@@ -126,7 +126,9 @@ fn x86(mnemonic: const u8[:], operands: const u8[:]) {
         return;
     }
     if mnemonic == "ret" { ret_padding(); }
-    uop_cache_count(save_text(mnemonic), save_text(operands));
+    // The counts read the text during the call; dry runs of every strategy
+    // would otherwise keep a copy of each instruction in text_storage.
+    uop_cache_count(mnemonic, operands);
     if now.asm_dry { now.asm_count++; return; }
     line_mark(now.asm_pos);
     if operands.len == 0 { format(ctx.asm_text, "\t", mnemonic, "\n"); return; }
@@ -901,7 +903,7 @@ fn next_use(j: i64, i: i64) -> i64 {
     while k <= last && k < ctx.ir_values.len {
         let x = ctx.ir_values[k];
         if x.read && !x.fused && x.op != IR_EFFECT && reads_value(k, j) {
-            return if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || x.op == IR_ARG { last } else { k };
+            return if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || (x.op == IR_ARG && x.index < 6) { last } else { k };
         }
         k++;
     }
@@ -1009,23 +1011,19 @@ fn reload_operands(i: i64) {
         }
     }
 }
-// Before a block's end: the spilled values its terminator reads, and a
-// call's arguments on the stack, loaded back (a return's into rax and rdx
-// where they are free); a block's result or a register argument still in a
-// slot moves from it, after the registers' moves (block_moves, emit_moves),
-// and a spill now stores a value only those read.
+// Before a block's end: the spilled values its terminator reads, loaded
+// back (a return's into rax and rdx where they are free); a block's result
+// or a register argument still in a slot moves from it, after the
+// registers' moves (block_moves, emit_moves), and a spill now stores a
+// value only those read. A call's stack arguments stay in their slots:
+// store_value loads each as it is stored, so a MEMORY-class struct of many
+// eightbytes does not need a register for every word at once.
 fn reload_for_exit(first: i64, last: i64) {
     now.asm_scratch = 0;
     if first < 0 || last >= ctx.ir_values.len { return; }
     let t = ctx.ir_values[last];
     if t.op == IR_RETURN && t.a.past > 0 { reload_value(the_value(t.a), last, RAX); }
     if t.op == IR_RETURN && t.b.past > 0 { reload_value(the_value(t.b), last, RDX); }
-    var i = first;
-    while i < last && i < ctx.ir_values.len {
-        let x = ctx.ir_values[i];
-        if x.op == IR_ARG && x.index >= 6 && x.a.past > 0 && ctx.ir_values[the_value(x.a)].spill >= 0 { reload_value(the_value(x.a), last, -1); }
-        i++;
-    }
     reload_operands(last);
 }
 // Where instruction i, which reads its operands before it writes, computes
@@ -1223,6 +1221,18 @@ fn arithmetic_immediate(x: IrValue, width: i64) -> const u8[:] {
 // (or none), and a displacement, of 64-bit registers. An index without a
 // base is scaled by 4 or 8, never 2 or 1, which nasm writes as a base.
 fn address(base: i64, index: i64, scale: i64, disp: i64) -> const u8[:] {
+    // B3: gg_globals, RIP-relative, which takes no index.
+    if base == GLOBALS_BASE {
+        if index >= 0 || disp < 0 { now.asm_failed = true; }
+        if disp > 0 { return save_text(str("[rel gg_globals+", disp, "]")); }
+        return "[rel gg_globals]";
+    }
+    // B3: gg_asm_lits, RIP-relative, a string literal's bytes.
+    if base == LITS_BASE {
+        if index >= 0 || disp < 0 { now.asm_failed = true; }
+        if disp > 0 { return save_text(str("[rel gg_asm_lits+", disp, "]")); }
+        return "[rel gg_asm_lits]";
+    }
     var text = save_text("[");
     if base >= 0 { text = save_text(str(text, x86_register(base, 64))); }
     if index >= 0 {
@@ -1857,10 +1867,22 @@ fn strategy_reverse(s: i64, base: i64) -> bool { return s < SOURCE_ORDER && stra
 // Lowers and assembles each function the backend takes, into one file
 // gg_<name>_<id>.asm each in the directory (function_symbol), and marks it to be declared
 // extern in the C, without a body.
+// Drops the IR of the function just assembled, so compiling a large program
+// with --all does not keep every function's values.
+fn ir_reset() {
+    now.flow_blocks = 0; now.flow_vars = 0; now.flow_order = 0;
+    now.sched_on = false; now.sched_at = 0; now.opt_first = 0;
+    ctx.ir_values.resize(0); ctx.ir_blocks.resize(0); ctx.ir_vars.resize(0);
+    ctx.ir_names.resize(0); ctx.ir_terms.resize(0);
+    ctx.flow_order.resize(0); ctx.flow_names.resize(0); ctx.flow_assigned.resize(0);
+    ctx.flow_fields.resize(0); ctx.flow_controls.resize(0);
+    ctx.flow_call_args.resize(0); ctx.flow_struct_values.resize(0); ctx.mem_ops.resize(0);
+}
 fn assemble_program(directory: const u8[:]) {
     let separator = if directory.len > 0 && directory[directory.len - 1] == '/' { "" } else { "/" };
     spec_prepare();
     for spec, i in ctx.specializations {
+        ir_reset();
         let id = i as SpecId;
         let first = ctx.ir_values.len;
         let returned = lower_function(id);
@@ -2072,17 +2094,21 @@ fn emit_compare(op: i64, a: ValueId, b: ValueId, i: i64) -> const u8[:] {
     // a byte's test for a byte.
     let t = ctx.ir_values[p];
     if t.op == IR_AND && t.fused {
-        let k = ctx.ir_values[the_value(t.b)];
-        let rz = value_register(the_value(t.a), i, if t.bits == 64 { 64 } else { 32 });
+        // & commutes: the mask may be a, the value b (a load fused into &
+        // is b after select_binary's swap, and stays b here).
+        var za = the_value(t.a); var zb = the_value(t.b);
+        if ctx.ir_values[za].op == IR_CONST || ctx.ir_values[za].fused { let swap = za; za = zb; zb = swap; }
+        let k = ctx.ir_values[zb];
+        let rz = value_register(za, i, if t.bits == 64 { 64 } else { 32 });
         now.asm_scratch |= 1 << rz;
         if k.op == IR_CONST {
             let c = k.constant & width_mask(t.bits);
             let w = if t.bits == 64 { 64 } else if t.bits == 8 { 8 } else { 32 };
-            compare_instruction("test", str(x86_register(rz, w), ", ", if w == 64 { str(c as! i64) } else if w == 8 { str(wrapped(c, 8, true) as! i64) } else { str(c) }), save_text(str("test ", the_value(t.a), " k", c, " ", w)), -1, w);
+            compare_instruction("test", str(x86_register(rz, w), ", ", if w == 64 { str(c as! i64) } else if w == 8 { str(wrapped(c, 8, true) as! i64) } else { str(c) }), save_text(str("test ", za, " k", c, " ", w)), -1, w);
         } else {
-            let rk = value_register(the_value(t.b), i, if t.bits == 64 { 64 } else { 32 });
+            let rk = value_register(zb, i, if t.bits == 64 { 64 } else { 32 });
             let w = if t.bits == 64 { 64 } else { t.bits };
-            compare_instruction("test", str(x86_register(rz, w), ", ", x86_register(rk, w)), save_text(str("test ", the_value(t.a), " ", the_value(t.b), " ", w)), -1, w);
+            compare_instruction("test", str(x86_register(rz, w), ", ", x86_register(rk, w)), save_text(str("test ", za, " ", zb, " ", w)), -1, w);
         }
         return if o == IR_EQ { "e" } else { "ne" };
     }
@@ -2459,6 +2485,10 @@ fn fuse_memory(first: i64, last: i64) {
                     let l = the_value(if k == 0 { y.a } else { y.b });
                     let z = ctx.ir_values[l];
                     if z.op == IR_MLOAD && z.readers == 1 && !z.fused && z.bits == x.bits && same_place(z, x) && no_aliasing_store_between(l, i) && !ctx.ir_values[v].fused {
+                        // The other operand is read as a register at the
+                        // store. A fused shift has none: its sum is a lea.
+                        let other = ctx.ir_values[the_value(if k == 0 { y.b } else { y.a })];
+                        if other.fused { continue; }
                         ctx.ir_values[l].fused = true; ctx.ir_values[v].fused = true;
                     }
                 }
@@ -2543,18 +2573,22 @@ fn frame_offset(c: u64) -> i64 { return 8 * now.flow_out + 8 * now.flow_slots + 
 fn place_base(x: IrValue) -> i64 {
     let b = ctx.ir_values[the_value(x.a)];
     if b.op == IR_FRAME && b.fused { return RSP; }
+    if b.op == IR_GLOBAL && b.fused { return GLOBALS_BASE; }
+    if b.op == IR_LIT && b.fused { return LITS_BASE; }
     return b.home;
 }
 fn place_disp(x: IrValue) -> i64 {
     let b = ctx.ir_values[the_value(x.a)];
     if b.op == IR_FRAME && b.fused { return (x.constant as! i64) + frame_offset(b.constant); }
+    if b.op == IR_GLOBAL && b.fused { return (x.constant as! i64) + (b.constant as! i64); }
+    if b.op == IR_LIT && b.fused { return (x.constant as! i64) + (b.constant as! i64); }
     return x.constant as! i64;
 }
 // The address of load or store j at instruction i, its registers kept busy.
 fn place_address_at(j: ValueId, i: i64) -> const u8[:] {
     let x = ctx.ir_values[j];
     let rb = place_base(x);
-    if rb != RSP { now.asm_scratch |= 1 << rb; }
+    if rb >= 0 && rb != RSP { now.asm_scratch |= 1 << rb; }
     var ri = -1;
     if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
     return address(rb, ri, x.index, place_disp(x));
@@ -2577,7 +2611,7 @@ fn load_destination(i: i64, rb: i64, ri: i64) -> i64 {
 fn place_address(i: i64) -> const u8[:] {
     let x = ctx.ir_values[i];
     let rb = place_base(x);
-    if rb != RSP { now.asm_scratch |= 1 << rb; }
+    if rb >= 0 && rb != RSP { now.asm_scratch |= 1 << rb; }
     var ri = -1;
     if x.b.past > 0 { ri = operand_register(the_value(x.b), i, 64); now.asm_scratch |= 1 << ri; }
     return address(rb, ri, x.index, place_disp(x));
@@ -2662,6 +2696,30 @@ fn select_frame(i: i64) {
     lea(d, 64, RSP, -1, 1, frame_offset(x.constant));
     define(i, d);
 }
+// B3: gg_globals' address plus its constant, where something but a load or
+// store of no index reads it (a callee's reference, a slice's data, an
+// element's base): lea of it, RIP-relative.
+fn select_global(i: i64) {
+    let x = ctx.ir_values[i];
+    var d = -1;
+    let hint = x.hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
+    if d < 0 { d = free_register(i); }
+    lea(d, 64, GLOBALS_BASE, -1, 1, x.constant as! i64);
+    define(i, d);
+}
+fn select_lit(i: i64) {
+    let x = ctx.ir_values[i];
+    var d = -1;
+    let hint = x.hint;
+    if hint >= 0 && !(hint == RCX && now.asm_cl) && register_free(hint, i) { d = hint; now.flow_used |= 1 << d; }
+    if d < 0 { d = free_register(i); }
+    lea(d, 64, LITS_BASE, -1, 1, x.constant as! i64);
+    define(i, d);
+}
+// B3: the marker place_base gives a place of gg_globals addressed from rip.
+const GLOBALS_BASE = -2;
+const LITS_BASE = -3;
 // A bounds check: cmp of the 64-bit index with the length, and a jump to the
 // panic path where the index is not below it (jae), or for a slice's bound
 // above it (ja), as the processor predicts never taken.
@@ -2729,6 +2787,23 @@ fn fuse_slot_rmw(first: i64, last: i64) {
 }
 // Whether value f is read, from first to last, only as the base of loads and
 // stores.
+// B3: whether value f (an IR_GLOBAL) is read only as the base of loads and
+// stores of no index, fused into another instruction or not: RIP-relative
+// addressing takes no index register.
+fn global_base_only(f: i64, first: i64, last: i64) -> bool {
+    var j = first;
+    while j <= last {
+        let y = ctx.ir_values[j];
+        if y.read || y.fused {
+            let fa = y.a.past > 0 && the_value(y.a) == f;
+            let fb = y.b.past > 0 && the_value(y.b) == f;
+            let fc = y.c.past > 0 && the_value(y.c) == f;
+            if fb || fc || (fa && ((y.op != IR_MLOAD && y.op != IR_MSTORE) || y.b.past > 0)) { return false; }
+        }
+        j++;
+    }
+    return true;
+}
 fn frame_base_only(f: i64, first: i64, last: i64) -> bool {
     var j = first;
     while j <= last {
@@ -2833,6 +2908,15 @@ fn store_value(address: const u8[:], v: ValueId, width: i64, busy: i64) {
         x86("mov", str(address, ", ", x86_register(r, 64)));
         return;
     }
+    // A spilled value still in its slot: load it, then store.
+    if y.home < 0 && y.spill >= 0 {
+        var r = -1;
+        for q in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] { if busy & (1 << q) == 0 && r < 0 { r = q; } }
+        if r < 0 { now.asm_failed = true; return; }
+        spill_load(r, y.spill, 64);
+        x86("mov", str(address, ", ", x86_register(r, width)));
+        return;
+    }
     x86("mov", str(address, ", ", x86_register(y.home, width)));
 }
 // The registers a call block's moves and stores read or write: its results'
@@ -2858,14 +2942,8 @@ fn call_exit(b: i64, first: i64, last: i64) {
     let t = ctx.ir_values[last];
     let blk = ctx.ir_blocks[b];
     let busy = call_busy(first, last);
-    var i = first;
-    while i < last {
-        let x = ctx.ir_values[i];
-        if x.op == IR_ARG && x.index >= 6 { store_value(outgoing_address(x.index), the_value(x.a), 64, busy); }
-        i++;
-    }
     block_moves(first, last);
-    i = first;
+    var i = first;
     while i < last {
         let x = ctx.ir_values[i];
         if x.op == IR_ARG && x.index < 6 {
@@ -2900,7 +2978,8 @@ fn call_exit(b: i64, first: i64, last: i64) {
 // this function's result must be), or returning nothing.
 fn tail_call(b: i64, first: i64, last: i64) -> bool {
     let t = ctx.ir_values[last];
-    if t.index < 0 || now.flow_result_hidden >= 0 || now.flow_result_struct.past > 0 { return false; }
+    if t.index < 0 || now.flow_result_hidden >= 0 || now.flow_result_struct.past > 0 || now.flow_result_slice { return false; }
+    if ctx.nodes[the_node(ctx.symbols[ctx.specializations[t.index as SpecId].symbol].decl)].flags & 2 != 0 { return false; }
     var i = first;
     while i < last { let x = ctx.ir_values[i]; if x.op == IR_ARG && x.index >= 6 { return false; } i++; }
     let k = ctx.ir_blocks[ctx.ir_blocks[b].target];
@@ -3063,6 +3142,10 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
     i = first;
     while i <= last {
         if ctx.ir_values[i].op == IR_FRAME && ctx.ir_values[i].read { ctx.ir_values[i].fused = frame_base_only(i, first, last); }
+        // B3: and gg_globals' address, read only as such a base where no
+        // index goes with it, is no register either: `[rel gg_globals+n]`.
+        if ctx.ir_values[i].op == IR_GLOBAL && ctx.ir_values[i].read { ctx.ir_values[i].fused = global_base_only(i, first, last); }
+        if ctx.ir_values[i].op == IR_LIT && ctx.ir_values[i].read { ctx.ir_values[i].fused = global_base_only(i, first, last); }
         i++;
     }
     // A comparison every reader of which is a branch or a select (as its
@@ -3091,8 +3174,13 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
                 // (z & k) == 0 or != 0, the & read there alone: test z, k.
                 let p = ctx.ir_values[the_value(y.a)]; let q = ctx.ir_values[the_value(y.b)];
                 if (y.op == IR_EQ || y.op == IR_NE) && q.op == IR_CONST && q.constant == 0 && p.op == IR_AND && p.readers == 1 {
-                    let k = ctx.ir_values[the_value(p.b)];
-                    if k.op != IR_CONST || p.bits < 64 || immediate_fits(k.constant, 64) { ctx.ir_values[the_value(y.a)].fused = true; }
+                    let za = ctx.ir_values[the_value(p.a)]; let zb = ctx.ir_values[the_value(p.b)];
+                    // A fused load has no register: test needs both sides in
+                    // registers or an immediate, so leave such an & unfused.
+                    if !za.fused && !zb.fused {
+                        let k = if zb.op == IR_CONST { zb } else { za };
+                        if k.op != IR_CONST || p.bits < 64 || immediate_fits(k.constant, 64) { ctx.ir_values[the_value(y.a)].fused = true; }
+                    }
                 }
             }
         }
@@ -3108,7 +3196,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             // A root's value is read at the block's end, where it moves; a
             // division kept for its panic alone lives no longer than itself.
             if x.op == IR_EFFECT { i--; continue; }
-            let at = if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || x.op == IR_ARG { last } else { i };
+            let at = if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || (x.op == IR_ARG && x.index < 6) { last } else { i };
             for operand in [x.a, x.b, x.c] {
                 if operand.past == 0 { continue; }
                 let o = the_value(operand);
@@ -3207,6 +3295,17 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             }
             i++; continue;
         }
+        // A stack argument is stored where it is ready, so its register is
+        // free after that: a MEMORY-class struct of many eightbytes does
+        // not keep every word live until the call.
+        if x.op == IR_ARG && x.index >= 6 {
+            if ctx.spill_taken.len > 0 { reload_operands(i); }
+            var busy = 0;
+            var j = now.asm_first;
+            while j < i { let z = ctx.ir_values[j]; if z.home >= 0 && z.last_use >= i { busy |= 1 << z.home; } j++; }
+            store_value(outgoing_address(x.index), the_value(x.a), 64, busy);
+            i++; continue;
+        }
         if !x.read || x.fused || x.op == IR_CONST || x.op == IR_GET || x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || x.op == IR_RESULT { i++; continue; }
         // B2.6: its operands back in registers where they are spilled.
         if ctx.spill_taken.len > 0 { reload_operands(i); }
@@ -3225,6 +3324,8 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
         else if x.op == IR_MSTORE { select_mstore(i); }
         else if x.op == IR_CHECK { select_check(i); }
         else if x.op == IR_FRAME { select_frame(i); }
+        else if x.op == IR_GLOBAL { select_global(i); }
+        else if x.op == IR_LIT { select_lit(i); }
         else { now.asm_failed = true; }
         i++;
     }
@@ -3541,9 +3642,12 @@ fn flow_choose(entry: i64) -> bool {
             let share = passes == 2 && pass == 0;
             let strategy = s0 + (if share { SHARE_LOADS } else { 0 });
             now.opt_share_loads = share;
+            // Dry before the schedule: scheduled_block reuses this block's
+            // slots only then, so a main of many blocks does not keep a copy
+            // of each of the ~144 strategies (kernels' main, 2 GB of stacks).
+            now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
             let ret = scheduled_block(ctx.ir_blocks[b].sfirst, ctx.ir_blocks[b].slast, strategy_order(s0, 144), strategy_reverse(s0, 144));
             now.opt_share_loads = false;
-            now.asm_dry = true; now.asm_count = 0; now.asm_inplace = 0; now.asm_failed = false;
             strategy_flags(s0, 144);
             uop_restore(state);
             if listed { model_reset(); now.model_on = true; }
@@ -3674,7 +3778,7 @@ fn flow_loops_why() -> const u8[:] {
             let x = ctx.ir_values[i];
             // (A variable's loads from its slot, IR_LOAD, are the slots'
             // traffic, which the first test measures.)
-            if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_FRAME || x.op == IR_UDIV || x.op == IR_UMOD { return "eligibility: a loop over memory or dividing"; }
+            if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK || x.op == IR_FRAME || x.op == IR_GLOBAL || x.op == IR_LIT || x.op == IR_UDIV || x.op == IR_UMOD { return "eligibility: a loop over memory or dividing"; }
             if x.op == IR_KEEP && loop_recurrence(x) { recurrence = true; }
             i++;
         }
@@ -3809,14 +3913,27 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     ctx.flow_memory_syms.resize(0);
     ctx.flow_wides.resize(0);
     now.flow_no_residency = false;
+    now.flow_call_branchy = false;
     var taken = false;
     var tries = 0;
-    while tries < 8 {
-        now.flow_sroa_retry = false; now.flow_why = "";
+    // One retry for each local array a use sends to the frame, and for the
+    // loops' 64-bit constants: a main of the tests has eight such arrays.
+    while tries < 64 {
+        now.flow_sroa_retry = false; now.flow_why = ""; now.flow_varlimit = false;
         taken = flow_assemble_tries(id, path);
-        if taken || !now.flow_sroa_retry { break; }
-        tries++;
+        if taken { break; }
+        if now.flow_sroa_retry { tries++; continue; }
+        // B3, --all: inlining the backend's helpers at every call can take
+        // more variables than FLOW_VARIABLES; lower again calling those
+        // callees.
+        if now.flow_all && now.flow_varlimit && !now.flow_call_branchy {
+            now.flow_call_branchy = true;
+            tries++;
+            continue;
+        }
+        break;
     }
+    now.flow_call_branchy = false;
     return taken;
 }
 fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {
@@ -3916,6 +4033,7 @@ fn asm_unwind(m: AsmMark) {
     if ni >= 0 && ni <= ctx.asm_islands.len { ctx.asm_islands.resize(ni); }
 }
 fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
+    now.sched_on = false; now.sched_block = -1; now.sched_base = -1; now.sched_at = 0;
     let lowered = flow_function(id);
     now.ir_pos = 0;
     if !lowered { return false; }
@@ -4126,7 +4244,7 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
         format(ctx.asm_text, header_type(pty));
         e = ctx.edges[e - 1].next.past;
     }
-    let result_name = if now.flow_result_struct.past > 0 { header_type(the_type(now.flow_result_struct)) } else if now.flow_result_void { "void" } else if now.flow_result_boolean { "bool" } else { type_name(now.flow_result_bits, now.flow_result_signed) };
+    let result_name = if now.flow_result_stacked { header_type(the_type(spec.result)) } else if now.flow_result_slice { header_type(the_type(spec.result)) } else if now.flow_result_struct.past > 0 { header_type(the_type(now.flow_result_struct)) } else if now.flow_result_void { "void" } else if now.flow_result_boolean { "bool" } else { type_name(now.flow_result_bits, now.flow_result_signed) };
     format(ctx.asm_text, ") -> ", result_name, ", line ", token.line, ", specialization ", id, "\n");
     format(ctx.asm_text, "section .text\nglobal ", name, "\n");
     // The functions it calls, but itself.
@@ -4140,6 +4258,9 @@ fn flow_assemble_once(id: SpecId, path: const u8[:]) -> bool {
     }
     for k in [HELPER_DIVISION_BY_ZERO, HELPER_INDEX, HELPER_SLICE] { if kinds & (1 << k) != 0 { called.push(-1 - k); } }
     for c in called { format(ctx.asm_text, "extern ", callee_symbol(c), "\n"); }
+    // B3: the C's gg_globals, the data symbol of the global variables.
+    if now.flow_globals { format(ctx.asm_text, "extern gg_globals\n"); }
+    if now.flow_lits { format(ctx.asm_text, "extern gg_asm_lits\n"); }
     format(ctx.asm_text, name, ":\n");
     uop_cache_reset();
     now.asm_pos_written = -1; now.asm_pos = src_pos(ctx.symbols[spec.symbol].token);

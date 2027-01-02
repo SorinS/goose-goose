@@ -4,6 +4,11 @@
 root struct Compiler {
     sources: Source[>..] = [],
     text_storage: u8[>..] = [],
+    // B3: interned own_text strings, so assembly retries do not fill text_storage.
+    // The index doubles when it is half full (model.goose's own_text).
+    text_index: i64[>..] = [],
+    text_starts: i64[>..] = [],
+    text_lens: i64[>..] = [],
     tokens: Token[>..] = [],
     nodes: Node[>..] = [],
     edges: Edge[>..] = [],
@@ -56,18 +61,18 @@ root struct Compiler {
     c_final: u8[>..] = [],
     c_controls: Control[>..<] = [],
     c_arguments: (const u8[:])[>..<] = [],
-    ir_values: IrValue[>..] = [],
-    ir_names: IrName[>..] = [],
+    ir_values: IrValue[>..<] = [],
+    ir_names: IrName[>..<] = [],
     ir_terms: IrTerm[>..<] = [],
     asm_text: u8[>..] = [],
     asm_bits: RegisterBits[>..] = [],
-    ir_blocks: IrBlock[>..] = [],
-    ir_vars: IrVariable[>..] = [],
-    flow_names: FlowName[>..] = [],
+    ir_blocks: IrBlock[>..<] = [],
+    ir_vars: IrVariable[>..<] = [],
+    flow_names: FlowName[>..<] = [],
     flow_controls: FlowControl[>..<] = [],
-    flow_assigned: SymbolId[>..] = [],
+    flow_assigned: SymbolId[>..<] = [],
     flow_moves: FlowMove[>..<] = [],
-    flow_order: BlockId[>..] = [],
+    flow_order: BlockId[>..<] = [],
     flow_hoists: FlowHoist[>..<] = [],
     flow_variant: SymbolId[>..<] = [],
     flow_arm: FlowArm[>..<] = [],
@@ -137,6 +142,12 @@ root struct Compiler {
     goose_crossing: bool[>..<] = [],
     goose_runtime_names: (const u8[:])[>..<] = [],
     goose_runtime_known: bool[>..<] = [],
+    // B3: each symbol's byte offset in the C's gg_globals, -1 for one that is
+    // no global variable or comes after one of a layout the backend does not
+    // know (memory.goose's global_layout).
+    global_offsets: i64[>..<] = [],
+    // B3: the bytes of the string literals assembly names, in gg_asm_lits.
+    asm_lit_bytes: u8[>..] = [],
 }
 var ctx = Compiler {};
 
@@ -149,7 +160,9 @@ type FieldId = u32 in ctx.fielddefs;
 type ScopeId = u32 in ctx.scopes;
 type SymbolId = u32 in ctx.symbols;
 type SpecId = u32 in ctx.specializations;
-type ValueId = u32 in ctx.ir_values;
+// B3: a plain index, so that the IR tables can shrink after each function
+// (goose does not shrink a table an id names).
+type ValueId = u32;
 type PackageId = u32 in ctx.packages;
 type EmbedId = u32 in ctx.embeds;
 
@@ -170,7 +183,7 @@ type ScopeEnd = u32 upto ctx.scopes;
 type SymbolEnd = u32 upto ctx.symbols;
 type SpecEnd = u32 upto ctx.specializations;
 type ShrinkEnd = u32 upto ctx.shrinks;
-type ValueEnd = u32 upto ctx.ir_values;
+type ValueEnd = u32;
 type UnwindEnd = u32 upto ctx.unwinds;
 type CallEnd = u32 upto ctx.checked_calls;
 struct MaybeToken { past: TokenEnd = 0 as TokenEnd }
@@ -352,6 +365,8 @@ struct Progress {
     insn_writes: i64 = 0,
     flow_panic_kinds: i64 = 0,
     mem_epoch: i64 = 0,
+    // B3, --all: the frame a MEMORY-class struct call last wrote.
+    mem_struct_area: i64 = -1,
     flow_memory: bool = false,
     flow_fields: i64 = 0,
     flow_result_struct: MaybeType = MaybeType {},
@@ -364,6 +379,14 @@ struct Progress {
     flow_spec: MaybeSpec = MaybeSpec {},
     flow_area: i64 = 0,
     flow_sroa_retry: bool = false,
+    // B3, --all: lowering hit FLOW_VARIABLES; the function is lowered again
+    // calling callees that branch, instead of inlining them.
+    flow_varlimit: bool = false,
+    flow_call_branchy: bool = false,
+    // B3, --all: a capturing nested function's parent pointer, and the
+    // parent's capture frame of the locals those nested functions read.
+    flow_parent_var: i64 = -1,
+    flow_capture_frame: i64 = -1,
     asm_leaves: bool = false,
     flow_trace: bool = false,
     flow_why: const u8[:] = "",
@@ -376,6 +399,22 @@ struct Progress {
     flags_arith: i64 = -1,
     flags_arith_width: i64 = 0,
     flow_rodata: bool = false,
+    // B3: the function being lowered reads or writes a global variable, in
+    // the C's gg_globals (memory.goose's mem_global).
+    flow_globals: bool = false,
+    // B3, --all: the function names a string literal in gg_asm_lits, and
+    // how many data-stack slots its local resizable arrays take.
+    flow_lits: bool = false,
+    flow_data_slots: i64 = 0,
+    flow_result_slice: bool = false,
+    // B3, --all: a stacked result, written through the hidden gg_reference.
+    flow_result_stacked: bool = false,
+    flow_result_header: i64 = -1,
+    flow_result_stack: i64 = -1,
+    // B3, --all: the length variable of the last inlined slice result.
+    flow_inline_len: i64 = -1,
+    flow_each_data: i64 = -1,
+    flow_each_len: i64 = -1,
     flow_unrolled: bool = false,
     flow_narrow_inline: bool = false,
     // `--lines`: %line before each run of instructions from one Goose line.
@@ -423,6 +462,12 @@ struct Progress {
     model_on: bool = false,
     model_end: i64 = 0,
     model_flags: i64 = -1,
+    // B3: a dry-run schedule reuses one block's scheduled values (lower.goose's
+    // ir_value): the block, where they start, and the next slot to write.
+    sched_on: bool = false,
+    sched_block: i64 = -1,
+    sched_base: i64 = -1,
+    sched_at: i64 = 0,
     // F5: `--native FILE`, where the native parts the program needs are
     // written; the C file's path, which c_headers are written relative to;
     // and whether the program's C crosses goose's extern boundary.

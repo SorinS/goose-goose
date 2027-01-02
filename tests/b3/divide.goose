@@ -12,7 +12,7 @@
 // checksum.
 // asm: udiv8 umod8 udiv16 umod16 udiv32 umod32 udiv64 umod64 by_const odd_div
 // asm: both unused assign_div sdiv8 smod8 sdiv16 smod16 sdiv32 smod32 sdiv64 smod64
-// asm: min_div branch_div helper call_div mix nonzero
+// asm: min_div branch_div helper call_div mix nonzero main next_random
 
 fn udiv8(a: u8, b: u8) -> u8 { return a / b; }
 fn umod8(a: u8, b: u8) -> u8 { return a % b; }

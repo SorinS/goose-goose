@@ -2,7 +2,7 @@
 // the C's order: a / y before a[i] in `a / y + a[i]`, so a zero divisor
 // with an index out of bounds panics with "division by zero" (exit 1), as
 // goose-goose's C does; and a slice's bounds before the index into it.
-// asm: div_then_index sub_then_index mix
+// asm: div_then_index sub_then_index mix main
 // exit: 1
 
 fn div_then_index(a: u32[4]&, y: u32, i: i64) -> u32 { return 1000 / y + a[i]; }

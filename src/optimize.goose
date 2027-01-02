@@ -41,7 +41,7 @@ fn numbered(v: IrValue) -> ValueId {
     if v.op == IR_UDIV || v.op == IR_UMOD { cost = 20; }
     if v.op == IR_MLOAD { cost = 5; }
     if v.op == IR_MSTORE || v.op == IR_CHECK { cost = 0; }
-    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD || v.op == IR_FRAME { cost = 0; }
+    if v.op == IR_PARAM || v.op == IR_CONST || v.op == IR_RETURN || v.op == IR_GET || v.op == IR_RESULT || v.op == IR_LOAD || v.op == IR_FRAME || v.op == IR_GLOBAL || v.op == IR_LIT { cost = 0; }
     if v.op == IR_CONVERT && v.bits <= ctx.ir_values[the_value(v.a)].bits { cost = 0; }
     var w = v;
     w.depth = depth + cost;
@@ -985,8 +985,11 @@ recursive fn rebuilt(v: ValueId) -> ValueId {
     if x.map.past > 0 { return the_value(x.map); }
     var n = v;
     if x.op == IR_CONST { n = constant(x.bits, x.signed, x.constant); }
-    // A frame area's address (B2.4): numbered by its offset.
+    // A frame area's address (B2.4): numbered by its offset; and (B3)
+    // gg_globals' at an offset.
     else if x.op == IR_FRAME { n = numbered(IrValue { op: IR_FRAME, bits: 64, signed: false, constant: x.constant }); }
+    else if x.op == IR_GLOBAL { n = numbered(IrValue { op: IR_GLOBAL, bits: 64, signed: false, constant: x.constant }); }
+    else if x.op == IR_LIT { n = numbered(IrValue { op: IR_LIT, bits: 64, signed: false, constant: x.constant }); }
     else if x.op == IR_MLOAD || x.op == IR_MSTORE || x.op == IR_CHECK { n = rebuilt_memory(v); }
     else if x.op == IR_SELECT {
         let c = rebuilt(the_value(x.c)); let a = rebuilt(the_value(x.a));
@@ -1043,6 +1046,13 @@ recursive fn rebuilt_memory(v: ValueId) -> ValueId {
                 y.a = base.a; y.b = base.b; y.index = 1;
             }
         }
+    }
+    // A base of gg_globals at an offset (B3: a reference to a global, an
+    // inlined callee's): gg_globals at 0, the offset in the displacement, so
+    // that every place of gg_globals has one base.
+    if (x.op == IR_MLOAD || x.op == IR_MSTORE) && y.a.past > 0 && ctx.ir_values[the_value(y.a)].op == IR_GLOBAL && ctx.ir_values[the_value(y.a)].constant != 0 {
+        let disp = (y.constant as! i64) + (ctx.ir_values[the_value(y.a)].constant as! i64);
+        if disp >= -2147483648 && disp <= 2147483647 { y.constant = disp as! u64; y.a = some_value(numbered(IrValue { op: IR_GLOBAL, bits: 64, signed: false, constant: 0 })); }
     }
     // An index q << k: q at a scale 2^k times larger, up to 8 (from_array:
     // [rdi+rsi*4]); an index q + c: q, the displacement c times the scale
@@ -1589,7 +1599,8 @@ fn block_leaf(index: i64) -> ValueId {
     // read: placed's loads of slots), not a register's value.
     let load = entry_mem(index);
     var i = now.opt_first;
-    while i < ctx.ir_values.len {
+    let end = if now.sched_on { now.sched_at } else { ctx.ir_values.len };
+    while i < end {
         let x = ctx.ir_values[i];
         if (x.op == IR_GET || x.op == IR_LOAD) && x.index == index && (x.op == IR_LOAD) == load { return i as ValueId; }
         i++;
@@ -1778,7 +1789,16 @@ fn list_schedule(first: i64, last: i64) {
     }
 }
 fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId {
-    now.opt_first = ctx.ir_values.len;
+    // B3: dry runs of one block reuse the previous strategy's slots.
+    if now.asm_dry && now.sched_block == now.cur_block && now.sched_base >= 0 {
+        now.opt_first = now.sched_base;
+    } else {
+        now.sched_base = ctx.ir_values.len;
+        now.sched_block = now.cur_block;
+        now.opt_first = now.sched_base;
+    }
+    now.sched_at = now.opt_first;
+    now.sched_on = now.asm_dry;
     copied_leaves(first, last);
     var kept: bool[>..<] = [];
     for j0 in first..last { kept.push(false); }
@@ -1911,5 +1931,7 @@ fn scheduled_block(first: i64, last: i64, order: i64, reverse: bool) -> ValueId 
         if (x.op == IR_KEEP && !memory) || x.op == IR_ARG || x.op == IR_EFFECT { ir_value(IrValue { op: x.op, bits: x.bits, signed: x.signed, a: some_value(placed(the_value(x.a), order)), boolean: x.boolean, index: x.index, pos: x.pos }); }
         i++;
     }
-    return ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index, pos: t.pos });
+    let done = ir_value(IrValue { op: t.op, bits: t.bits, signed: t.signed, a: ta, b: tb, boolean: t.boolean, index: t.index, pos: t.pos });
+    now.sched_on = false;
+    return done;
 }

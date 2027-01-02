@@ -12,7 +12,7 @@
 // asm: sel_max sel_min sel_abs sel_sign sel_big chain3 chain_mixed
 // asm: block_break live_across both_arms_i8 bump_u16 diamond_i64 steps
 // asm: pick_u8 pick_i16 swap_if select_bool flip_flop mix b
-// asm: flip_u8 flip_i32 flip_u64 same_zero differ_xor
+// asm: flip_u8 flip_i32 flip_u64 same_zero differ_xor main next_random
 
 fn assign_one(a: u32, b: u32) -> u32 { var x = a; if a < b { x = b * 3; } return x + 1; }
 fn assign_both(a: i32, b: i32) -> i32 {

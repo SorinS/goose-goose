@@ -30,7 +30,7 @@ make clean
 The host compiler is `GOOSE` (default `goose` on the PATH), the C compiler
 `CC` (default `cc`), and `GO` runs the tools in tests/. The assembler is
 `ASM`, `goose-asm` on every platform (`GOOSE_ASM` names its binary; by
-default `make` builds build/goose-asm from goose-asm's v0.5.0 tag,
+default `make` builds build/goose-asm from goose-asm's v1.0.0 tag,
 `GOOSE_ASM_VERSION` and `GOOSE_ASM_GIT`), with DWARF line tables and
 unwind information (`-g -F dwarf --cfi`), so that debuggers, profilers and
 C++ exceptions walk through the assembly: ELF on Linux (`-f elf64`), and
@@ -76,7 +76,7 @@ path. `--lines` is off by default in the compiler (Graken's reader takes
 `%line` since 572d501, and goose-lean's pinned files are written without
 it; the Makefile's builds pass it), and without it the files are byte for
 byte what they were; nasm and goose-asm both assemble the files with it
-to the same bytes as without (all 1,520 of the tests' with `--all`). difftest's form check
+to the same bytes as without (all 1,602 of the tests' with `--all`). difftest's form check
 (which checks each `%line`'s shape), bench and scripts/nasm-bytes-check.sh
 leave `%line` lines out, and scripts/nasm-read-check.sh does unless
 `READ_LINES=1`. In B1 that was a
@@ -951,7 +951,7 @@ wpS_push, wpS_pop and the rest as for any register), the frame at
 `[rsp+n]` (mov, lea, dec; the heap layer's RdM and WrM), and `jmp` to a
 function outside the file, a tail call (wpS_jmpH, through the callee's
 contract). Graken's `asm_text_nasm` reads every file of the 49 programs
-with `--all` (1,520 files, scripts/nasm-read-check.sh, tail jumps among
+with `--all` (1,602 files, scripts/nasm-read-check.sh, tail jumps among
 the functions outside), and with `--leaves`, its default now (1,306);
 the decoder (040f6d0) reads every line of tests/b5's and chacha20's 160
 files with `--all` the same as the reader, 5,559 lines at nasm's default
@@ -1869,14 +1869,15 @@ expression (1, shamir_vectors).
      closed forms of known trips and loops of few trips unrolled whole,
      keep_params against GCC, and the scheduler outside loop blocks.
 3. **B3:** goose-goose compiles its own tests, then itself, through the
-   assembly backend. With `--all` B2.6 takes 1,535 functions of the
-   tests, main in 14 programs among them; what stays in C is main in 35
-   (global variables in 22, constructs the lowering does not take in 8,
-   prints of strings or memory in 4, a local's type in one), 28 other
-   functions of global variables (most of them the tests' next_random),
-   three of a local's type it does not take, and a nested function;
-   tests/b4/chacha_state's chacha_block (eight quarter rounds over memory
-   in one block), which did not fit the registers, does since B2.6.
+   assembly backend. With `--all` B3 takes 1,602 functions of the
+   tests, main in all 49 programs among them; none stays in C.
+   goose-goose's own sources compile with `-s --all`: 3,432 functions in
+   assembly, 174 in C (the seven `extern fn` with no Goose body:
+   `argument_count`, `argument_text`, `environment_variable`,
+   `file_exists`, `read_file`, `write_file`, `write_stderr`). Without
+   `--all` a global variable stays in C, as Graken's reader does not take
+   `[rel gg_globals+n]`, and the eligibility rules still keep loops and
+   the rest.
 4. **B4:** a real register allocator and IR optimizations, and AArch64.
 
 ## License

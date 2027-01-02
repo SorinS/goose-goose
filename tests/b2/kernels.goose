@@ -11,7 +11,7 @@
 // checksum.
 // asm: fnv_n mulrot_n xorshift_n popcount gcd crc_bits isqrt collatz
 // asm: reverse_bits parity_loop sum_range sum_squares count_mult const_trip
-// asm: rotate_acc mix
+// asm: rotate_acc mix main next_random
 
 fn fnv_n(h: u64, n: u32) -> u64 { var x = h; for i in 0..(n & 31) { x = (x ^ (i as u64)) * 0x100000001b3; } return x; }
 fn mulrot_n(h: u32, n: u32) -> u32 { var x = h; for i in 0..(n & 31) { x = x * 0x9e3779b1 + i; x = (x << 13) | (x >> 19); } return x; }
