@@ -406,12 +406,12 @@ fn flow_enter(b: i64) {
 // ---- Variables --------------------------------------------------------------
 
 fn flow_new_variable(symbol: MaybeSymbol, ty: TypeId) -> i64 {
-    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); return now.flow_vars; }
+    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { now.flow_varlimit = true; flow_fail(); return now.flow_vars; }
     ctx.ir_vars.push(IrVariable { symbol: symbol, bits: flow_bits(ty), signed: flow_signed(ty), boolean: flow_boolean(ty) });
     return ctx.ir_vars.len - 1;
 }
 fn flow_hidden(bits: i64, signed: bool) -> i64 {
-    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { flow_fail(); return now.flow_vars; }
+    if ctx.ir_vars.len - now.flow_vars >= FLOW_VARIABLES { now.flow_varlimit = true; flow_fail(); return now.flow_vars; }
     ctx.ir_vars.push(IrVariable { bits: bits, signed: signed, assigned: true });
     return ctx.ir_vars.len - 1;
 }
@@ -759,6 +759,14 @@ recursive fn flow_call(n: NodeId, statement: bool) -> MaybeValue {
             if !s.ok { flow_fail(); }
             return MaybeValue {};
         }
+        // B3, --all: a discarded struct result, as a statement
+        // (`flow_emit_call(...);` of a MaybeValue).
+        if now.flow_all && statement && mem_kind(r) == MEM_STRUCT {
+            let mark = ctx.flow_struct_values.len;
+            if !mem_call_struct(n, r) || now.flow_failed || !flow_open() { ctx.flow_struct_values.resize(mark); flow_fail(); return MaybeValue {}; }
+            ctx.flow_struct_values.resize(mark);
+            return MaybeValue {};
+        }
         if flow_bits(r) == 0 || ctx.types[r].size_class != 0 { flow_fail(); return MaybeValue {}; }
         bits = flow_bits(r); signed = flow_signed(r); boolean = flow_boolean(r);
     }
@@ -1054,7 +1062,12 @@ fn flow_short_circuit(n: NodeId, and: bool) -> MaybeValue {
 recursive fn flow_expression(n: NodeId) -> MaybeValue {
     let x = ctx.nodes[n];
     if x.ty.past == 0 { return MaybeValue {}; }
-    let ty = the_type(x.ty);
+    var ty = the_type(x.ty);
+    // B3, --all: a reference used as a value is the element it refers to.
+    if now.flow_all && ctx.types[ty].kind == T_REFERENCE && ctx.types[ty].element.past > 0 {
+        let e = the_type(ctx.types[ty].element);
+        if mem_bits(e) > 0 { ty = e; }
+    }
     if flow_bits(ty) == 0 || !flow_open() { return MaybeValue {}; }
     var h = ctx.flow_hoists.len;
     while h > 0 { h--; if ctx.flow_hoists[h].node == n { return some_value(flow_read(ctx.flow_hoists[h].variable)); } }
@@ -1080,6 +1093,17 @@ recursive fn flow_expression(n: NodeId) -> MaybeValue {
             return some_value(flow_constant(flow_bits(ty), flow_signed(ty), gs.bits));
         }
         let v = flow_variable_of(the_symbol(x.symbol));
+        // B3, --all: a reference's name is the pointer's variable; the value
+        // is loaded through it. (flow_variable_of is that pointer, so this
+        // comes before the plain-variable read.)
+        if now.flow_all {
+            let refv = flow_view_of(the_symbol(x.symbol));
+            if refv.kind == MEM_REF && refv.variable >= 0 && mem_bits(ty) > 0 {
+                let et = the_type(ctx.types[symbol_type(the_symbol(x.symbol))].element);
+                if et != ty { return MaybeValue {}; }
+                return some_value(mem_load(FlowPlace { ok: true, base: some_value(flow_read(refv.variable)), ty: some_type(ty) }));
+            }
+        }
         // A global variable (B3, --all): loaded where gg_globals has it.
         if v < 0 && gs.scope == 0 {
             if !now.flow_all { flow_fail_why(global_why()); return MaybeValue {}; }
@@ -1093,6 +1117,10 @@ recursive fn flow_expression(n: NodeId) -> MaybeValue {
                 let et = the_type(ctx.types[symbol_type(the_symbol(x.symbol))].element);
                 if et != ty { return MaybeValue {}; }
                 return some_value(mem_load(FlowPlace { ok: true, base: some_value(flow_read(view.variable)), ty: some_type(ty) }));
+            }
+            // A scalar local in the frame (its address taken).
+            if now.flow_all && view.kind == MEM_LOCAL && view.frame >= 0 && mem_bits(ty) > 0 {
+                return some_value(mem_load(FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(ty) }));
             }
             return MaybeValue {};
         }
@@ -2005,6 +2033,22 @@ recursive fn flow_statement_at(n: NodeId) {
         // A slice or a struct value (memory.goose).
         if flow_bits(symbol_type(s)) == 0 && mem_bind(n, s) { return; }
         if flow_bits(symbol_type(s)) == 0 { flow_fail(); return; }
+        // B3, --all: a scalar whose address is taken lives in the frame.
+        if now.flow_all && flow_in_memory(s) {
+            now.flow_new = true;
+            let ty = symbol_type(s);
+            var bytes = ctx.types[ty].bytes;
+            if bytes <= 0 { bytes = 8; }
+            let frame = flow_frame_area(bytes);
+            ctx.flow_names.push(FlowName { symbol: s, variable: -1, kind: MEM_LOCAL, frame: frame });
+            if x.b.past == 0 { return; }
+            if child_count(the_node(x.b)) != 1 { flow_fail(); return; }
+            let init = the_node(first_child(the_node(x.b)));
+            let value = flow_expression(init);
+            if value.past == 0 || ctx.ir_values[the_value(value)].boolean != flow_boolean(ty) { flow_fail(); return; }
+            mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), ty: some_type(ty) }, if flow_boolean(ty) { the_value(value) } else { ir_convert(the_value(value), ty) });
+            return;
+        }
         let v = flow_new_variable(name.symbol, symbol_type(s));
         if flow_is_assigned(s) { ctx.ir_vars[v].assigned = true; }
         flow_name(s, v);
@@ -2599,7 +2643,7 @@ recursive fn flow_for_each(n: NodeId) {
     let ot = decay(value_of(over)).ty;
     let t = ctx.types[ot];
     let elem = the_type(t.element);
-    let wide = now.flow_all && (ctx.types[elem].kind == T_SLICE || mem_laid_struct(elem));
+    let wide = now.flow_all && (ctx.types[elem].kind == T_SLICE || mem_laid_struct(elem) || mem_local_array(elem));
     if (mem_bits(elem) == 0 && !wide) || symbol_type(xs) != elem || flow_has_call(some_node(over)) { flow_fail(); now.flow_each_data = saved_data; now.flow_each_len = saved_len; return; }
     let array = t.kind == T_ARRAY && t.flags == 0;
     if t.kind == T_ARRAY && t.flags != 0 && !(now.flow_all && stacked(ot)) { flow_fail(); now.flow_each_data = saved_data; now.flow_each_len = saved_len; return; }
@@ -2831,7 +2875,14 @@ fn flow_function(id: SpecId) -> bool {
             ctx.ir_vars[v].parameter = slot;
             if slot >= 6 { ctx.ir_vars[v].stack_param = slot - 6; }
             if flow_is_assigned(s) { ctx.ir_vars[v].assigned = true; }
-            flow_name(s, v);
+            // B3, --all: a scalar parameter whose address is taken lives in the frame.
+            if now.flow_all && flow_in_memory(s) {
+                var bytes = ctx.types[ty].bytes;
+                if bytes <= 0 { bytes = 8; }
+                let frame = flow_frame_area(bytes);
+                ctx.flow_names.push(FlowName { symbol: s, variable: -1, kind: MEM_LOCAL, frame: frame });
+                mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), ty: some_type(ty) }, flow_read(v));
+            } else { flow_name(s, v); }
         } else {
             // A reference's pointer, a slice's pointer and length, a struct's
             // eightbytes: hidden 64-bit variables, each in its slot.
@@ -3153,7 +3204,7 @@ fn flow_color(cl: bool) -> bool {
     for b in fb..ctx.ir_blocks.len {
         if !ctx.ir_blocks[b].reached { continue; }
         var live = 0;
-        for w in 8 { live += popcount((ctx.ir_blocks[b].live_in.w[w] | ctx.ir_blocks[b].live_out.w[w]) & ~hoisted.w[w]); }
+        for w in 32 { live += popcount((ctx.ir_blocks[b].live_in.w[w] | ctx.ir_blocks[b].live_out.w[w]) & ~hoisted.w[w]); }
         if live > 14 { crowded = true; }
     }
     now.flow_rbp = crowded;

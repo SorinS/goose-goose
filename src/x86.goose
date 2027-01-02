@@ -903,7 +903,7 @@ fn next_use(j: i64, i: i64) -> i64 {
     while k <= last && k < ctx.ir_values.len {
         let x = ctx.ir_values[k];
         if x.read && !x.fused && x.op != IR_EFFECT && reads_value(k, j) {
-            return if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || x.op == IR_ARG { last } else { k };
+            return if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || (x.op == IR_ARG && x.index < 6) { last } else { k };
         }
         k++;
     }
@@ -1011,23 +1011,19 @@ fn reload_operands(i: i64) {
         }
     }
 }
-// Before a block's end: the spilled values its terminator reads, and a
-// call's arguments on the stack, loaded back (a return's into rax and rdx
-// where they are free); a block's result or a register argument still in a
-// slot moves from it, after the registers' moves (block_moves, emit_moves),
-// and a spill now stores a value only those read.
+// Before a block's end: the spilled values its terminator reads, loaded
+// back (a return's into rax and rdx where they are free); a block's result
+// or a register argument still in a slot moves from it, after the
+// registers' moves (block_moves, emit_moves), and a spill now stores a
+// value only those read. A call's stack arguments stay in their slots:
+// store_value loads each as it is stored, so a MEMORY-class struct of many
+// eightbytes does not need a register for every word at once.
 fn reload_for_exit(first: i64, last: i64) {
     now.asm_scratch = 0;
     if first < 0 || last >= ctx.ir_values.len { return; }
     let t = ctx.ir_values[last];
     if t.op == IR_RETURN && t.a.past > 0 { reload_value(the_value(t.a), last, RAX); }
     if t.op == IR_RETURN && t.b.past > 0 { reload_value(the_value(t.b), last, RDX); }
-    var i = first;
-    while i < last && i < ctx.ir_values.len {
-        let x = ctx.ir_values[i];
-        if x.op == IR_ARG && x.index >= 6 && x.a.past > 0 && ctx.ir_values[the_value(x.a)].spill >= 0 { reload_value(the_value(x.a), last, -1); }
-        i++;
-    }
     reload_operands(last);
 }
 // Where instruction i, which reads its operands before it writes, computes
@@ -2946,14 +2942,8 @@ fn call_exit(b: i64, first: i64, last: i64) {
     let t = ctx.ir_values[last];
     let blk = ctx.ir_blocks[b];
     let busy = call_busy(first, last);
-    var i = first;
-    while i < last {
-        let x = ctx.ir_values[i];
-        if x.op == IR_ARG && x.index >= 6 { store_value(outgoing_address(x.index), the_value(x.a), 64, busy); }
-        i++;
-    }
     block_moves(first, last);
-    i = first;
+    var i = first;
     while i < last {
         let x = ctx.ir_values[i];
         if x.op == IR_ARG && x.index < 6 {
@@ -3206,7 +3196,7 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
             // A root's value is read at the block's end, where it moves; a
             // division kept for its panic alone lives no longer than itself.
             if x.op == IR_EFFECT { i--; continue; }
-            let at = if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || x.op == IR_ARG { last } else { i };
+            let at = if (x.op == IR_KEEP && exit_reg(x.index) >= 0) || (x.op == IR_ARG && x.index < 6) { last } else { i };
             for operand in [x.a, x.b, x.c] {
                 if operand.past == 0 { continue; }
                 let o = the_value(operand);
@@ -3303,6 +3293,17 @@ fn assemble_block(b: i64, first: i64, last: i64, entry: bool) -> bool {
                 for r in 16 { if ctx.slot_held[r] == fv + x.index { ctx.slot_held[r] = -1; } }
                 if y.op != IR_CONST && y.home >= 0 && y.home < 16 && (x.bits == 64 || x.bits == 32) { ctx.slot_held[y.home] = fv + x.index; }
             }
+            i++; continue;
+        }
+        // A stack argument is stored where it is ready, so its register is
+        // free after that: a MEMORY-class struct of many eightbytes does
+        // not keep every word live until the call.
+        if x.op == IR_ARG && x.index >= 6 {
+            if ctx.spill_taken.len > 0 { reload_operands(i); }
+            var busy = 0;
+            var j = now.asm_first;
+            while j < i { let z = ctx.ir_values[j]; if z.home >= 0 && z.last_use >= i { busy |= 1 << z.home; } j++; }
+            store_value(outgoing_address(x.index), the_value(x.a), 64, busy);
             i++; continue;
         }
         if !x.read || x.fused || x.op == IR_CONST || x.op == IR_GET || x.op == IR_KEEP || x.op == IR_ARG || x.op == IR_EFFECT || x.op == IR_RESULT { i++; continue; }
@@ -3912,16 +3913,27 @@ fn flow_assemble(id: SpecId, path: const u8[:]) -> bool {
     ctx.flow_memory_syms.resize(0);
     ctx.flow_wides.resize(0);
     now.flow_no_residency = false;
+    now.flow_call_branchy = false;
     var taken = false;
     var tries = 0;
     // One retry for each local array a use sends to the frame, and for the
     // loops' 64-bit constants: a main of the tests has eight such arrays.
     while tries < 64 {
-        now.flow_sroa_retry = false; now.flow_why = "";
+        now.flow_sroa_retry = false; now.flow_why = ""; now.flow_varlimit = false;
         taken = flow_assemble_tries(id, path);
-        if taken || !now.flow_sroa_retry { break; }
-        tries++;
+        if taken { break; }
+        if now.flow_sroa_retry { tries++; continue; }
+        // B3, --all: inlining the backend's helpers at every call can take
+        // more variables than FLOW_VARIABLES; lower again calling those
+        // callees.
+        if now.flow_all && now.flow_varlimit && !now.flow_call_branchy {
+            now.flow_call_branchy = true;
+            tries++;
+            continue;
+        }
+        break;
     }
+    now.flow_call_branchy = false;
     return taken;
 }
 fn flow_assemble_tries(id: SpecId, path: const u8[:]) -> bool {

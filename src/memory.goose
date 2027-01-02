@@ -1253,6 +1253,8 @@ fn mem_assign(n: NodeId) -> bool {
     if now.flow_all && t.tag == N_NAME && t.symbol.past > 0 {
         let view = flow_view_of(the_symbol(t.symbol));
         if view.kind == MEM_REF && view.variable >= 0 && t.ty.past > 0 && mem_bits(the_type(t.ty)) > 0 { scalar_ref = true; }
+        // A scalar local whose address was taken lives in the frame.
+        if view.kind == MEM_LOCAL && view.frame >= 0 && t.ty.past > 0 && mem_bits(the_type(t.ty)) > 0 { scalar_ref = true; }
     }
     if t.tag != N_INDEX && t.tag != N_MEMBER && !scalar_global && !scalar_ref { return false; }
     // B3, --all: a slice field or element, stored as its data and length.
@@ -1279,7 +1281,9 @@ fn mem_assign(n: NodeId) -> bool {
         if !mem_copy_from_frame(tmp, 0, p, ty) { flow_fail(); }
         return true;
     }
-    if t.ty.past == 0 || mem_bits(the_type(t.ty)) == 0 { flow_fail(); return true; }
+    var tty = if t.ty.past > 0 { the_type(t.ty) } else { 0 as TypeId };
+    if now.flow_all && t.ty.past > 0 && ctx.types[tty].kind == T_REFERENCE && ctx.types[tty].element.past > 0 { tty = the_type(ctx.types[tty].element); }
+    if t.ty.past == 0 || mem_bits(tty) == 0 { flow_fail(); return true; }
     // A global's scalar, or a field of a global struct (B3), given a value
     // that calls: the value first, then the place, which checks nothing
     // and keeps nothing across the call (the C's target first is the same).
@@ -1495,10 +1499,10 @@ recursive fn mem_copy_laid(p: FlowPlace, ty: TypeId, frame: i64, disp: i64) -> b
     let t = ctx.types[ty];
     if t.kind == T_ARRAY && mem_local_array(ty) {
         let elem = the_type(t.element);
-        let size = ctx.types[elem].bytes;
+        var size = mem_elem_bytes(elem);
+        if size <= 0 { return false; }
         for k in t.count {
-            let v = mem_load(FlowPlace { ok: true, base: p.base, disp: p.disp + k * size, index: p.index, scale: p.scale, ty: some_type(elem) });
-            mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), disp: disp + k * size, ty: some_type(elem) }, v);
+            if !mem_copy_laid(FlowPlace { ok: true, base: p.base, disp: p.disp + k * size, index: p.index, scale: p.scale, ty: some_type(elem) }, elem, frame, disp + k * size) { return false; }
         }
         return true;
     }
@@ -1555,10 +1559,21 @@ recursive fn mem_store_init(n: NodeId, ty: TypeId, frame: i64, disp: i64) -> boo
             if !p.ok || now.flow_failed || !flow_open() { return false; }
             return mem_copy_laid(p, ty, frame, disp);
         }
+        let elem = the_type(ctx.types[ty].element);
+        var size = mem_elem_bytes(elem);
+        if size <= 0 { return false; }
+        // B3, --all: an array of slices, each element stored as its two words.
+        if now.flow_all && ctx.types[elem].kind == T_SLICE {
+            if x.tag != N_ARRAY { return false; }
+            var e = x.first.past; var k = 0;
+            while e > 0 && k < ctx.types[ty].count {
+                if !mem_store_init(ctx.edges[e - 1].value, elem, frame, disp + k * size) { return false; }
+                k++; e = ctx.edges[e - 1].next.past;
+            }
+            return k == ctx.types[ty].count && e == 0;
+        }
         let mark = ctx.flow_struct_values.len;
         if !mem_array_values(n, ty) { ctx.flow_struct_values.resize(mark); return false; }
-        let elem = the_type(ctx.types[ty].element);
-        let size = ctx.types[elem].bytes;
         var k = 0;
         while k < ctx.types[ty].count {
             mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), disp: disp + k * size, ty: some_type(elem) }, ctx.flow_struct_values[mark + k]);
@@ -1650,7 +1665,8 @@ recursive fn mem_copy_from_frame(frame: i64, disp: i64, p: FlowPlace, ty: TypeId
     let t = ctx.types[ty];
     if t.kind == T_ARRAY && mem_local_array(ty) {
         let elem = the_type(t.element);
-        let size = ctx.types[elem].bytes;
+        var size = mem_elem_bytes(elem);
+        if size <= 0 { return false; }
         for k in t.count {
             if !mem_copy_from_frame(frame, disp + k * size, FlowPlace { ok: true, base: p.base, disp: p.disp + k * size, index: p.index, scale: p.scale, ty: some_type(elem) }, elem) { return false; }
         }
@@ -1758,7 +1774,9 @@ recursive fn mem_bind_ref(n: NodeId, s: SymbolId) -> bool {
 recursive fn mem_return_struct(n: NodeId) {
     let ty = now.flow_result_struct;
     // A construct whose field is a call is stored field by field below.
-    if flow_has_call(some_node(n)) && !mem_is_call(n) && !(now.flow_all && !mem_flat(the_type(ty))) { flow_fail(); return; }
+    // B3, --all: a field that calls, or an `if` that is no select (a
+    // comparison of struct fields), is taken too.
+    if flow_has_call(some_node(n)) && !mem_is_call(n) && !now.flow_all { flow_fail(); return; }
     if now.flow_all && !mem_flat(the_type(ty)) {
         if now.flow_result_hidden < 0 { flow_fail(); return; }
         let bytes = ctx.types[the_type(ty)].bytes;

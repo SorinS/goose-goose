@@ -325,6 +325,10 @@ fn flow_inlinable(id: SpecId) -> bool {
     if now.flow_all && symbol_function(ctx.specializations[id].symbol).past > 0 && nested_captures(id) {
         return !recursive_spec(id) && inline_shape(id);
     }
+    // B3, --all: after a lowering that took more variables than the
+    // function may have, a callee with branches is called, not inlined.
+    // A straight callee stays inlined: a call of one is not made.
+    if now.flow_all && now.flow_call_branchy && !inline_straight(id) { return false; }
     return !recursive_spec(id) && c_inlines(id) && inline_shape(id);
 }
 
@@ -355,6 +359,12 @@ recursive fn flow_address_of(n: NodeId, inline: bool) -> FlowCarry {
         }
         // A global variable (B3, --all): gg_globals at its offset.
         if now.flow_all && view.variable < 0 && global_variable(the_symbol(x.symbol)) { return FlowCarry { variable: -2, value: mem_global(global_offset(the_symbol(x.symbol))) }; }
+        // B3, --all: a scalar local or parameter kept in a register has no
+        // address; it goes to the frame, and the function is lowered again.
+        if now.flow_all && flow_variable_of(the_symbol(x.symbol)) >= 0 && mem_bits(symbol_type(the_symbol(x.symbol))) > 0 {
+            flow_sroa_fail(some_symbol(the_symbol(x.symbol)));
+            return FlowCarry { variable: -4 };
+        }
         return FlowCarry { variable: -4 };
     }
     if x.tag == N_MEMBER || x.tag == N_INDEX {

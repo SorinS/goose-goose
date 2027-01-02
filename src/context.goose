@@ -379,6 +379,10 @@ struct Progress {
     flow_spec: MaybeSpec = MaybeSpec {},
     flow_area: i64 = 0,
     flow_sroa_retry: bool = false,
+    // B3, --all: lowering hit FLOW_VARIABLES; the function is lowered again
+    // calling callees that branch, instead of inlining them.
+    flow_varlimit: bool = false,
+    flow_call_branchy: bool = false,
     asm_leaves: bool = false,
     flow_trace: bool = false,
     flow_why: const u8[:] = "",
