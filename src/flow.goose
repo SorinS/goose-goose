@@ -731,9 +731,10 @@ recursive fn flow_call(n: NodeId, statement: bool) -> MaybeValue {
     // B3: a nested function that reads nothing of its parent; one that
     // captures stays in C.
     if symbol_function(spec.symbol).past > 0 && nested_captures(id) {
-        // B3, --all: a capturing nested function, inlined into its parent.
+        // B3, --all: a capturing nested function, inlined into its parent
+        // where that is taken, else called with the parent pointer.
         if now.flow_all && flow_inlinable(id) { return flow_inline(n, id, statement); }
-        flow_fail(); return MaybeValue {};
+        if !now.flow_all { flow_fail(); return MaybeValue {}; }
     }
     // B2.4: a callee the C inlines, lowered in place (inline.goose); one the
     // values around this call took for straight but that is not inlined
@@ -776,7 +777,9 @@ recursive fn flow_call(n: NodeId, statement: bool) -> MaybeValue {
     let base_slot = flow_call_arguments(n, id, false);
     if base_slot < 0 { flow_fail(); return MaybeValue {}; }
     ctx.flow_callees.push(id);
+    if now.flow_all && nested_captures(id) { capture_flush(); }
     let r = flow_emit_call(id, args, bits, signed, boolean, base_slot);
+    if now.flow_all && nested_captures(id) { capture_reload(); }
     ctx.flow_call_args.resize(args); ctx.flow_call_slots.resize(slots);
     return r;
 }
@@ -885,7 +888,7 @@ recursive fn flow_call_arguments(n: NodeId, id: SpecId, hidden: bool) -> i64 {
     // B3: a nested callee's parent pointer, as the C passes it after the
     // declared arguments; 0 where it captures nothing.
     if symbol_function(spec.symbol).past > 0 {
-        ctx.flow_call_args.push(flow_constant(64, false, 0));
+        ctx.flow_call_args.push(if now.flow_all && nested_captures(id) { capture_base() } else { flow_constant(64, false, 0) });
         if gpr < 6 { ctx.flow_call_slots.push(gpr); gpr++; }
         else { ctx.flow_call_slots.push(6 + stack); stack++; now.flow_stack_args = true; }
     }
@@ -1122,6 +1125,8 @@ recursive fn flow_expression(n: NodeId) -> MaybeValue {
             if now.flow_all && view.kind == MEM_LOCAL && view.frame >= 0 && mem_bits(ty) > 0 {
                 return some_value(mem_load(FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(ty) }));
             }
+            // B3, --all: a local of the parent, loaded from the capture frame.
+            if outer_captured(the_symbol(x.symbol)) && mem_bits(ty) > 0 { return capture_load_value(the_symbol(x.symbol)); }
             return MaybeValue {};
         }
         if symbol_type(the_symbol(x.symbol)) != ty { return MaybeValue {}; }
@@ -2031,7 +2036,7 @@ recursive fn flow_statement_at(n: NodeId) {
         if name.symbol.past == 0 { flow_fail(); return; }
         let s = the_symbol(name.symbol);
         // A slice or a struct value (memory.goose).
-        if flow_bits(symbol_type(s)) == 0 && mem_bind(n, s) { return; }
+        if flow_bits(symbol_type(s)) == 0 && mem_bind(n, s) { if now.flow_all { capture_sync_symbol(s); } return; }
         if flow_bits(symbol_type(s)) == 0 { flow_fail(); return; }
         // B3, --all: a scalar whose address is taken lives in the frame.
         if now.flow_all && flow_in_memory(s) {
@@ -2047,19 +2052,22 @@ recursive fn flow_statement_at(n: NodeId) {
             let value = flow_expression(init);
             if value.past == 0 || ctx.ir_values[the_value(value)].boolean != flow_boolean(ty) { flow_fail(); return; }
             mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), ty: some_type(ty) }, if flow_boolean(ty) { the_value(value) } else { ir_convert(the_value(value), ty) });
+            if now.flow_all { capture_sync_symbol(s); }
             return;
         }
         let v = flow_new_variable(name.symbol, symbol_type(s));
         if flow_is_assigned(s) { ctx.ir_vars[v].assigned = true; }
         flow_name(s, v);
+        if now.flow_all { capture_sync_symbol(s); }
         if x.b.past == 0 { return; }
         if child_count(the_node(x.b)) != 1 { flow_fail(); return; }
         let init = the_node(first_child(the_node(x.b)));
         let t = ctx.nodes[init].tag;
-        if (t == N_IF && !flow_selectable(init)) || t == N_BLOCK { flow_into(init, v); return; }
+        if (t == N_IF && !flow_selectable(init)) || t == N_BLOCK { flow_into(init, v); if now.flow_all { capture_sync_symbol(s); } return; }
         let value = flow_expression(init);
         if value.past == 0 || ctx.ir_values[the_value(value)].boolean != ctx.ir_vars[v].boolean { flow_fail(); return; }
         flow_write(v, the_value(value));
+        if now.flow_all { capture_sync_symbol(s); }
         // Lowered again for registers: a block after each binding.
         if now.flow_split && flow_open() && ctx.ir_values[the_value(value)].op != IR_CONST && ctx.flow_inlines.len == 0 {
             let next = flow_new_block();
@@ -2074,6 +2082,19 @@ recursive fn flow_statement_at(n: NodeId) {
         if x.a.past == 0 || ctx.nodes[the_node(x.a)].tag != N_NAME || ctx.nodes[the_node(x.a)].symbol.past == 0 { flow_fail(); return; }
         let v = flow_variable_of(the_symbol(ctx.nodes[the_node(x.a)].symbol));
         if v < 0 && ctx.symbols[the_symbol(ctx.nodes[the_node(x.a)].symbol)].scope == 0 { flow_fail_why(if now.flow_all { "an assignment to a global variable the lowering does not take" } else { global_why() }); return; }
+        if v < 0 && outer_captured(the_symbol(ctx.nodes[the_node(x.a)].symbol)) {
+            let s = the_symbol(ctx.nodes[the_node(x.a)].symbol);
+            let ty = symbol_type(s);
+            if mem_bits(ty) == 0 { flow_fail(); return; }
+            let dummy = flow_new_variable(MaybeSymbol {}, ty);
+            let loaded = capture_load_value(s);
+            if loaded.past == 0 { flow_fail(); return; }
+            flow_write(dummy, the_value(loaded));
+            let value = flow_assigned_value(n, dummy);
+            if value.past == 0 { flow_fail(); return; }
+            capture_store_value(s, if flow_boolean(ty) { the_value(value) } else { ir_convert(the_value(value), ty) });
+            return;
+        }
         if v < 0 { flow_fail(); return; }
         let op = ctx.tokens[x.token].text;
         if op == "=" && x.b.past > 0 {
@@ -2083,6 +2104,7 @@ recursive fn flow_statement_at(n: NodeId) {
         let value = flow_assigned_value(n, v);
         if value.past == 0 { flow_fail(); return; }
         flow_write(v, the_value(value));
+        if now.flow_all { capture_sync_symbol(the_symbol(ctx.nodes[the_node(x.a)].symbol)); }
         // Lowered again for registers: a block after each assignment too,
         // where values of many variables are live at once (tests/b4's
         // double_round: sixteen words of state and the pointer).
@@ -2796,6 +2818,189 @@ fn nested_captures(id: SpecId) -> bool {
     if parent.past == 0 { return false; }
     return nested_reads_outer(spec.body, the_spec(parent));
 }
+// B3, --all: whether any nested function of `id` reads its locals.
+fn spec_has_capturing_nested(id: SpecId) -> bool {
+    for spec, i in ctx.specializations {
+        if symbol_function(spec.symbol) == some_spec(id) && nested_captures(i as SpecId) { return true; }
+    }
+    return false;
+}
+// Whether nested function `id` or a sibling reads symbol `s` of the parent.
+fn symbol_captured(parent: SpecId, s: SymbolId) -> bool {
+    for spec, i in ctx.specializations {
+        if symbol_function(spec.symbol) != some_spec(parent) { continue; }
+        if nested_reads_outer_symbol(spec.body, s) { return true; }
+    }
+    return false;
+}
+recursive fn nested_reads_outer_symbol(part: MaybeNode, s: SymbolId) -> bool {
+    if part.past == 0 { return false; }
+    let x = ctx.nodes[the_node(part)];
+    if x.tag == N_NAME && x.symbol.past > 0 && the_symbol(x.symbol) == s { return true; }
+    if nested_reads_outer_symbol(x.a, s) || nested_reads_outer_symbol(x.b, s) || nested_reads_outer_symbol(x.c, s) { return true; }
+    var e = x.first.past;
+    while e > 0 { if nested_reads_outer_symbol(some_node(ctx.edges[e - 1].value), s) { return true; } e = ctx.edges[e - 1].next.past; }
+    return false;
+}
+fn c_frame_align(off: i64, align: i64) -> i64 {
+    if align < 1 { return off; }
+    return (off + align - 1) / align * align;
+}
+// Byte offset of symbol s in its function's C frame (emitter.goose's
+// c_frames): base, then parent, result, ret, then each local.
+fn capture_offset(s: SymbolId) -> i64 {
+    let parent = capture_layout_parent();
+    if parent.past == 0 { return -1; }
+    let spec = ctx.specializations[the_spec(parent)];
+    var off = 8;
+    if symbol_function(spec.symbol).past > 0 { off = c_frame_align(off, 8) + 8; }
+    if spec.result.past > 0 && ctx.types[the_type(spec.result)].size_class > 0 { off = c_frame_align(off, 8) + 16; }
+    if spec.result.past > 0 {
+        let r = the_type(spec.result);
+        if spec.unwind_target && ctx.types[r].size_class == 0 {
+            let size = c_layout_size(r, 0); let align = c_layout_align(r);
+            if size < 0 || align < 1 { return -1; }
+            off = c_frame_align(off, align) + size;
+        }
+    }
+    for sym, i in ctx.symbols {
+        if sym.kind != 2 || sym.scope == 0 || ctx.scopes[sym.scope].function != parent { continue; }
+        if spec.returned == some_symbol(i as SymbolId) { continue; }
+        if sym.ty.past == 0 { return -1; }
+        let ty = the_type(sym.ty);
+        let size = c_layout_size(ty, 0); let align = c_layout_align(ty);
+        if size < 0 || align < 1 { return -1; }
+        off = c_frame_align(off, align);
+        if i as SymbolId == s { return off; }
+        off += size;
+        if stack_parameter(i as SymbolId) { off = c_frame_align(off, 8) + 8; }
+    }
+    return -1;
+}
+fn capture_frame_bytes(parent: SpecId) -> i64 {
+    let spec = ctx.specializations[parent];
+    var off = 8;
+    if symbol_function(spec.symbol).past > 0 { off = c_frame_align(off, 8) + 8; }
+    if spec.result.past > 0 && ctx.types[the_type(spec.result)].size_class > 0 { off = c_frame_align(off, 8) + 16; }
+    if spec.result.past > 0 {
+        let r = the_type(spec.result);
+        if spec.unwind_target && ctx.types[r].size_class == 0 {
+            let size = c_layout_size(r, 0); let align = c_layout_align(r);
+            if size < 0 || align < 1 { return 0; }
+            off = c_frame_align(off, align) + size;
+        }
+    }
+    for sym, i in ctx.symbols {
+        if sym.kind != 2 || sym.scope == 0 || ctx.scopes[sym.scope].function != some_spec(parent) { continue; }
+        if spec.returned == some_symbol(i as SymbolId) { continue; }
+        if sym.ty.past == 0 { return 0; }
+        let ty = the_type(sym.ty);
+        let size = c_layout_size(ty, 0); let align = c_layout_align(ty);
+        if size < 0 || align < 1 { return 0; }
+        off = c_frame_align(off, align) + size;
+        if stack_parameter(i as SymbolId) { off = c_frame_align(off, 8) + 8; }
+    }
+    return c_frame_align(off, 8);
+}
+fn capture_parent_of_now() -> MaybeSpec {
+    if now.flow_spec.past == 0 { return MaybeSpec {}; }
+    return symbol_function(ctx.specializations[the_spec(now.flow_spec)].symbol);
+}
+fn capture_layout_parent() -> MaybeSpec {
+    let parent = capture_parent_of_now();
+    if parent.past > 0 { return parent; }
+    return now.flow_spec;
+}
+fn outer_captured(s: SymbolId) -> bool {
+    if !now.flow_all { return false; }
+    let parent = capture_parent_of_now();
+    if parent.past == 0 { return false; }
+    let gs = ctx.symbols[s];
+    return gs.scope != 0 && ctx.scopes[gs.scope].function == parent && capture_offset(s) >= 0;
+}
+fn capture_base() -> ValueId {
+    if now.flow_parent_var >= 0 { return flow_read(now.flow_parent_var); }
+    if now.flow_capture_frame >= 0 { return mem_frame(now.flow_capture_frame); }
+    return flow_constant(64, false, 0);
+}
+fn capture_place(s: SymbolId) -> FlowPlace {
+    let off = capture_offset(s);
+    if off < 0 { return FlowPlace {}; }
+    return FlowPlace { ok: true, base: some_value(capture_base()), disp: off, ty: some_type(symbol_type(s)) };
+}
+fn capture_store_value(s: SymbolId, v: ValueId) {
+    if capture_offset(s) < 0 { return; }
+    if now.flow_parent_var < 0 && now.flow_capture_frame < 0 { return; }
+    let ty = symbol_type(s);
+    if mem_kind(ty) == MEM_SLICE { return; }
+    if mem_bits(ty) == 0 { return; }
+    mem_store(capture_place(s), v);
+}
+fn capture_store_slice(s: SymbolId, data: ValueId, len: ValueId) {
+    if capture_offset(s) < 0 { return; }
+    if now.flow_parent_var < 0 && now.flow_capture_frame < 0 { return; }
+    let p = capture_place(s);
+    mem_store(FlowPlace { ok: true, base: p.base, disp: p.disp, ty: some_type(integer_type(8, true)) }, data);
+    mem_store(FlowPlace { ok: true, base: p.base, disp: p.disp + 8, ty: some_type(integer_type(8, false)) }, ir_convert_to(len, 64, true));
+}
+fn capture_load_value(s: SymbolId) -> MaybeValue {
+    let ty = symbol_type(s);
+    if mem_bits(ty) == 0 { return MaybeValue {}; }
+    return some_value(mem_load(capture_place(s)));
+}
+fn capture_sync_symbol(s: SymbolId) {
+    if !now.flow_all || now.flow_capture_frame < 0 { return; }
+    let parent = now.flow_spec;
+    if parent.past == 0 || !symbol_captured(the_spec(parent), s) { return; }
+    let ty = symbol_type(s);
+    let view = flow_view_of(s);
+    if mem_kind(ty) == MEM_SLICE && view.kind == MEM_SLICE && view.variable >= 0 {
+        capture_store_slice(s, flow_read(view.variable), flow_read(view.len_var));
+        return;
+    }
+    if (view.kind == MEM_LOCAL || view.kind == MEM_STACKED) && view.frame >= 0 {
+        let p = capture_place(s);
+        if !p.ok { return; }
+        if stacked(ty) || mem_kind(ty) == MEM_SLICE {
+            capture_store_slice(s, mem_load64(FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(integer_type(8, true)) }, false), mem_load64(FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), disp: 8, ty: some_type(integer_type(8, false)) }, true));
+            return;
+        }
+        if mem_bits(ty) > 0 {
+            capture_store_value(s, mem_load(FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(ty) }));
+        }
+        return;
+    }
+    let v = flow_variable_of(s);
+    if v >= 0 { capture_store_value(s, flow_read(v)); }
+}
+fn capture_flush() {
+    if !now.flow_all || now.flow_capture_frame < 0 || now.flow_spec.past == 0 { return; }
+    let parent = the_spec(now.flow_spec);
+    for sym, i in ctx.symbols {
+        if sym.scope == 0 || ctx.scopes[sym.scope].function != now.flow_spec { continue; }
+        if symbol_captured(parent, i as SymbolId) { capture_sync_symbol(i as SymbolId); }
+    }
+}
+fn capture_reload() {
+    if !now.flow_all || now.flow_capture_frame < 0 || now.flow_spec.past == 0 { return; }
+    let parent = the_spec(now.flow_spec);
+    for sym, i in ctx.symbols {
+        if sym.scope == 0 || ctx.scopes[sym.scope].function != now.flow_spec { continue; }
+        let s = i as SymbolId;
+        if !symbol_captured(parent, s) { continue; }
+        let ty = symbol_type(s);
+        let view = flow_view_of(s);
+        if mem_bits(ty) > 0 && view.variable >= 0 {
+            flow_write(view.variable, mem_load(capture_place(s)));
+        } else if mem_bits(ty) > 0 && view.kind == MEM_LOCAL && view.frame >= 0 {
+            mem_store(FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(ty) }, mem_load(capture_place(s)));
+        } else if mem_kind(ty) == MEM_SLICE && view.kind == MEM_SLICE && view.variable >= 0 {
+            let p = capture_place(s);
+            flow_write(view.variable, mem_load64(FlowPlace { ok: true, base: p.base, disp: p.disp, ty: some_type(integer_type(8, true)) }, false));
+            flow_write(view.len_var, mem_load64(FlowPlace { ok: true, base: p.base, disp: p.disp + 8, ty: some_type(integer_type(8, false)) }, true));
+        }
+    }
+}
 // The blocks of a function the lowering takes, from now.flow_blocks on, the
 // first its entry; false where it does not take it. Its variables are from
 // now.flow_vars on, the parameters first.
@@ -2805,8 +3010,8 @@ fn flow_function(id: SpecId) -> bool {
     let decl = ctx.nodes[the_node(ctx.symbols[spec.symbol].decl)];
     if decl.flags & 6 != 0 || spec.result.past == 0 || spec.body.past == 0 { flow_why("foreign, nested or no body"); return false; }
     // B3: a nested function that reads nothing of its parent; one that
-    // captures stays in C.
-    if symbol_function(spec.symbol).past > 0 && nested_captures(id) { flow_why("foreign, nested or no body"); return false; }
+    // captures stays in C, unless --all takes it through the parent pointer.
+    if symbol_function(spec.symbol).past > 0 && nested_captures(id) && !now.flow_all { flow_why("foreign, nested or no body"); return false; }
     let result = the_type(spec.result);
     // An integer or a boolean, or (B2.3) a struct of them, or none.
     let struct_result = mem_kind(result) == MEM_STRUCT;
@@ -2834,6 +3039,11 @@ fn flow_function(id: SpecId) -> bool {
     now.mem_seq = 0; now.mem_epoch = 0; now.flow_memory = false; now.flow_stack_args = false; now.flow_rodata = false; now.flow_unrolled = false; now.flow_narrow_inline = false; now.flow_globals = false;
     now.flow_result_struct = MaybeType {}; now.flow_result_hidden = -1; now.flow_result_slice = false; now.flow_result_stacked = false; now.flow_result_header = -1; now.flow_result_stack = -1; now.flow_lits = false; now.flow_data_slots = 0;
     now.flow_spec = some_spec(id); ctx.flow_inlines.resize(0); now.flow_area = 0; now.flow_depth = 0; now.flow_new = false;
+    now.flow_parent_var = -1; now.flow_capture_frame = -1;
+    if now.flow_all && spec_has_capturing_nested(id) {
+        let bytes = capture_frame_bytes(id);
+        if bytes > 0 { now.flow_capture_frame = flow_frame_area(bytes); }
+    }
     now.flow_result_bits = flow_bits(result); now.flow_result_signed = flow_signed(result); now.flow_result_boolean = flow_boolean(result);
     now.flow_result_void = void_result; now.flow_result_slice = slice_result; now.flow_result_stacked = stacked_result;
     if slice_result { now.flow_result_bits = 64; now.flow_result_signed = false; now.flow_result_boolean = false; }
@@ -2883,6 +3093,7 @@ fn flow_function(id: SpecId) -> bool {
                 ctx.flow_names.push(FlowName { symbol: s, variable: -1, kind: MEM_LOCAL, frame: frame });
                 mem_store(FlowPlace { ok: true, base: some_value(mem_frame(frame)), ty: some_type(ty) }, flow_read(v));
             } else { flow_name(s, v); }
+            if now.flow_all { capture_sync_symbol(s); }
         } else {
             // A reference's pointer, a slice's pointer and length, a struct's
             // eightbytes: hidden 64-bit variables, each in its slot.
@@ -2898,6 +3109,7 @@ fn flow_function(id: SpecId) -> bool {
             if kind == MEM_SLICE {
                 if flow_is_assigned(s) { ctx.ir_vars[parts[0]].assigned = true; ctx.ir_vars[parts[1]].assigned = true; }
                 ctx.flow_names.push(FlowName { symbol: s, variable: parts[0], len_var: parts[1], kind: MEM_SLICE });
+                if now.flow_all { capture_sync_symbol(s); }
             }
             if kind == MEM_STRUCT && !mem_flat(ty) {
                 // Non-flat: the eightbytes copied into the frame, read as a place.
@@ -2918,6 +3130,7 @@ fn flow_function(id: SpecId) -> bool {
         ctx.ir_vars[v].parameter = slot;
         if slot >= 6 { ctx.ir_vars[v].stack_param = slot - 6; }
         ctx.ir_vars[v].assigned = false;
+        now.flow_parent_var = v;
     }
     // B3, --all: a stacked result's gg_reference, header then stack, as the C takes it.
     if stacked_result {

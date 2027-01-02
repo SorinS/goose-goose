@@ -383,6 +383,10 @@ struct Progress {
     // calling callees that branch, instead of inlining them.
     flow_varlimit: bool = false,
     flow_call_branchy: bool = false,
+    // B3, --all: a capturing nested function's parent pointer, and the
+    // parent's capture frame of the locals those nested functions read.
+    flow_parent_var: i64 = -1,
+    flow_capture_frame: i64 = -1,
     asm_leaves: bool = false,
     flow_trace: bool = false,
     flow_why: const u8[:] = "",

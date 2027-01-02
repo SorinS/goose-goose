@@ -477,6 +477,8 @@ recursive fn mem_place(n: NodeId) -> FlowPlace {
             let view = flow_view_of(the_symbol(x.symbol));
             if view.kind == MEM_LOCAL { return FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(symbol_type(the_symbol(x.symbol))) }; }
             if view.kind == MEM_STACKED { return FlowPlace { ok: true, base: some_value(mem_frame(view.frame)), ty: some_type(symbol_type(the_symbol(x.symbol))) }; }
+            // B3, --all: a captured local of the parent, in the C frame.
+            if outer_captured(the_symbol(x.symbol)) { return capture_place(the_symbol(x.symbol)); }
             if view.kind == MEM_ELEMS {
                 flow_sroa_fail(view.root);
                 return FlowPlace {};
@@ -577,6 +579,13 @@ recursive fn mem_slice_value(n: NodeId) -> FlowSlice {
             let off = global_offset(the_symbol(x.symbol));
             let data = mem_global_word(off, false);
             return FlowSlice { ok: true, data: some_value(data), len: some_value(mem_global_word(off + 8, true)) };
+        }
+        if outer_captured(the_symbol(x.symbol)) && mem_kind(symbol_type(the_symbol(x.symbol))) == MEM_SLICE {
+            let p = capture_place(the_symbol(x.symbol));
+            if !p.ok { return FlowSlice {}; }
+            let data = mem_load64(FlowPlace { ok: true, base: p.base, disp: p.disp, ty: some_type(integer_type(8, true)) }, false);
+            let len = mem_load64(FlowPlace { ok: true, base: p.base, disp: p.disp + 8, ty: some_type(integer_type(8, false)) }, true);
+            return FlowSlice { ok: true, data: some_value(data), len: some_value(len) };
         }
         if view.kind == MEM_REF && view.variable >= 0 && now.flow_all && ctx.types[symbol_type(the_symbol(x.symbol))].kind == T_REFERENCE && ctx.types[the_type(ctx.types[symbol_type(the_symbol(x.symbol))].element)].kind == T_SLICE {
             let p = FlowPlace { ok: true, base: some_value(flow_read(view.variable)), ty: ctx.types[symbol_type(the_symbol(x.symbol))].element };
@@ -1225,6 +1234,7 @@ fn mem_assign(n: NodeId) -> bool {
             let v = mem_slice_value(the_node(x.b));
             if !v.ok { flow_fail(); return true; }
             flow_write(view.variable, the_value(v.data)); flow_write(view.len_var, the_value(v.len));
+            if now.flow_all { capture_sync_symbol(s); }
             return true;
         }
         // A whole struct in the frame (B3).
@@ -1729,6 +1739,7 @@ recursive fn mem_bind(n: NodeId, s: SymbolId) -> bool {
         let d = flow_hidden(64, false); let l = flow_hidden(64, true);
         ctx.flow_names.push(FlowName { symbol: s, variable: d, len_var: l, kind: MEM_SLICE });
         flow_write(d, the_value(v.data)); flow_write(l, the_value(v.len));
+        if now.flow_all { capture_sync_symbol(s); }
         return true;
     }
     let mark = ctx.flow_struct_values.len;
@@ -1982,18 +1993,20 @@ recursive fn mem_call_slice(n: NodeId) -> FlowSlice {
     if mem_kind(the_type(spec.result)) != MEM_SLICE { return FlowSlice {}; }
     // B3, --all: a capturing nested function of a slice result, inlined.
     if now.flow_all && symbol_function(spec.symbol).past > 0 && nested_captures(id) {
-        if !flow_inlinable(id) { return FlowSlice {}; }
-        let data = flow_inline(n, id, false);
-        if data.past == 0 || now.flow_inline_len < 0 || now.flow_failed || !flow_open() { return FlowSlice {}; }
-        return FlowSlice { ok: true, data: data, len: some_value(flow_read(now.flow_inline_len)) };
-    }
-    if symbol_function(spec.symbol).past > 0 && nested_captures(id) { return FlowSlice {}; }
+        if flow_inlinable(id) {
+            let data = flow_inline(n, id, false);
+            if data.past == 0 || now.flow_inline_len < 0 || now.flow_failed || !flow_open() { return FlowSlice {}; }
+            return FlowSlice { ok: true, data: data, len: some_value(flow_read(now.flow_inline_len)) };
+        }
+    } else if symbol_function(spec.symbol).past > 0 && nested_captures(id) { return FlowSlice {}; }
     let args = ctx.flow_call_args.len;
     let slots = ctx.flow_call_slots.len;
     let base_slot = flow_call_arguments(n, id, false);
     if base_slot < 0 || now.flow_failed || !flow_open() { return FlowSlice {}; }
     ctx.flow_callees.push(id);
+    if now.flow_all && nested_captures(id) { capture_flush(); }
     let r = flow_emit_call(id, args, 64, false, false, base_slot);
+    if now.flow_all && nested_captures(id) { capture_reload(); }
     ctx.flow_call_args.resize(args); ctx.flow_call_slots.resize(slots);
     if r.past == 0 { return FlowSlice {}; }
     let len = ir_value(IrValue { op: IR_RESULT, bits: 64, signed: true, index: 1 });
